@@ -33,6 +33,7 @@ from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Final
 
+from litellm.integrations.opentelemetry_utils.log_record_compat import log_record_span_kwargs
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -237,9 +238,7 @@ class OTELGenAISemconvMixin:
         LogRecord, SeverityNumber = self._otel_log_types()
         log_record: Final = LogRecord(
             timestamp=self._to_ns(datetime.now()),
-            trace_id=parent_ctx.trace_id,
-            span_id=parent_ctx.span_id,
-            trace_flags=parent_ctx.trace_flags,
+            **log_record_span_kwargs(LogRecord, parent_ctx),
             severity_number=SeverityNumber.INFO,
             severity_text="INFO",
             body=None,

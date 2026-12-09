@@ -17,6 +17,7 @@ from opentelemetry._logs.severity import SeverityNumber
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.trace import SpanContext
 
+from litellm.integrations.opentelemetry_utils.log_record_compat import log_record_span_kwargs
 from litellm.integrations.otel.model.semconv import ExceptionEvent, GenAIEvent
 
 try:
@@ -63,9 +64,7 @@ class GenAIEventRecorder:
             if SDK_LOG_RECORD is not None
             else LogRecord(
                 timestamp=timestamp_ns or time_ns(),
-                trace_id=span_context.trace_id,
-                span_id=span_context.span_id,
-                trace_flags=span_context.trace_flags,
+                **log_record_span_kwargs(LogRecord, span_context),
                 severity_number=SeverityNumber.WARN,
                 body=message,
                 attributes=attributes,
