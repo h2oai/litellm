@@ -3172,7 +3172,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         otel_logs_exporter: Final = os.getenv("OTEL_LOGS_EXPORTER")
         if self.OTEL_EXPORTER == "console" or otel_logs_exporter == "console":
-            from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            try:
+                from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            except ImportError:  # opentelemetry-sdk >= 1.46 keeps only the *LogRecord* names
+                from opentelemetry.sdk._logs.export import (
+                    ConsoleLogRecordExporter as ConsoleLogExporter,
+                )
 
             verbose_logger.debug(
                 "OpenTelemetry: Using console log exporter. Value of OTEL_EXPORTER: %s",
@@ -3222,7 +3227,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 "OpenTelemetry: Unknown log exporter '%s', defaulting to console. Supported: console, otlp_http, otlp_grpc",
                 self.OTEL_EXPORTER,
             )
-            from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            try:
+                from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            except ImportError:  # opentelemetry-sdk >= 1.46 keeps only the *LogRecord* names
+                from opentelemetry.sdk._logs.export import (
+                    ConsoleLogRecordExporter as ConsoleLogExporter,
+                )
 
             return ConsoleLogExporter()
 
