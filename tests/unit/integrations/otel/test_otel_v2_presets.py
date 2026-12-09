@@ -75,11 +75,16 @@ def test_dynamic_cred_presets_tag_exporter_with_matching_owner(monkeypatch):
         )
 
 
+def _sent_headers(exporter):
+    """Headers the OTLP/HTTP exporter sends: its requests.Session's before
+    opentelemetry-exporter-otlp-proto-http 1.46, its client's dict from 1.46 on."""
+    session = getattr(exporter, "_session", None)
+    return session.headers if session is not None else exporter._client._headers
+
+
 def test_agentops_exporter_mints_jwt_lazily(monkeypatch):
     pytest.importorskip("opentelemetry.exporter.otlp.proto.http.trace_exporter")
-    monkeypatch.setattr(
-        agentops_mod, "_fetch_agentops_jwt", lambda _k: {"token": "jwt-xyz"}
-    )
+    monkeypatch.setattr(agentops_mod, "_fetch_agentops_jwt", lambda _k: {"token": "jwt-xyz"})
     spec = ExporterSpec(
         kind=_AGENTOPS_EXPORTER_KIND,
         endpoint=_AGENTOPS_ENDPOINT,
@@ -88,9 +93,9 @@ def test_agentops_exporter_mints_jwt_lazily(monkeypatch):
     exporter = _build_agentops_exporter(spec)
 
     # No auth header until the first export triggers the (off-loop) fetch.
-    assert "Authorization" not in exporter._session.headers
+    assert "Authorization" not in _sent_headers(exporter)
     exporter._ensure_authenticated()
-    assert exporter._session.headers["Authorization"] == "Bearer jwt-xyz"
+    assert _sent_headers(exporter)["Authorization"] == "Bearer jwt-xyz"
 
     # Cached: a second resolution does not re-fetch.
     calls = []
@@ -118,7 +123,7 @@ def test_agentops_exporter_tolerates_fetch_failure(monkeypatch):
         )
     )
     exporter._ensure_authenticated()  # must not raise
-    assert "Authorization" not in exporter._session.headers
+    assert "Authorization" not in _sent_headers(exporter)
 
 
 def test_fetch_jwt_uses_owned_client_not_shared_pool(monkeypatch):

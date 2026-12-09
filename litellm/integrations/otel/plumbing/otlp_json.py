@@ -71,7 +71,10 @@ class OTLPJsonSpanExporter(OTLPSpanExporter):
         session: "requests.Session | None" = None,
     ) -> None:
         super().__init__(endpoint=endpoint, headers=headers, certificate_file=certificate_file, session=session)
-        self._session.headers["Content-Type"] = JSON_CONTENT_TYPE
+        # opentelemetry-exporter-otlp-proto-http >= 1.46 has no _session: its client
+        # sends the ``_client._headers`` dict on every request.
+        session: Final = getattr(self, "_session", None)
+        (session.headers if session is not None else self._client._headers)["Content-Type"] = JSON_CONTENT_TYPE
 
     def _serialize_spans(self, spans: Sequence[ReadableSpan]) -> bytes:
         return encode_spans_json(spans)
