@@ -105,7 +105,11 @@ def _build_agentops_exporter(spec: ExporterSpec) -> SpanExporter:
                     # ``_session`` is the requests.Session the base exporter
                     # POSTs through; updating its Authorization header is how the
                     # minted JWT reaches every subsequent export.
-                    self._session.headers["Authorization"] = f"Bearer {token}"
+                    # opentelemetry-exporter-otlp-proto-http >= 1.46 has no _session:
+                    # its client sends the ``_client._headers`` dict on every request.
+                    session: Final = getattr(self, "_session", None)
+                    headers: Final = session.headers if session is not None else self._client._headers
+                    headers["Authorization"] = f"Bearer {token}"
             except Exception as e:
                 verbose_logger.debug("AgentOps JWT fetch failed: %s", e)
 
