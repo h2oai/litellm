@@ -26,6 +26,7 @@ from litellm.integrations.opentelemetry_utils.gen_ai_semconv import (
     OTELSemconvCategory,
     parse_semconv_opt_in,
 )
+from litellm.integrations.opentelemetry_utils.log_record_compat import log_record_span_kwargs
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.integrations.otel.model.baggage import promoted_metadata
 from litellm.integrations.otel.model.db_endpoint import db_span_attributes
@@ -1889,9 +1890,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
         try:
             from opentelemetry.sdk._logs import LogRecord  # OTEL < 1.39.0
         except ImportError:
-            from opentelemetry.sdk._logs._internal import (  # OTEL >= 1.39.0
-                LogRecord,
-            )
+            try:
+                from opentelemetry.sdk._logs._internal import (  # OTEL >= 1.39.0
+                    LogRecord,
+                )
+            except ImportError:  # OTEL >= 1.46.0: the module is gone; it re-exported the API record
+                from opentelemetry._logs import LogRecord
         return LogRecord, SeverityNumber
 
     def _emit_semantic_logs(self, kwargs, response_obj, span: Span):
@@ -1946,9 +1950,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             log_record = SdkLogRecord(
                 timestamp=self._to_ns(datetime.now()),
-                trace_id=parent_ctx.trace_id,
-                span_id=parent_ctx.span_id,
-                trace_flags=parent_ctx.trace_flags,
+                **log_record_span_kwargs(SdkLogRecord, parent_ctx),
                 severity_number=SeverityNumber.INFO,
                 severity_text="INFO",
                 body=body,
@@ -1978,9 +1980,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
             log_record = SdkLogRecord(
                 timestamp=self._to_ns(datetime.now()),
-                trace_id=parent_ctx.trace_id,
-                span_id=parent_ctx.span_id,
-                trace_flags=parent_ctx.trace_flags,
+                **log_record_span_kwargs(SdkLogRecord, parent_ctx),
                 severity_number=SeverityNumber.INFO,
                 severity_text="INFO",
                 body=body,
@@ -3172,7 +3172,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         otel_logs_exporter: Final = os.getenv("OTEL_LOGS_EXPORTER")
         if self.OTEL_EXPORTER == "console" or otel_logs_exporter == "console":
-            from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            try:
+                from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            except ImportError:  # opentelemetry-sdk >= 1.46 keeps only the *LogRecord* names
+                from opentelemetry.sdk._logs.export import (
+                    ConsoleLogRecordExporter as ConsoleLogExporter,
+                )
 
             verbose_logger.debug(
                 "OpenTelemetry: Using console log exporter. Value of OTEL_EXPORTER: %s",
@@ -3222,7 +3227,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 "OpenTelemetry: Unknown log exporter '%s', defaulting to console. Supported: console, otlp_http, otlp_grpc",
                 self.OTEL_EXPORTER,
             )
-            from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            try:
+                from opentelemetry.sdk._logs.export import ConsoleLogExporter
+            except ImportError:  # opentelemetry-sdk >= 1.46 keeps only the *LogRecord* names
+                from opentelemetry.sdk._logs.export import (
+                    ConsoleLogRecordExporter as ConsoleLogExporter,
+                )
 
             return ConsoleLogExporter()
 

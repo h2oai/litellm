@@ -16,9 +16,6 @@ from opentelemetry.metrics import MeterProvider, NoOpMeterProvider
 from opentelemetry.sdk._logs import LoggerProvider as SDKLoggerProvider
 from opentelemetry.sdk._logs.export import (
     BatchLogRecordProcessor,
-    ConsoleLogExporter,
-    InMemoryLogExporter,
-    LogExporter,
     SimpleLogRecordProcessor,
 )
 from opentelemetry.sdk.metrics import MeterProvider as SDKMeterProvider
@@ -58,6 +55,23 @@ from litellm.integrations.otel.plumbing.context import (
     suppressed_backends,
 )
 from litellm.integrations.otel.plumbing.otlp_tls import resolve_otlp_http_tls
+
+try:
+    from opentelemetry.sdk._logs.export import (
+        ConsoleLogExporter,
+        InMemoryLogExporter,
+        LogExporter,
+    )
+except ImportError:  # opentelemetry-sdk >= 1.46 keeps only the *LogRecord* names
+    from opentelemetry.sdk._logs.export import (
+        ConsoleLogRecordExporter as ConsoleLogExporter,
+    )
+    from opentelemetry.sdk._logs.export import (
+        InMemoryLogRecordExporter as InMemoryLogExporter,
+    )
+    from opentelemetry.sdk._logs.export import (
+        LogRecordExporter as LogExporter,
+    )
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import Meter
