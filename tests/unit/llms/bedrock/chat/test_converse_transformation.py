@@ -9973,9 +9973,11 @@ def test_thinking_forced_tool_downgrade_reaches_the_request():
     enabled, because Anthropic-on-Bedrock rejects the combination. The parallel
     passthrough must not re-send a forced type behind the downgrade's back.
     Asserted at request level: assertions on optional_params cannot see it.
+    Uses a model that keeps ``enabled`` thinking: adaptive-thinking models (Sonnet 5)
+    accept forced tool use, so the downgrade does not apply to them.
     """
     data = _h2o_converse_request(
-        "anthropic.claude-sonnet-5",
+        "anthropic.claude-sonnet-4-5-20250929-v1:0",
         {
             "tools": _TOOL_PARAM,
             "tool_choice": "required",
