@@ -20,28 +20,34 @@ removed, so `test_internal_control_fields_never_leak_into_provider_body` proves
 they stay out of the body even without it.
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+import datetime
+from typing import Any, ClassVar, Dict, Final, List, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-
+from openai._legacy_response import LegacyAPIResponse
 
 import litellm
-from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.code_interpreter_interception.handler import (
     CodeInterpreterInterceptionLogger,
 )
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
     maybe_run_chat_completion_agentic_loop,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.integrations.custom_logger import (
+    CODE_INTERPRETER_INTERCEPTION_PREFIX,
+    HEADROOM_INTERCEPTION_PREFIX,
+    WEBSEARCH_INTERCEPTION_PREFIX,
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
 )
 from litellm.types.utils import (
+    ChatCompletionMessageToolCall,
     Choices,
     Function,
-    ChatCompletionMessageToolCall,
     Message,
     ModelResponse,
 )
@@ -55,6 +61,7 @@ _INTERNAL_CONTROL_FIELDS = (
     "_code_interpreter_interception_active",
     "_code_interpreter_interception_sandbox_key",
     "_code_interpreter_interception_converted_stream",
+    "_agentic_loop_tool_choice",
     "litellm_metadata",
 )
 
@@ -120,6 +127,27 @@ def _tool_call_model_response() -> ModelResponse:
     )
 
 
+def _custom_tool_call_model_response() -> ModelResponse:
+    return ModelResponse(
+        choices=[
+            Choices(
+                finish_reason="tool_calls",
+                message=Message(
+                    role="assistant",
+                    content=None,
+                    tool_calls=[
+                        {
+                            "id": "call_abc",
+                            "type": "custom",
+                            "custom": {"name": "litellm_code_execution", "input": "print(6*7)"},
+                        }
+                    ],
+                ),
+            )
+        ]
+    )
+
+
 def _plain_model_response(content: str = "The answer is 42") -> ModelResponse:
     return ModelResponse(
         choices=[
@@ -136,7 +164,7 @@ def _raw_response_for(model_response: ModelResponse) -> MagicMock:
     (an object exposing `.headers` and `.parse()` -> something with model_dump)."""
     parsed = MagicMock()
     parsed.model_dump.return_value = model_response.model_dump()
-    raw = MagicMock()
+    raw = MagicMock(spec=LegacyAPIResponse)
     raw.headers = {}
     raw.parse.return_value = parsed
     return raw
@@ -165,7 +193,7 @@ async def test_internal_control_fields_never_leak_into_provider_body(restore_cal
         ]
     )
     mock_client = MagicMock()
-    mock_client.chat.completions.with_raw_response.create = create
+    mock_client.post = create
 
     response = await litellm.acompletion(
         model="openai/gpt-4o-mini",
@@ -251,6 +279,21 @@ class _GateOnlyLogger(CustomLogger):
 
     async def async_agentic_loop_cleanup_hook(self, plan: AgenticLoopPlan, kwargs: Dict[str, Any]) -> None:
         self.cleanup_calls += 1
+
+
+class _RecordingGateLogger(_GateOnlyLogger):
+    """Also keeps every follow-up response the loop hands to the post hook."""
+
+    def __init__(self, plan: AgenticLoopPlan, tool_calls: Dict[str, Any]) -> None:
+        super().__init__(plan=plan, tool_calls=tool_calls)
+        self.followups: tuple[ModelResponse, ...] = ()
+
+    async def async_post_agentic_loop_response_hook(
+        self, response: object, plan: AgenticLoopPlan, kwargs: Dict[str, Any]
+    ) -> object:
+        assert isinstance(response, ModelResponse)
+        self.followups = (*self.followups, response)
+        return response
 
 
 def _patched_messages() -> List[Dict[str, Any]]:
@@ -443,3 +486,241 @@ async def test_dispatcher_raises_on_repeated_tool_call_fingerprint(restore_callb
             )
 
     acompletion_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_usage", (True, False), ids=("usage_requested", "usage_not_requested"))
+@pytest.mark.parametrize(
+    "prefix", (WEBSEARCH_INTERCEPTION_PREFIX, CODE_INTERPRETER_INTERCEPTION_PREFIX, HEADROOM_INTERCEPTION_PREFIX)
+)
+async def test_converted_stream_replays_the_final_answer_with_the_requested_usage_chunk(
+    include_usage: bool,
+    prefix: str,
+):
+    """A streamed web search request runs non-streaming and is replayed as a fake
+    stream at depth 0. The stream_options the interception moved out of the provider
+    request decide whether the replay ends with the usage-only chunk the client asked for."""
+    plan: Final = AgenticLoopPlan(
+        run_agentic_loop=True,
+        request_patch=AgenticLoopRequestPatch(messages=_patched_messages()),
+    )
+    gate: Final = _RecordingGateLogger(plan=plan, tool_calls={"tool_calls": [{"id": "call_abc"}]})
+    logging_obj: Final = Logging(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        stream=False,
+        call_type="acompletion",
+        start_time=datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc),
+        litellm_call_id="call-websearch",
+        function_id="fn-websearch",
+        dynamic_success_callbacks=[gate],
+    )
+    stash: Final = {f"{prefix}_stream_options": {"include_usage": True}} if include_usage else {}
+
+    result: Final = await maybe_run_chat_completion_agentic_loop(
+        response=_tool_call_model_response(),
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        optional_params={},
+        kwargs={f"{prefix}_converted_stream": True, "mock_response": "done", **stash},
+        logging_obj=logging_obj,
+        custom_llm_provider="azure",
+        stream=False,
+    )
+
+    assert isinstance(result, CustomStreamWrapper)
+    chunks: Final = [chunk async for chunk in result]
+    content: Final = "".join(chunk.choices[0].delta.content or "" for chunk in chunks if chunk.choices)
+    usages: Final = [chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None]
+    (followup,) = gate.followups
+
+    assert content == "done"
+    assert followup.usage.total_tokens > 0
+    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == (
+        [(followup.usage.prompt_tokens, followup.usage.completion_tokens, followup.usage.total_tokens)]
+        if include_usage
+        else []
+    )
+
+
+_ALLOWS_ONLY_GET_WEATHER: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "get_weather"}],
+}
+_ALLOWS_THE_HOOKS_CALL: Final = {
+    "type": "allowed_tools",
+    "mode": "auto",
+    "tools": [{"type": "function", "name": "litellm_code_execution"}],
+}
+
+
+class _LoggingWithCallbacks(_LoggingStub):
+    def __init__(self, callbacks: Tuple[CustomLogger, ...]) -> None:
+        self.dynamic_success_callbacks = list(callbacks)
+
+
+async def _dispatch_under_the_choice(tool_choice: object, acompletion_mock: AsyncMock) -> Any:
+    gate: Final = _GateOnlyLogger(
+        plan=AgenticLoopPlan(
+            run_agentic_loop=True, request_patch=AgenticLoopRequestPatch(messages=_patched_messages())
+        ),
+        tool_calls={"tool_calls": [{"id": "call_abc", "name": "litellm_code_execution"}]},
+    )
+    with patch.object(litellm, "acompletion", acompletion_mock):
+        return await maybe_run_chat_completion_agentic_loop(
+            response=_tool_call_model_response(),
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": "what is 6*7?"}],
+            optional_params={"tool_choice": tool_choice},
+            kwargs={},
+            logging_obj=_LoggingWithCallbacks((gate,)),
+            custom_llm_provider="openai",
+            stream=False,
+        )
+
+
+@pytest.mark.asyncio
+async def test_an_intercepted_call_the_choice_excludes_answers_400_without_running(restore_callbacks):
+    acompletion_mock: Final = AsyncMock()
+
+    with pytest.raises(litellm.BadRequestError, match="tool_choice"):
+        await _dispatch_under_the_choice(_ALLOWS_ONLY_GET_WEATHER, acompletion_mock)
+
+    acompletion_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_intercepted_call_the_choice_lists_still_runs(restore_callbacks):
+    followup: Final = _plain_model_response("done")
+    acompletion_mock: Final = AsyncMock(return_value=followup)
+
+    result: Final = await _dispatch_under_the_choice(_ALLOWS_THE_HOOKS_CALL, acompletion_mock)
+
+    acompletion_mock.assert_awaited_once()
+    assert result is followup
+
+
+class _ChatHookLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.runs = 0
+
+    async def async_should_run_chat_completion_agentic_loop(
+        self,
+        response: object,
+        model: str,
+        messages: list[dict],
+        tools: list[dict] | None,
+        stream: bool,
+        custom_llm_provider: str,
+        kwargs: dict,
+    ) -> tuple[bool, dict]:
+        return True, {"tool_calls": [{"id": "call_abc", "name": "litellm_code_execution"}]}
+
+    async def async_run_chat_completion_agentic_loop(
+        self,
+        tools: dict,
+        model: str,
+        messages: list[dict],
+        response: object,
+        optional_params: dict,
+        logging_obj: Any,
+        stream: bool,
+        kwargs: dict,
+    ) -> object:
+        self.runs += 1
+        return _plain_model_response("ran the hook")
+
+
+class _RetrievalHookLogger(_ChatHookLogger):
+    server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset({"litellm_code_execution"})
+
+
+async def _acompletion_through_the_hook(
+    hook: CustomLogger, model_response: ModelResponse, tool_choice: Dict[str, object], **extra: object
+) -> Tuple[ModelResponse, MagicMock]:
+    mock_client: Final = MagicMock()
+    mock_client.post = AsyncMock(return_value=_raw_response_for(model_response))
+    response: Final = await litellm.acompletion(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "what is 6*7?"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        tool_choice=tool_choice,
+        api_key="sk-test",
+        client=mock_client,
+        success_callback=[hook],
+        **extra,
+    )
+    return response, mock_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_response", [_tool_call_model_response, _custom_tool_call_model_response])
+async def test_a_chat_hook_never_runs_a_call_the_choice_excludes(restore_callbacks, model_response):
+    hook: Final = _ChatHookLogger()
+
+    with pytest.raises(litellm.BadRequestError, match="tool_choice"):
+        await _acompletion_through_the_hook(hook, model_response(), _ALLOWS_ONLY_GET_WEATHER)
+
+    assert hook.runs == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_response", [_tool_call_model_response, _custom_tool_call_model_response])
+async def test_a_follow_up_call_never_runs_a_hook_call_the_callers_choice_excludes(restore_callbacks, model_response):
+    hook: Final = _ChatHookLogger()
+
+    with pytest.raises(litellm.BadRequestError, match="tool_choice"):
+        await _acompletion_through_the_hook(
+            hook,
+            model_response(),
+            {"type": "function", "function": {"name": "get_weather"}},
+            _agentic_loop_tool_choice=_ALLOWS_ONLY_GET_WEATHER,
+        )
+
+    assert hook.runs == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_response", [_tool_call_model_response, _custom_tool_call_model_response])
+async def test_a_chat_hook_runs_a_call_the_choice_lists(restore_callbacks, model_response):
+    hook: Final = _ChatHookLogger()
+
+    response, mock_client = await _acompletion_through_the_hook(hook, model_response(), _ALLOWS_THE_HOOKS_CALL)
+
+    assert (hook.runs, mock_client.post.await_count) == (1, 1)
+    assert response.choices[0].message.content == "ran the hook"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_response", [_tool_call_model_response, _custom_tool_call_model_response])
+async def test_a_chat_hook_runs_a_tool_litellm_serves_itself_that_no_choice_can_list(
+    restore_callbacks, model_response
+):
+    hook: Final = _RetrievalHookLogger()
+
+    response, _ = await _acompletion_through_the_hook(hook, model_response(), _ALLOWS_ONLY_GET_WEATHER)
+
+    assert hook.runs == 1
+    assert response.choices[0].message.content == "ran the hook"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_choice",
+    [
+        {"type": "allowed_tools", "mode": "auto", "tools": []},
+        {"type": "allowed_tools", "mode": "auto", "tools": [{"type": "mcp", "name": ["get_weather"]}]},
+    ],
+)
+async def test_a_malformed_choice_dropped_by_drop_params_never_holds_back_the_chat_hooks(
+    restore_callbacks, tool_choice
+):
+    hook: Final = _ChatHookLogger()
+
+    response, _ = await _acompletion_through_the_hook(
+        hook, _tool_call_model_response(), tool_choice, drop_params=True
+    )
+
+    assert (hook.runs, response.choices[0].message.content) == (1, "ran the hook")

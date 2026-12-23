@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from pydantic import TypeAdapter
 
+from litellm.llms.anthropic.pass_through.messages.api_versions import requested_api_version
 from litellm.llms.anthropic.pass_through.messages.transformation import (
     DEFAULT_ANTHROPIC_API_VERSION,
     AnthropicMessagesConfig,
@@ -56,12 +57,19 @@ class AmazonMantleMessagesConfig(AmazonAnthropicClaudeMessagesConfig):
     model ID in the request body (unlike Bedrock Invoke which puts it in the URL).
     """
 
+    BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = (
+        AmazonAnthropicClaudeMessagesConfig.BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS | {"service_tier"}
+    )
+
     @property
     def beta_headers_provider(self) -> str:
         return "bedrock_mantle"
 
     def should_filter_anthropic_beta_headers(self) -> bool:
         return False
+
+    def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
+        return requested_api_version(headers)
 
     def get_complete_url(
         self,

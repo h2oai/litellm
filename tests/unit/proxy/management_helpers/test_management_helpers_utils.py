@@ -1,3 +1,4 @@
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -817,6 +818,10 @@ async def test_add_new_member_with_user_email_links_default_budget():
     mock_prisma_client.db.litellm_budgettable.create.assert_not_called()
 
 
+def _as_stored(data: Mapping[str, object]) -> dict[str, object]:
+    return {k: json.loads(v) if k == "model_max_budget" and isinstance(v, str) else v for k, v in data.items()}
+
+
 class _FakeBudgetTable:
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, object]] = {}
@@ -829,14 +834,14 @@ class _FakeBudgetTable:
         self, *, data: Mapping[str, object], include: Mapping[str, bool] | None = None
     ) -> LiteLLM_BudgetTable:
         budget_id: Final = str(data.get("budget_id") or uuid.uuid4())
-        self.rows[budget_id] = {**data, "budget_id": budget_id}
+        self.rows[budget_id] = {**_as_stored(data), "budget_id": budget_id}
         return self._record(budget_id)
 
     async def find_unique(self, *, where: Mapping[str, str]) -> LiteLLM_BudgetTable | None:
         return self._record(where["budget_id"]) if where["budget_id"] in self.rows else None
 
     async def update(self, *, where: Mapping[str, str], data: Mapping[str, object]) -> LiteLLM_BudgetTable:
-        self.rows[where["budget_id"]] = {**self.rows[where["budget_id"]], **data}
+        self.rows[where["budget_id"]] = {**self.rows[where["budget_id"]], **_as_stored(data)}
         return self._record(where["budget_id"])
 
 
@@ -1446,3 +1451,38 @@ async def test_add_new_member_runs_every_write_on_the_caller_transaction(new_mem
     prisma_client.db.assert_not_called()
     prisma_client.get_data.assert_not_awaited()
     prisma_client.insert_data.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_max_budget",
+    [{"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}, None],
+    ids=["model-keyed-dict", "none"],
+)
+async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
+    model_max_budget: Mapping[str, object] | None,
+) -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy.management_helpers.utils import _clone_team_default_budget_for_member
+
+    budget_table: Final = MagicMock()
+    budget_table.find_unique = AsyncMock(
+        return_value=LiteLLM_BudgetTable(budget_id="default", max_budget=5.0, model_max_budget=model_max_budget)
+    )
+    budget_table.create = AsyncMock(return_value=SimpleNamespace(budget_id="clone"))
+
+    budget_id: Final = await _clone_team_default_budget_for_member(
+        prisma_client=MagicMock(),
+        default_team_budget_id="default",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        litellm_proxy_admin_name="admin",
+        tx=SimpleNamespace(litellm_budgettable=budget_table),
+    )
+
+    assert budget_id == "clone"
+    written: Final = budget_table.create.await_args.kwargs["data"]
+    if model_max_budget is None:
+        assert "model_max_budget" not in written
+    else:
+        assert written["model_max_budget"] == json.dumps(model_max_budget)
+    assert written["max_budget"] == 5.0

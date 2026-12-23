@@ -3,12 +3,14 @@ to exactly one category, wire values never carry upstream prose, and single-upst
 stay truthful to who failed."""
 
 import sys
+from collections.abc import Callable
 from typing import Final
 
 if sys.version_info < (3, 11):  # BaseExceptionGroup is a builtin only from 3.11
     from exceptiongroup import BaseExceptionGroup
 
 import httpx
+import httpx2
 import pytest
 from mcp import MCPError
 from mcp.types import ErrorData
@@ -17,6 +19,7 @@ from litellm.proxy._experimental.mcp_server.exceptions import (
     MCPServerListError,
     MCPUpstreamAuthError,
 )
+from litellm.proxy._experimental.mcp_server.outbound_credentials.types import CredError
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import (
     ServerListFault,
     ServerListOk,
@@ -131,21 +134,51 @@ def test_single_upstream_http_status_is_truthful(tag, status_code, expected):
 
 
 @pytest.mark.asyncio
-async def test_cancelled_fetch_is_a_classified_fault_not_a_healthy_empty_server():
-    """A cancelled per-server fetch must not masquerade as ok(tool_count=0): cancellation was already
-    suppressed before the outcome plumbing existed, so it stays suppressed, but as an internal fault
-    the outcome reporting can see."""
+@pytest.mark.parametrize("cancel_message", [None, "client disconnected"])
+async def test_cancelled_fetch_propagates_instead_of_masquerading_as_a_healthy_empty_server(cancel_message: str | None):
+    """A cancelled per-server fetch must not masquerade as ok(tool_count=0), and it is not an upstream
+    fault either: the caller cancelled it (a sibling server already answered, or the request went
+    away), so the cancellation propagates instead of being logged as a listing failure."""
     import asyncio
-    from unittest.mock import AsyncMock, MagicMock
+    from unittest.mock import MagicMock
 
     from litellm.proxy._experimental.mcp_server.mcp_server_manager import MCPServerManager
 
     manager = MCPServerManager()
     client = MagicMock()
-    client.list_tools = AsyncMock(side_effect=asyncio.CancelledError())
+    started = asyncio.Event()
+
+    async def list_tools(raise_on_error: bool = False) -> list[object]:
+        started.set()
+        await asyncio.Event().wait()
+        return []
+
+    client.list_tools = list_tools
+    listing = asyncio.create_task(manager._fetch_tools_with_timeout(client, "cancelled_srv"))
+    await started.wait()
+    listing.cancel(cancel_message)
+
+    with pytest.raises(asyncio.CancelledError):
+        await listing
+
+
+@pytest.mark.asyncio
+async def test_client_side_cancelled_error_is_a_classified_fault_not_a_cancellation():
+    """The MCP client raises its own CancelledError when a session's teardown outlives its cleanup
+    budget while the listing task keeps running. That is one server's fault, so it classifies as an
+    internal listing failure instead of cancelling the aggregate listing around it."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.experimental_mcp_client.client import SESSION_CLEANUP_TIMEOUT_MESSAGE
+    from litellm.proxy._experimental.mcp_server.mcp_server_manager import MCPServerManager
+
+    manager = MCPServerManager()
+    client = MagicMock()
+    client.list_tools = AsyncMock(side_effect=asyncio.CancelledError(SESSION_CLEANUP_TIMEOUT_MESSAGE))
 
     with pytest.raises(MCPServerListError) as exc_info:
-        await manager._fetch_tools_with_timeout(client, "cancelled_srv")
+        await manager._fetch_tools_with_timeout(client, "slow_teardown_srv")
 
     assert exc_info.value.fault.tag == "internal"
 
@@ -267,3 +300,88 @@ def test_pure_non_auth_response_still_classifies_upstream_error():
     fault = classify_list_exception(exc)
     assert fault.tag == "upstream_error"
     assert fault.status_code == 502
+
+
+@pytest.mark.parametrize("status, challenge, expected", [
+    (403, 'Bearer error="insufficient_scope", scope="tools.write"', "tools.write"),
+    (403, 'bEaReR error=insufficient_scope, scope="tools.read tools.write"', "tools.read tools.write"),
+    (403, 'Bearer error="insufficient_scope"', ""),
+        (403, 'Bearer error="insufficient_scope", scope=', None),
+    (403, 'Bearer error="insufficient_scope", scope', None),
+    (401, 'Bearer error="insufficient_scope", scope="tools.write"', None),
+    (403, 'Bearer error="invalid_token", scope="tools.write"', None),
+    (403, '', None),
+    (403, 'Basic error="insufficient_scope", scope="tools.write"', None),
+    (403, 'Bearer error_description="error=insufficient_scope", scope="tools.write"', None),
+    (403, 'Bearer error="insufficient_scope", error="invalid_token"', None),
+    (403, 'Bearer error="insufficient_scope", scope="tools.write\r\ninjected"', None),
+    (403, 'Bearer error="insufficient_scope", scope="tools.write", Basic realm="other"', None),
+])
+@pytest.mark.parametrize("client", ["httpx", "httpx2"])
+def test_managed_scope_step_up_only_accepts_unambiguous_bearer_challenges(status, challenge, expected, client):
+    import httpx2
+
+    from litellm.proxy._experimental.mcp_server.faults.list_outcomes import upstream_insufficient_scope
+
+    transport = httpx if client == "httpx" else httpx2
+    response = transport.Response(status, headers={"www-authenticate": challenge}, request=transport.Request("POST", "https://peer.test/mcp"))
+    cause = transport.HTTPStatusError("upstream rejected", request=response.request, response=response)
+    wrapped = RuntimeError("transport failure")
+    wrapped.__cause__ = cause
+    assert upstream_insufficient_scope(wrapped) == expected
+
+
+@pytest.mark.parametrize(
+    ("error_factory", "expected_fault"),
+    (
+        (lambda: CredError.of_upstream_unavailable("token endpoint down"), "unreachable"),
+        (lambda: CredError.of_misconfigured("bad client"), "internal"),
+    ),
+)
+def test_per_user_refresh_failure_does_not_become_a_sign_in_challenge(
+    error_factory: Callable[[], CredError], expected_fault: str
+) -> None:
+    from litellm.proxy._experimental.mcp_server.faults.list_outcomes import raise_classified_list_failure
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
+
+    request: Final = httpx2.Request("POST", "https://upstream.example.com/mcp")
+    response: Final = httpx2.Response(401, request=request)
+    response.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION] = error_factory()
+    exc: Final = httpx2.HTTPStatusError("rejected", request=request, response=response)
+
+    with pytest.raises(MCPServerListError) as exc_info:
+        raise_classified_list_failure(exc, "srv")
+    assert exc_info.value.fault.tag == expected_fault
+
+
+def test_per_user_dead_grant_listing_is_a_gateway_managed_reauth_challenge():
+    from litellm.proxy._experimental.mcp_server.faults.list_outcomes import raise_classified_list_failure
+    from litellm.proxy._experimental.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
+
+    request: Final = httpx2.Request("POST", "https://upstream.example.com/mcp")
+    response: Final = httpx2.Response(
+        401,
+        headers={"www-authenticate": 'Bearer resource_metadata="https://upstream.example.com/.well-known"'},
+        request=request,
+    )
+    response.extensions[PER_USER_OAUTH_RECOVERY_EXTENSION] = CredError.of_unauthorized("sign in again")
+    exc: Final = httpx2.HTTPStatusError("rejected", request=request, response=response)
+
+    with pytest.raises(MCPUpstreamAuthError) as exc_info:
+        raise_classified_list_failure(exc, "srv")
+
+    assert exc_info.value.managed_reauth is True
+
+
+def test_managed_reauth_on_a_multi_server_route_uses_aggregate_resource_metadata():
+    error: Final = MCPUpstreamAuthError(
+        status_code=401,
+        www_authenticate='Bearer resource_metadata="https://upstream.example.com/.well-known"',
+        server_name="alpha",
+        managed_reauth=True,
+    ).to_http_exception("https://gateway.example", "/alpha,beta/mcp")
+
+    assert (
+        error.headers["www-authenticate"]
+        == 'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource"'
+    )

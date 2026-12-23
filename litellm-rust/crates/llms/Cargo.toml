@@ -20,6 +20,7 @@ litellm-framer.workspace = true
 litellm-http.workspace = true
 litellm-secrets.workspace = true
 litellm-python-compat.workspace = true
+litellm-router-types.workspace = true
 base64.workspace = true
 bytes.workspace = true
 data-url = "0.3.2"
@@ -33,6 +34,7 @@ strum.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]

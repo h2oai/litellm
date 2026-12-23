@@ -1,8 +1,9 @@
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, MutableMapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -18,9 +19,11 @@ from litellm.llms.anthropic.chat.transformation import (
     AnthropicConfig,
 )
 from litellm.llms.anthropic.common_utils import (
+    OBJECT_MAPPING_ADAPTER,
     AnthropicModelInfo,
-    thinking_block_binding,
+    carried_thinking_keys,
     validated_object_mapping,
+    without_unsupported_server_side_fallback_beta,
 )
 from litellm.llms.anthropic.pass_through.messages.transformation import (
     AnthropicMessagesConfig,
@@ -31,24 +34,32 @@ from litellm.llms.base_llm.anthropic_messages.transformation import (
 from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
     AmazonInvokeConfig,
+    bedrock_invoke_guardrail_headers,
 )
 from litellm.llms.bedrock.common_utils import (
     BedrockError,
     apply_bedrock_invoke_structured_output,
+    bedrock_capability_model,
+    bedrock_supports_per_turn_control,
     bedrock_supports_tool_search,
     ensure_bedrock_anthropic_messages_tool_names,
     get_anthropic_beta_from_headers,
-    is_claude_4_5_on_bedrock,
+    is_bedrock_native_output_rejection,
     normalize_bedrock_opus_output_config_effort,
     normalize_custom_field_on_tools,
     normalize_tool_input_schema_types_for_bedrock_invoke,
+    requests_opt_in_native_output,
+    requests_output_config_format,
     strip_unsupported_bedrock_invoke_output_config_keys,
+    supports_bedrock_prompt_cache_ttl,
     tools_without_eager_input_streaming,
+    warn_bedrock_native_output_rejected,
 )
 from litellm.llms.bedrock.request_metadata import (
     bedrock_request_metadata_headers,
     merge_bedrock_invoke_headers,
 )
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, aiter_bytes_then_close
 from litellm.types.llms.anthropic import (
     ANTHROPIC_BETA_HEADER_VALUES,
     ANTHROPIC_FINE_GRAINED_TOOL_STREAMING_BETA_HEADER,
@@ -66,6 +77,9 @@ if TYPE_CHECKING:
     LiteLLMLoggingObj = _LiteLLMLoggingObj
 else:
     LiteLLMLoggingObj = Any
+
+
+_MODEL_INFO: Final[TypeAdapter[Mapping[str, object] | None]] = TypeAdapter(Mapping[str, object] | None)
 
 
 class AmazonAnthropicClaudeMessagesConfig(
@@ -86,12 +100,29 @@ class AmazonAnthropicClaudeMessagesConfig(
         return "bedrock"
 
     @property
-    def _carries_thinking_block_binding(self) -> bool:
-        return type(self) is AmazonAnthropicClaudeMessagesConfig
-
-    @property
     def beta_headers_provider(self) -> str:
         return self.custom_llm_provider or "bedrock"
+
+    def _drop_clear_thinking_edits(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+        custom_llm_provider: str,
+        max_tokens: int | None,
+        *,
+        warn: bool = True,
+        effort_decided: bool = False,
+    ) -> None:
+        """Keep the clear_thinking edit: it makes
+        ``_ensure_thinking_for_clear_thinking_context_management`` add thinking back,
+        and ``_filter_context_management_for_bedrock_invoke`` strips it before sending."""
+
+    def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
+        if bedrock_supports_per_turn_control(
+            model, _MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None))
+        ):
+            return frozenset({ANTHROPIC_BETA_HEADER_VALUES.PER_TURN_CONTROL_2026_07_01.value})
+        return frozenset()
 
     BEDROCK_INVOKE_ALLOWED_TOP_LEVEL_FIELDS = frozenset(BedrockInvokeAnthropicMessagesRequest.__annotations__.keys())
 
@@ -107,18 +138,47 @@ class AmazonAnthropicClaudeMessagesConfig(
         BaseAnthropicMessagesConfig.__init__(self, **kwargs)
         AmazonInvokeConfig.__init__(self, **kwargs)
 
+    def native_output_fallback_litellm_params(
+        self,
+        model: str,
+        anthropic_messages_optional_request_params: Mapping[str, object],
+        litellm_params: GenericLiteLLMParams,
+    ) -> GenericLiteLLMParams | None:
+        model_info: Final = _MODEL_INFO.validate_python(litellm_params.model_info)
+        if not requests_opt_in_native_output(model, anthropic_messages_optional_request_params, model_info):
+            return None
+        return litellm_params.model_copy(
+            update={"model_info": {**(model_info or {}), "supports_bedrock_native_structured_output": False}}
+        )
+
+    def should_retry_anthropic_messages_without_native_output(
+        self, e: httpx.HTTPStatusError, request_body: Mapping[str, object], model: str
+    ) -> bool:
+        if not requests_output_config_format(request_body) or not is_bedrock_native_output_rejection(
+            e.response.status_code, e.response.text
+        ):
+            return False
+        warn_bedrock_native_output_rejected(model, e.response.text)
+        return True
+
     def validate_anthropic_messages_environment(
         self,
         headers: dict,
         model: str,
-        messages: list[Any],
+        messages: list[object],
         optional_params: dict,
         litellm_params: dict,
         api_key: str | None = None,
         api_base: str | None = None,
     ) -> tuple[dict, str | None]:
+        raw_guardrail_config: Final = litellm_params.get("guardrailConfig")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # litellm_params is an untyped dict param
+        guardrail_headers: Final = (
+            ()
+            if raw_guardrail_config is None
+            else tuple(bedrock_invoke_guardrail_headers(raw_guardrail_config).items())  # pyright: ignore[reportUnknownArgumentType]  # read from the untyped dict param
+        )
         owned_names, metadata_headers = bedrock_request_metadata_headers(litellm_params)
-        return merge_bedrock_invoke_headers(headers, (), metadata_headers, owned_names), api_base
+        return merge_bedrock_invoke_headers(headers, guardrail_headers, metadata_headers, owned_names), api_base  # pyright: ignore[reportUnknownArgumentType]  # headers is an untyped dict param
 
     def sign_request(
         self,
@@ -176,9 +236,9 @@ class AmazonAnthropicClaudeMessagesConfig(
             anthropic_messages_request: The request dictionary to modify in-place
             model: The model name to check if it supports ttl
         """
-        is_claude_4_5 = False
+        supports_ttl = False
         if model:
-            is_claude_4_5 = self._is_claude_4_5_on_bedrock(model)
+            supports_ttl = self._supports_prompt_cache_ttl(model)
 
         def _sanitize_cache_control(cache_control: dict) -> None:
             if not isinstance(cache_control, dict):
@@ -188,7 +248,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             # Remove ttl for models that don't support it
             if "ttl" in cache_control:
                 ttl: Final = cache_control["ttl"]
-                if is_claude_4_5 and ttl in ["5m", "1h"]:
+                if supports_ttl and ttl in ["5m", "1h"]:
                     return
                 cache_control.pop("ttl", None)
 
@@ -258,6 +318,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         self,
         anthropic_messages_request: dict,
         model: str,
+        drop_params: bool,
     ) -> bool:
         """
         Bedrock rejects ``clear_thinking_20251015`` context-management edits unless
@@ -294,7 +355,9 @@ class AmazonAnthropicClaudeMessagesConfig(
                 return False
             if t == "enabled":
                 budget_tokens: Final = self._resolve_clear_thinking_budget_tokens(thinking.get("budget_tokens"))
-                self._inject_adaptive_thinking_for_clear_thinking(anthropic_messages_request, budget_tokens, model)
+                self._inject_adaptive_thinking_for_clear_thinking(
+                    anthropic_messages_request, budget_tokens, model, drop_params
+                )
                 return True
             verbose_logger.debug(
                 "Bedrock clear_thinking_20251015: replacing thinking=%s with minimal thinking config",
@@ -313,7 +376,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             return False
 
         if is_adaptive_thinking_model:
-            self._inject_adaptive_thinking_for_clear_thinking(anthropic_messages_request, budget, model)
+            self._inject_adaptive_thinking_for_clear_thinking(anthropic_messages_request, budget, model, drop_params)
             return True
 
         anthropic_messages_request["thinking"] = {
@@ -346,7 +409,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         return "low"
 
     def _inject_adaptive_thinking_for_clear_thinking(
-        self, anthropic_messages_request: dict, budget_tokens: int, model: str
+        self, anthropic_messages_request: dict, budget_tokens: int, model: str, drop_params: bool
     ) -> None:
         """Adaptive-thinking models (Opus 4.7/4.8, Fable 5) reject
         ``thinking.type=enabled`` on Bedrock. Use ``thinking.type=adaptive`` plus
@@ -357,13 +420,11 @@ class AmazonAnthropicClaudeMessagesConfig(
             output_config = {}
         output_config.setdefault("effort", self._effort_from_thinking_budget(budget_tokens))
         thinking: Final = validated_object_mapping(anthropic_messages_request.get("thinking"))
-        display: Final = thinking.get("display") if thinking is not None else None
+        carried: Final = carried_thinking_keys(
+            thinking or {}, rebuilt_keys=frozenset(("type", "budget_tokens")), drop_params=drop_params
+        )
         anthropic_messages_request["output_config"] = output_config
-        anthropic_messages_request["thinking"] = {
-            **(thinking_block_binding(thinking) if self._carries_thinking_block_binding else {}),
-            "type": "adaptive",
-            **({} if display is None else {"display": display}),
-        }
+        anthropic_messages_request["thinking"] = {**carried, "type": "adaptive"}
         verbose_logger.debug(
             "Bedrock clear_thinking_20251015: injected adaptive thinking with effort=%s for model=%s",
             output_config.get("effort"),
@@ -389,19 +450,9 @@ class AmazonAnthropicClaudeMessagesConfig(
         ]
         return any(pattern in model_lower for pattern in opus_4_5_patterns)
 
-    def _is_claude_4_5_on_bedrock(self, model: str) -> bool:
-        """
-        Check if the model is Claude 4.5 on Bedrock.
-
-        Claude Sonnet 4.5, Haiku 4.5, and Opus 4.5 support 1-hour prompt caching.
-
-        Args:
-            model: The model name
-
-        Returns:
-            True if the model is Claude 4.5
-        """
-        return is_claude_4_5_on_bedrock(model)
+    def _supports_prompt_cache_ttl(self, model: str) -> bool:
+        """Whether Bedrock accepts a ``ttl`` on prompt ``cache_control`` for ``model``."""
+        return supports_bedrock_prompt_cache_ttl(model)
 
     def _supports_tool_search_on_bedrock(self, model: str) -> bool:
         """
@@ -522,6 +573,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         headers: dict,
         anthropic_messages_request: dict,
         injected_thinking_for_clear_thinking: bool,
+        litellm_params: GenericLiteLLMParams,
     ) -> list[str]:
         anthropic_model_info: Final = AnthropicModelInfo()
         tools: Final = anthropic_messages_optional_request_params.get("tools")
@@ -583,16 +635,22 @@ class AmazonAnthropicClaudeMessagesConfig(
         if "tool-search-tool-2025-10-19" in beta_set:
             beta_set.add("tool-examples-2025-10-29")
 
+        model_supported_betas: Final = self.model_specific_anthropic_betas(model, litellm_params) & user_beta_set
         beta_provider: Final = self.beta_headers_provider
         filtered_betas: Final = sorted(
-            filter_and_transform_beta_headers(
-                beta_headers=list(beta_set),
-                provider=beta_provider,
-            )
+            {
+                *filter_and_transform_beta_headers(
+                    beta_headers=list(beta_set),
+                    provider=beta_provider,
+                ),
+                *model_supported_betas,
+            }
         )
 
         dropped_user_betas: Final = sorted(
-            b for b in user_beta_set if not filter_and_transform_beta_headers([b], provider=beta_provider)
+            b
+            for b in user_beta_set - model_supported_betas
+            if not filter_and_transform_beta_headers([b], provider=beta_provider)
         )
         if dropped_user_betas:
             verbose_logger.warning(
@@ -602,7 +660,15 @@ class AmazonAnthropicClaudeMessagesConfig(
                 dropped_user_betas,
             )
 
-        return filtered_betas
+        return list(
+            without_unsupported_server_side_fallback_beta(
+                filtered_betas,
+                model=bedrock_capability_model(model, getattr(litellm_params, "base_model", None)),
+                custom_llm_provider="bedrock",
+                model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
+                drop_params=getattr(litellm_params, "drop_params", None),
+            )
+        )
 
     @staticmethod
     def _reject_unsupported_web_search_tools(anthropic_messages_request: dict[str, object], model: str) -> None:
@@ -686,6 +752,7 @@ class AmazonAnthropicClaudeMessagesConfig(
     ) -> dict:
         requested_thinking: Final = anthropic_messages_optional_request_params.get("thinking")
         requested_display_updates: Final = AnthropicModelInfo().is_thinking_display_updates_used(requested_thinking)
+        drop_params: Final = getattr(litellm_params, "drop_params", None) is True
         self._clamp_adaptive_reasoning_effort_for_bedrock(
             model=model,
             optional_params=anthropic_messages_optional_request_params,
@@ -705,8 +772,11 @@ class AmazonAnthropicClaudeMessagesConfig(
             and translated_thinking.get("type") == "adaptive"
         ):
             anthropic_messages_request["thinking"] = {
-                **(thinking_block_binding(translated_thinking) if self._carries_thinking_block_binding else {}),
-                "type": "adaptive",
+                **carried_thinking_keys(
+                    OBJECT_MAPPING_ADAPTER.validate_python(translated_thinking),
+                    rebuilt_keys=frozenset(("display",)),
+                    drop_params=drop_params,
+                ),
                 "display": "updates",
             }
         self._normalize_system_role_messages(anthropic_messages_request, model=model)
@@ -731,6 +801,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         injected_thinking_for_clear_thinking: Final = self._ensure_thinking_for_clear_thinking_context_management(
             anthropic_messages_request=anthropic_messages_request,
             model=model,
+            drop_params=drop_params,
         )
 
         # 4. Remove `ttl` field from cache_control in messages (Bedrock doesn't support it for older models)
@@ -746,6 +817,7 @@ class AmazonAnthropicClaudeMessagesConfig(
         apply_bedrock_invoke_structured_output(
             model=model,
             request_body=anthropic_messages_request,
+            model_info=_MODEL_INFO.validate_python(getattr(litellm_params, "model_info", None)),
         )
         normalize_bedrock_opus_output_config_effort(
             model=model,
@@ -770,6 +842,7 @@ class AmazonAnthropicClaudeMessagesConfig(
             headers=headers,
             anthropic_messages_request=anthropic_messages_request,
             injected_thinking_for_clear_thinking=injected_thinking_for_clear_thinking,
+            litellm_params=litellm_params,
         )
 
         if filtered_betas:
@@ -811,7 +884,8 @@ class AmazonAnthropicClaudeMessagesConfig(
             model=model,
         )
         completion_stream: Final = aws_decoder.aiter_bytes(
-            httpx_response.aiter_bytes(), response_headers=httpx_response.headers
+            aiter_bytes_then_close(httpx_response),
+            response_headers=httpx_response.headers,
         )
         # Convert decoded Bedrock events to Server-Sent Events expected by Anthropic clients.
         return self.bedrock_sse_wrapper(
@@ -883,7 +957,7 @@ class AmazonAnthropicClaudeMessagesConfig(
     @staticmethod
     async def _promote_message_stop_usage(
         completion_stream: AsyncIterator[bytes | GenericStreamingChunk | ModelResponseStream | dict],
-    ) -> AsyncIterator[bytes | GenericStreamingChunk | ModelResponseStream | dict]:
+    ) -> AsyncIterator[bytes | GenericStreamingChunk | ModelResponseStream | Mapping[str, object]]:
         """
         Promote cache usage fields onto message_delta from message_stop (and,
         when stop lacks them, from message_start).  Ensures the final usage
@@ -893,69 +967,72 @@ class AmazonAnthropicClaudeMessagesConfig(
         pending_delta: dict[str, Any] | None = None
         start_usage_snapshot: Mapping[str, object] | None = None
 
-        async for chunk in completion_stream:
-            if not isinstance(chunk, dict):
+        try:
+            async for chunk in completion_stream:
+                if not isinstance(chunk, dict):
+                    if pending_delta is not None:
+                        yield pending_delta
+                        pending_delta = None
+                    yield chunk
+                    continue
+
+                chunk_type = chunk.get("type")
+
+                if chunk_type == "message_start":
+                    msg: dict[str, object] = cast(dict[str, object], chunk.get("message") or {})
+                    u = msg.get("usage")
+                    if isinstance(u, dict):
+                        start_usage_snapshot = dict(u)
+                    if pending_delta is not None:
+                        yield pending_delta
+                        pending_delta = None
+                    yield chunk
+                    continue
+
+                if chunk_type == "message_delta":
+                    pending_delta = cast(dict[str, Any], chunk)
+                    continue
+
+                if chunk_type == "message_stop" and pending_delta is not None:
+                    stop_usage = dict(chunk.get("usage") or {})
+                    delta_usage = dict(pending_delta.get("usage") or {})
+
+                    for field in _CACHE_FIELDS:
+                        if field in stop_usage:
+                            delta_usage[field] = stop_usage[field]
+
+                    raw_input = stop_usage.get("input_tokens")
+                    if raw_input is not None:
+                        delta_usage["input_tokens"] = raw_input if isinstance(raw_input, int) else 0
+
+                    AmazonAnthropicClaudeMessagesConfig._merge_message_start_cache_into_delta_usage(
+                        delta_usage, start_usage_snapshot
+                    )
+
+                    if delta_usage:
+                        pending_delta["usage"] = delta_usage
+
+                    yield pending_delta
+                    pending_delta = None
+                    yield chunk
+                    continue
+
                 if pending_delta is not None:
                     yield pending_delta
                     pending_delta = None
+
                 yield chunk
-                continue
 
-            chunk_type = chunk.get("type")
-
-            if chunk_type == "message_start":
-                msg: dict[str, object] = cast(dict[str, Any], chunk.get("message") or {})
-                u = msg.get("usage")
-                if isinstance(u, dict):
-                    start_usage_snapshot = dict(u)
-                if pending_delta is not None:
-                    yield pending_delta
-                    pending_delta = None
-                yield chunk
-                continue
-
-            if chunk_type == "message_delta":
-                pending_delta = cast(dict[str, Any], chunk)
-                continue
-
-            if chunk_type == "message_stop" and pending_delta is not None:
-                stop_usage = dict(chunk.get("usage") or {})
+            if pending_delta is not None:
                 delta_usage = dict(pending_delta.get("usage") or {})
-
-                for field in _CACHE_FIELDS:
-                    if field in stop_usage:
-                        delta_usage[field] = stop_usage[field]
-
-                raw_input = stop_usage.get("input_tokens")
-                if raw_input is not None:
-                    delta_usage["input_tokens"] = raw_input if isinstance(raw_input, int) else 0
-
                 AmazonAnthropicClaudeMessagesConfig._merge_message_start_cache_into_delta_usage(
                     delta_usage, start_usage_snapshot
                 )
-
                 if delta_usage:
                     pending_delta["usage"] = delta_usage
-
                 yield pending_delta
-                pending_delta = None
-                yield chunk
-                continue
-
-            if pending_delta is not None:
-                yield pending_delta
-                pending_delta = None
-
-            yield chunk
-
-        if pending_delta is not None:
-            delta_usage = dict(pending_delta.get("usage") or {})
-            AmazonAnthropicClaudeMessagesConfig._merge_message_start_cache_into_delta_usage(
-                delta_usage, start_usage_snapshot
-            )
-            if delta_usage:
-                pending_delta["usage"] = delta_usage
-            yield pending_delta
+        finally:
+            await aclose_if_supported(completion_stream)
 
 
 class AmazonAnthropicClaudeMessagesStreamDecoder(AWSEventStreamDecoder):

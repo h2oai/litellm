@@ -1,22 +1,32 @@
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import traceback
 import uuid
+from collections.abc import Sequence
+from datetime import timedelta
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+import httpx
+from collections.abc import Mapping
+import copy
+from litellm.constants import EXACT_CACHE_NO_PARTITION, EXACT_CACHE_PARTITION_METADATA_KEY
 import pytest
+import respx
 
 import litellm
-from litellm import completion, embedding
+from litellm import acompletion, aembedding, completion, embedding
 import litellm.caching.redis_cache as redis_cache_module
 from litellm._internal_context import current_service_target
 from litellm.caching.caching import Cache, CacheMode, response_cache_phase
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.dual_cache import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache, _RedisTimeoutLogThrottle
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION, LiteLLMCacheType, SemanticCacheScope
 from litellm.types.utils import Embedding, EmbeddingResponse, Usage
 
@@ -28,6 +38,13 @@ messages = [{"role": "user", "content": "who is ishaan 5222"}]
 @pytest.fixture
 def preserve_litellm_set_verbose(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(litellm, "set_verbose", litellm.set_verbose)
+
+
+@pytest.fixture
+def redis_client_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("redis.Redis.info", lambda *args, **kwargs: {"redis_version": "7.2.0"})
+    monkeypatch.setattr("redis.Redis.ping", lambda *args, **kwargs: True)
+    monkeypatch.setattr("redis.asyncio.Redis.ping", AsyncMock(return_value=True))
 
 
 def test_cache_key_debug_log_does_not_include_prompt_material(caplog):
@@ -116,6 +133,40 @@ def test_get_per_item_prompt_tokens_distributes_with_remainder():
     per_item = [cache._get_per_item_prompt_tokens(result, i) for i in range(3)]
     assert sum(per_item) == 10  # 4 + 3 + 3
     assert per_item == [4, 3, 3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("item_usage", [[{"prompt_tokens": 1}, {"prompt_tokens": 2}], None])
+async def test_an_upstream_item_usage_key_still_caches_each_embedding_input(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, item_usage: object
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    route: Final = respx_mock.post("http://upstream.test/v1/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [{"object": "embedding", "index": index, "embedding": [0.1, 0.2]} for index in range(2)],
+                "model": "m",
+                "usage": {"prompt_tokens": 3, "total_tokens": 3},
+                "item_usage": item_usage,
+            },
+        )
+    )
+
+    async def embed(input: Sequence[str]) -> EmbeddingResponse:
+        return await aembedding(
+            model="openai_like/m", input=input, api_base="http://upstream.test/v1", api_key="upstream-test-key"
+        )
+
+    await embed(["alpha", "beta"])
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    hit: Final = await embed(["alpha"])
+
+    assert route.call_count == 1
+    assert hit.usage.prompt_tokens == 2
 
 
 def _semantic_cache(**cache_kwargs):
@@ -254,6 +305,149 @@ def test_semantic_cache_key_still_separates_models_and_params():
     ) != cache.get_cache_key(model="gpt-4o-mini", messages=messages, temperature=1, metadata=dict(tenant))
 
 
+_SKY_QUESTION: Final = [{"role": "user", "content": "What color is the sky?"}]
+_SKY_QUESTION_UNSCOPED_KEY: Final = bytes.fromhex("0cccdb27 7bfd0d16 37a4a033 621e2d60 a57e0188 ce818e26 3771cb80 bd3ff9a9").hex()
+_TEAM_A_PARTITION: Final = bytes.fromhex("e7ca10db 5f804c75 5b85896a 23adb4d3 d79a0cf2 f96f47f6 98019dee 5b926264").hex()
+_TEAM_A_SKY_KEY: Final = f"{_SKY_QUESTION_UNSCOPED_KEY}:{_TEAM_A_PARTITION}"
+
+
+def _proxy_stamp(partition: str | None) -> Mapping[str, object]:
+    return {
+        "user_api_key": "hash-a",
+        "user_api_key_hash": "hash-a",
+        "user_api_key_org_id": "org-a",
+        "user_api_key_team_id": "team-a",
+        "user_api_key_user_id": "user-a",
+        "user_api_key_end_user_id": "alice",
+        **({} if partition is None else {EXACT_CACHE_PARTITION_METADATA_KEY: partition}),
+    }
+
+
+def _sky_key(response_cache: Cache, request: Mapping[str, object]) -> str:
+    return response_cache.get_cache_key(model="gpt-5.6", messages=_SKY_QUESTION, **request)
+
+
+@pytest.mark.parametrize(
+    "sdk_request",
+    [
+        {},
+        {"metadata": {"user_api_key": None, "tags": ["sdk"]}},
+        {"metadata": _proxy_stamp(None)},
+        {"litellm_params": {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}},
+    ],
+    ids=["no_metadata", "metadata_without_identity", "identity_without_partition", "partition_in_litellm_params"],
+)
+def test_exact_cache_key_without_a_partition_is_the_unscoped_request_hash(sdk_request: Mapping[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    assert _sky_key(cache, copy.deepcopy(sdk_request)) == _SKY_QUESTION_UNSCOPED_KEY
+    assert (
+        _sky_key(cache, {"cache": {"namespace": "ns"}, **copy.deepcopy(sdk_request)})
+        == f"ns:{_SKY_QUESTION_UNSCOPED_KEY}"
+    )
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+def test_exact_cache_key_appends_the_stamped_partition(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamp: Final = {stamp_field: _proxy_stamp(_TEAM_A_PARTITION)}
+    assert _sky_key(cache, stamp) == _TEAM_A_SKY_KEY
+    assert _sky_key(cache, {"cache": {"namespace": "ns"}, **stamp}) == f"ns:{_TEAM_A_SKY_KEY}"
+
+
+def test_exact_cache_key_reads_the_litellm_metadata_partition_before_metadata() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    stamped: Final = {"litellm_metadata": _proxy_stamp(_TEAM_A_PARTITION), "metadata": _proxy_stamp("another-team")}
+    assert _sky_key(cache, stamped) == _TEAM_A_SKY_KEY
+
+
+def test_semantic_cache_scope_does_not_change_exact_cache_keys() -> None:
+    stamp: Final = {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}
+    key_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="key"), stamp)
+    end_user_scope: Final = _sky_key(Cache(type=LiteLLMCacheType.LOCAL, semantic_cache_scope="end_user"), stamp)
+    assert key_scope == end_user_scope == _TEAM_A_SKY_KEY
+
+
+@pytest.mark.parametrize(
+    ("semantic_cache_scope", "expected_key"),
+    [
+        ("key", bytes.fromhex("8e23cc69 c894f3df 39074877 876a38a3 4439ef4a d5898e9f 4a788532 d6eb67b1").hex()),
+        ("end_user", bytes.fromhex("6f91b5bd e65d90b1 bf6bedea c184ba00 8918f093 695c5548 bea5b84a 46f6c814").hex()),
+    ],
+)
+def test_semantic_cache_key_ignores_the_exact_cache_partition(semantic_cache_scope: str, expected_key: str) -> None:
+    cache: Final = _semantic_cache(semantic_cache_scope=semantic_cache_scope)
+    assert _sky_key(cache, {"metadata": _proxy_stamp(None)}) == expected_key
+    assert _sky_key(cache, {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}) == expected_key
+
+
+def test_sdk_cache_key_reads_and_writes_that_exact_entry() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "sdk entry"}, cache_key="sdk-chosen-key")
+    assert cache.get_cache(cache_key="sdk-chosen-key") == {"answer": "sdk entry"}
+    assert _sky_key(cache, {"litellm_params": {"preset_cache_key": "sdk-preset"}}) == "sdk-preset"
+
+
+@pytest.mark.parametrize("caller_key_field", ["cache_key", "preset_cache_key"])
+def test_caller_chosen_cache_key_stays_inside_the_stamped_partition(caller_key_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    team_a: Final = {"metadata": _proxy_stamp(_TEAM_A_PARTITION)}
+    team_b: Final = {"metadata": _proxy_stamp("team-b-partition")}
+
+    def chosen(stamp: Mapping[str, object], key: str = "release-notes") -> dict[str, object]:
+        if caller_key_field == "cache_key":
+            return {"cache_key": key, **stamp}
+        return {"litellm_params": {"preset_cache_key": key}, **stamp}
+
+    cache.add_cache({"answer": "team a"}, model="gpt-5.6", messages=_SKY_QUESTION, **chosen(team_a))
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_a)) == {"answer": "team a"}
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **chosen(team_b)) is None
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **chosen({})) is None
+    assert cache.get_cache(cache_key=f"release-notes:{_TEAM_A_PARTITION}") == {"answer": "team a"}
+    team_a_key: Final = f"release-notes:{_TEAM_A_PARTITION}"
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_a, team_a_key)) == {"answer": "team a"}
+    assert cache.get_cache(model="gpt-5.6", messages=[], **chosen(team_b, team_a_key)) is None
+
+
+async def test_async_reads_scope_a_caller_chosen_cache_key_like_sync_reads() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    team_a: Final = _proxy_stamp(_TEAM_A_PARTITION)
+    await cache.async_add_cache({"answer": "team a"}, cache_key="release-notes", metadata=team_a)
+    assert await cache.async_get_cache(cache_key="release-notes", metadata=team_a) == {"answer": "team a"}
+    assert await cache.async_get_cache(cache_key="release-notes") is None
+    assert await cache.async_get_cache(cache_key="release-notes", metadata=_proxy_stamp("team-b-partition")) is None
+
+
+def test_an_entry_written_before_partitioning_is_not_read_by_a_partitioned_caller() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "written before the upgrade"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION) == {"answer": "written before the upgrade"}
+    assert cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, metadata=_proxy_stamp(_TEAM_A_PARTITION)) is None
+
+
+@pytest.mark.parametrize("stamp_field", ["metadata", "litellm_metadata"])
+async def test_request_stamped_with_no_partition_never_reads_or_writes_the_exact_cache(stamp_field: str) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.add_cache({"answer": "unscoped"}, cache_key=_SKY_QUESTION_UNSCOPED_KEY)
+    cache.add_cache({"answer": "chosen"}, cache_key="release-notes")
+    withheld: Final = {stamp_field: _proxy_stamp(EXACT_CACHE_NO_PARTITION)}
+    cache.add_cache({"answer": "written"}, model="gpt-5.6", messages=_SKY_QUESTION, **withheld)
+    await cache.async_add_cache({"answer": "written"}, cache_key="other-notes", **withheld)
+    reads: Final = (
+        cache.get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **withheld),
+        cache.get_cache(cache_key="release-notes", **withheld),
+        await cache.async_get_cache(model="gpt-5.6", messages=_SKY_QUESTION, **withheld),
+        await cache.async_get_cache(cache_key="release-notes", **withheld),
+        cache.resolve_cache_key({"cache_key": "release-notes", **withheld}),
+    )
+    assert reads == (None,) * len(reads)
+    assert sorted(cache.cache.cache_dict) == sorted([_SKY_QUESTION_UNSCOPED_KEY, "release-notes"])
+
+
+def test_semantic_cache_ignores_the_no_partition_stamp() -> None:
+    withheld: Final = {"metadata": _proxy_stamp(EXACT_CACHE_NO_PARTITION)}
+    assert _semantic_cache(semantic_cache_scope="key").should_use_cache(**withheld) is True
+
+
 def test_exact_cache_key_still_includes_prompt():
     cache = Cache(type=LiteLLMCacheType.LOCAL)
     key_a = cache.get_cache_key(model="gpt-4o-mini", messages=[{"role": "user", "content": "a"}])
@@ -276,6 +470,37 @@ def test_exact_cache_key_includes_anthropic_messages_params(anthropic_param):
     messages = [{"role": "user", "content": "which greek letter?"}]
     baseline = cache.get_cache_key(model="claude-sonnet-4-5", messages=messages)
     assert baseline != cache.get_cache_key(model="claude-sonnet-4-5", messages=messages, **anthropic_param)
+
+
+@pytest.mark.parametrize(
+    "summary_ask",
+    [
+        {"reasoning_summary": "auto"},
+        {"reasoningSummary": "auto"},
+        {"extra_body": {"reasoning_summary": "auto"}},
+        {"extra_body": {"reasoningSummary": "auto"}},
+    ],
+    ids=["top_level", "top_level_camel", "extra_body", "extra_body_camel"],
+)
+def test_exact_cache_key_includes_the_reasoning_summary_alias(summary_ask: dict[str, object]) -> None:
+    """The AI SDK summary alias decides whether thought summaries come back, wherever the request
+    carries it, so a reply cached without it must not answer a request that asks for one."""
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    messages: Final = [{"role": "user", "content": "how much is the ball?"}]
+    no_ask: Final = cache.get_cache_key(model="gemini/gemini-3.8-flash", messages=messages, reasoning_effort="medium")
+    ask: Final = cache.get_cache_key(
+        model="gemini/gemini-3.8-flash", messages=messages, reasoning_effort="medium", **summary_ask
+    )
+    assert no_ask != ask
+    assert ask == cache.get_cache_key(
+        model="gemini/gemini-3.8-flash", messages=messages, reasoning_effort="medium", **summary_ask
+    )
+    assert ask != cache.get_cache_key(
+        model="gemini/gemini-3.8-flash",
+        messages=messages,
+        reasoning_effort="medium",
+        reasoning_summary="detailed",
+    )
 
 
 @pytest.mark.asyncio
@@ -398,7 +623,67 @@ def test_provider_specific_cache_key_ignores_litellm_owned_kwargs(monkeypatch: p
 
     assert cache.get_cache_key(**request, _litellm_control={"stream_chunk_size": 64}) == base_key
     assert cache.get_cache_key(**request, litellm_trace_id="trace-1") == base_key
+    assert cache.get_cache_key(**request, _skip_mcp_handler=True) == base_key
+    assert cache.get_cache_key(**request, fake_stream=True) == base_key
     assert cache.get_cache_key(**{**request, "top_k": 6}) != base_key
+
+
+def test_cache_key_tells_apart_requests_that_differ_only_in_continuation_token() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "gemini/gemini-4-argon",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 16000,
+    }
+
+    first_segment_key: Final = cache.get_cache_key(**request)
+    resumed_key: Final = cache.get_cache_key(**request, continuation_token="dG9rLTE=")
+
+    assert resumed_key != first_segment_key
+    assert cache.get_cache_key(**request, continuation_token="dG9rLTI=") not in (first_segment_key, resumed_key)
+    assert cache.get_cache_key(**request, continuation_token="dG9rLTE=") == resumed_key
+    assert cache.get_cache_key(**request, continuation_token=None) == first_segment_key
+    assert cache.get_cache_key(**request, continuation_token="") == first_segment_key
+
+
+def test_cache_key_tells_apart_requests_whose_extra_body_changes_the_answer() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "bedrock/converse/mistral.mistral-large-3",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+
+    plain_key: Final = cache.get_cache_key(**request)
+    french_key: Final = cache.get_cache_key(**request, extra_body={"instructions": "Answer in French.", "top_k": 5})
+
+    assert french_key != plain_key
+    assert french_key != cache.get_cache_key(**request, extra_body={"instructions": "Answer in German.", "top_k": 5})
+    assert french_key == cache.get_cache_key(**request, extra_body={"top_k": 5, "instructions": "Answer in French."})
+    assert cache.get_cache_key(**request, extra_body={}) == plain_key
+    assert cache.get_cache_key(**request, extra_body={"instructions": "Xextra_body.top_k: 5"}) != cache.get_cache_key(
+        **request, extra_body={"instructions": "X", "top_k": 5}
+    )
+
+
+@pytest.mark.parametrize(
+    "audio_format_ask",
+    [
+        {"responseFormat": {"audio": {"mimeType": "AUDIO_WAV"}}},
+        {"generationConfig": {"responseFormat": {"audio": {"mimeType": "AUDIO_WAV"}}}},
+        {"generation_config": {"response_format": {"audio": {"mime_type": "AUDIO_WAV"}}}},
+    ],
+    ids=["responseFormat", "generationConfig", "generation_config"],
+)
+def test_cache_key_tells_apart_requests_that_name_a_gemini_audio_format(audio_format_ask: dict[str, object]) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {
+        "model": "gemini/gemini-3.8-flash-tts",
+        "messages": [{"role": "user", "content": "Say hello"}],
+        "modalities": ["audio"],
+        "audio": {"voice": "Kore"},
+    }
+
+    assert cache.get_cache_key(**request, **audio_format_ask) != cache.get_cache_key(**request)
 
 
 class PhaseRecordingCache(InMemoryCache):
@@ -530,10 +815,7 @@ def test_caching_v2():  # test in memory cache
         litellm.cache = None  # disable cache
         litellm.success_callback = []
         litellm._async_success_callback = []
-        if (
-            response2["choices"][0]["message"]["content"]
-            != response1["choices"][0]["message"]["content"]
-        ):
+        if response2["choices"][0]["message"]["content"] != response1["choices"][0]["message"]["content"]:
             print(f"response1: {response1}")
             print(f"response2: {response2}")
             pytest.fail(f"Error occurred:")
@@ -564,10 +846,7 @@ def test_caching_with_ttl():
         litellm.cache = None  # disable cache
         litellm.success_callback = []
         litellm._async_success_callback = []
-        assert (
-            response2["choices"][0]["message"]["content"]
-            != response1["choices"][0]["message"]["content"]
-        )
+        assert response2["choices"][0]["message"]["content"] != response1["choices"][0]["message"]["content"]
     except Exception as e:
         print(f"error occurred: {traceback.format_exc()}")
         pytest.fail(f"Error occurred: {e}")
@@ -601,9 +880,7 @@ def test_caching_with_default_ttl():
 
 
 def test_caching_with_models_v2():
-    messages = [
-        {"role": "user", "content": "who is ishaan CTO of litellm from litellm 2023"}
-    ]
+    messages = [{"role": "user", "content": "who is ishaan CTO of litellm from litellm 2023"}]
     litellm.cache = Cache()
     print("test2 for caching")
     litellm.set_verbose = True
@@ -626,18 +903,12 @@ def test_caching_with_models_v2():
     litellm.cache = None
     litellm.success_callback = []
     litellm._async_success_callback = []
-    if (
-        response3["choices"][0]["message"]["content"]
-        == response2["choices"][0]["message"]["content"]
-    ):
+    if response3["choices"][0]["message"]["content"] == response2["choices"][0]["message"]["content"]:
         # if models are different, it should not return cached response
         print(f"response2: {response2}")
         print(f"response3: {response3}")
         pytest.fail(f"Error occurred:")
-    if (
-        response1["choices"][0]["message"]["content"]
-        != response2["choices"][0]["message"]["content"]
-    ):
+    if response1["choices"][0]["message"]["content"] != response2["choices"][0]["message"]["content"]:
         print(f"response1: {response1}")
         print(f"response2: {response2}")
         pytest.fail(f"Error occurred:")
@@ -677,9 +948,7 @@ def test_get_cache_key():
         cache_key = cache_instance.get_cache_key(
             **{
                 "model": "gpt-3.5-turbo",
-                "messages": [
-                    {"role": "user", "content": "write a one sentence poem about: 7510"}
-                ],
+                "messages": [{"role": "user", "content": "write a one sentence poem about: 7510"}],
                 "max_tokens": 40,
                 "temperature": 0.2,
                 "stream": True,
@@ -690,9 +959,7 @@ def test_get_cache_key():
         cache_key_2 = cache_instance.get_cache_key(
             **{
                 "model": "gpt-3.5-turbo",
-                "messages": [
-                    {"role": "user", "content": "write a one sentence poem about: 7510"}
-                ],
+                "messages": [{"role": "user", "content": "write a one sentence poem about: 7510"}],
                 "max_tokens": 40,
                 "temperature": 0.2,
                 "stream": True,
@@ -705,9 +972,9 @@ def test_get_cache_key():
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
         assert cache_key == hash_hex
-        assert (
-            cache_key_2 == hash_hex
-        ), f"{cache_key} != {cache_key_2}. The same kwargs should have the same cache key across runs"
+        assert cache_key_2 == hash_hex, (
+            f"{cache_key} != {cache_key_2}. The same kwargs should have the same cache key across runs"
+        )
 
         embedding_cache_key = cache_instance.get_cache_key(
             **{
@@ -725,15 +992,13 @@ def test_get_cache_key():
 
         print(embedding_cache_key)
 
-        embedding_cache_key_str = (
-            "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
-        )
+        embedding_cache_key_str = "model: azure/text-embedding-ada-002input: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
-        assert (
-            embedding_cache_key == hash_hex
-        ), f"{embedding_cache_key} != 'model: azure/text-embedding-ada-002input: ['hi who is ishaan']'. The same kwargs should have the same cache key across runs"
+        assert embedding_cache_key == hash_hex, (
+            f"{embedding_cache_key} != 'model: azure/text-embedding-ada-002input: ['hi who is ishaan']'. The same kwargs should have the same cache key across runs"
+        )
 
         # Proxy - embedding cache, test if embedding key, gets model_group and not model
         embedding_cache_key_2 = cache_instance.get_cache_key(
@@ -786,9 +1051,7 @@ def test_get_cache_key():
         )
 
         print(embedding_cache_key_2)
-        embedding_cache_key_str_2 = (
-            "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
-        )
+        embedding_cache_key_str_2 = "model: EMBEDDING_MODEL_GROUPinput: ['hi who is ishaan']"
         hash_object = hashlib.sha256(embedding_cache_key_str_2.encode())
         # Hexadecimal representation of the hash
         hash_hex = hash_object.hexdigest()
@@ -811,7 +1074,6 @@ def test_redis_caching_multiple_namespaces():
 
     import litellm
     from litellm import completion
-    from litellm._uuid import uuid
     from litellm.caching import Cache
 
     # Use a fixed uuid to ensure consistent cache keys
@@ -821,9 +1083,7 @@ def test_redis_caching_multiple_namespaces():
     # Mock the Redis client creation from the _redis module
     with (
         patch("litellm._redis.get_redis_client") as mock_get_redis_client,
-        patch(
-            "litellm._redis.get_redis_connection_pool"
-        ) as mock_get_redis_connection_pool,
+        patch("litellm._redis.get_redis_connection_pool") as mock_get_redis_connection_pool,
     ):
         # Create a mock Redis client that simulates real Redis behavior
         mock_redis_client = MagicMock()
@@ -896,18 +1156,10 @@ def test_redis_caching_multiple_namespaces():
             mock_response="Response without namespace",
         )
 
-        print(
-            f"Response 1 type: {type(response_1)} - ID: {getattr(response_1, 'id', 'N/A')}"
-        )
-        print(
-            f"Response 2 type: {type(response_2)} - ID: {getattr(response_2, 'id', 'N/A')}"
-        )
-        print(
-            f"Response 3 type: {type(response_3)} - Cache hit: {isinstance(response_3, str)}"
-        )
-        print(
-            f"Response 4 type: {type(response_4)} - ID: {getattr(response_4, 'id', 'N/A')}"
-        )
+        print(f"Response 1 type: {type(response_1)} - ID: {getattr(response_1, 'id', 'N/A')}")
+        print(f"Response 2 type: {type(response_2)} - ID: {getattr(response_2, 'id', 'N/A')}")
+        print(f"Response 3 type: {type(response_3)} - Cache hit: {isinstance(response_3, str)}")
+        print(f"Response 4 type: {type(response_4)} - ID: {getattr(response_4, 'id', 'N/A')}")
 
         print(f"Redis storage keys: {list(redis_storage.keys())}")
 
@@ -916,10 +1168,7 @@ def test_redis_caching_multiple_namespaces():
         namespace_1_keys = [k for k in cache_keys if k.startswith(f"{namespace_1}:")]
         namespace_2_keys = [k for k in cache_keys if k.startswith(f"{namespace_2}:")]
         no_namespace_keys = [
-            k
-            for k in cache_keys
-            if not k.startswith(f"{namespace_1}:")
-            and not k.startswith(f"{namespace_2}:")
+            k for k in cache_keys if not k.startswith(f"{namespace_1}:") and not k.startswith(f"{namespace_2}:")
         ]
 
         print(f"Namespace 1 keys: {namespace_1_keys}")
@@ -932,9 +1181,7 @@ def test_redis_caching_multiple_namespaces():
         assert len(no_namespace_keys) > 0, "Should have cache keys for no namespace"
 
         # The main test: response 3 should be a cache hit (string) because it uses same namespace as response 1
-        assert isinstance(
-            response_3, str
-        ), "Response 3 should be a cache hit (string) for same namespace"
+        assert isinstance(response_3, str), "Response 3 should be a cache hit (string) for same namespace"
 
         # response 1 & 2 should be ModelResponse objects (cache misses)
         assert hasattr(response_1, "id"), "Response 1 should be a ModelResponse object"
@@ -942,14 +1189,14 @@ def test_redis_caching_multiple_namespaces():
         assert hasattr(response_4, "id"), "Response 4 should be a ModelResponse object"
 
         # response 1 & 2 should have different IDs (different namespaces)
-        assert (
-            response_1.id != response_2.id
-        ), f"Expected different response ID for different namespace. Got {response_1.id} and {response_2.id}"
+        assert response_1.id != response_2.id, (
+            f"Expected different response ID for different namespace. Got {response_1.id} and {response_2.id}"
+        )
 
         # response 1 & 4 should have different IDs (different namespaces)
-        assert (
-            response_1.id != response_4.id
-        ), f"Expected different response ID for no namespace vs namespaced. Got {response_1.id} and {response_4.id}"
+        assert response_1.id != response_4.id, (
+            f"Expected different response ID for no namespace vs namespaced. Got {response_1.id} and {response_4.id}"
+        )
 
 
 _TOOL_TURN_ITEM: Final = {"role": "user", "content": "hi"}
@@ -1014,3 +1261,530 @@ def test_completion_past_max_messages_is_neither_served_from_nor_written_to_the_
     assert answer(four, "four second") == "four first", "a 4-message repeat missed the cache"
     assert answer(five, "five first") == "five first"
     assert answer(five, "five second") == "five second", "a 5-message repeat was served from the cache"
+
+
+@respx.mock
+def test_enable_cache_serves_a_repeated_bedrock_titan_embedding_from_the_local_cache(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fake_provider_credentials: None
+) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(litellm, "set_verbose", True)
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    route: Final = respx.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/amazon.titan-embed-text-v2:0/invoke"
+    ).mock(return_value=httpx.Response(200, json={"embedding": [0.25, -0.5, 0.75], "inputTextTokenCount": 6}))
+    request: Final = {
+        "model": "bedrock/amazon.titan-embed-text-v2:0",
+        "input": "good morning from litellm, attempting to embed data",
+        "aws_region_name": "us-west-2",
+    }
+
+    litellm.enable_cache()
+    enabled_cache: Final = litellm.cache
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "success_callback", [])
+    monkeypatch.setattr(litellm, "_async_success_callback", [])
+    litellm.enable_cache()
+
+    first: Final = embedding(**request)
+    second: Final = embedding(**request)
+
+    assert isinstance(enabled_cache, Cache)
+    assert enabled_cache.type == LiteLLMCacheType.LOCAL
+    assert litellm.cache is enabled_cache
+    assert litellm.input_callback == ["cache"]
+    assert litellm.success_callback == ["cache"]
+    assert litellm._async_success_callback == ["cache"]
+    assert "LiteLLM: Enabling Cache" in capsys.readouterr().out
+    assert route.call_count == 1
+    assert first.data[0]["embedding"] == [0.25, -0.5, 0.75]
+    assert second.data[0]["embedding"] == [0.25, -0.5, 0.75]
+    assert second._hidden_params["cache_hit"] is True
+
+
+def test_basic_caching_import() -> None:
+    from litellm.caching import Cache as PublicCache
+
+    assert PublicCache is Cache
+    cache: Final = PublicCache(type=LiteLLMCacheType.LOCAL)
+    assert cache.type == LiteLLMCacheType.LOCAL
+
+
+def test_cache_context_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    monkeypatch.setattr(litellm, "input_callback", list(litellm.input_callback))
+    monkeypatch.setattr(litellm, "success_callback", list(litellm.success_callback))
+    monkeypatch.setattr(litellm, "_async_success_callback", list(litellm._async_success_callback))
+
+    litellm.disable_cache()
+    assert litellm.cache is None
+    assert "cache" not in litellm.success_callback
+    assert "cache" not in litellm._async_success_callback
+
+    litellm.enable_cache(type=LiteLLMCacheType.LOCAL)
+    assert litellm.cache is not None
+    assert litellm.cache.type == LiteLLMCacheType.LOCAL
+
+
+@pytest.mark.asyncio
+async def test_cache_default_off_acompletion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL, mode=CacheMode.default_off))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"cache mode {uuid.uuid4().hex}"}],
+    }
+
+    first: Final = await acompletion(**request, mock_response="first")
+    second: Final = await acompletion(**request, mock_response="second")
+    opted_in_first: Final = await acompletion(**request, cache={"use-cache": True}, mock_response="third")
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    opted_in_second: Final = await acompletion(**request, cache={"use-cache": True}, mock_response="fourth")
+
+    assert first.id != second.id
+    assert opted_in_first.id == opted_in_second.id
+
+
+def test_caching_kwargs_input(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"kwargs input {uuid.uuid4().hex}"}],
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="stored")
+    second: Final = completion(**request, mock_response="not stored")
+
+    assert first.id == second.id
+
+
+def test_caching_reasoning_args_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-6",
+        "messages": [{"role": "user", "content": f"reasoning hit {uuid.uuid4().hex}"}],
+        "reasoning_effort": "low",
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="cached")
+    second: Final = completion(**request, mock_response="uncached")
+
+    assert first.id == second.id
+
+
+def test_caching_reasoning_args_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    messages: Final = [{"role": "user", "content": f"reasoning miss {uuid.uuid4().hex}"}]
+
+    first: Final = completion(
+        model="anthropic/claude-sonnet-4-6",
+        messages=messages,
+        reasoning_effort="low",
+        caching=True,
+        mock_response="low",
+    )
+    second: Final = completion(
+        model="anthropic/claude-sonnet-4-6",
+        messages=messages,
+        caching=True,
+        mock_response="default",
+    )
+
+    assert first.id != second.id
+
+
+def test_caching_thinking_args_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-5-20250929",
+        "messages": [{"role": "user", "content": f"thinking hit {uuid.uuid4().hex}"}],
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "caching": True,
+    }
+
+    first: Final = completion(**request, mock_response="cached")
+    second: Final = completion(**request, mock_response="uncached")
+
+    assert first.id == second.id
+
+
+def test_caching_thinking_args_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    messages: Final = [{"role": "user", "content": f"thinking miss {uuid.uuid4().hex}"}]
+
+    first: Final = completion(
+        model="anthropic/claude-sonnet-4-5-20250929",
+        messages=messages,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        caching=True,
+        mock_response="thinking",
+    )
+    second: Final = completion(
+        model="anthropic/claude-sonnet-4-5-20250929",
+        messages=messages,
+        caching=True,
+        mock_response="not thinking",
+    )
+
+    assert first.id != second.id
+
+
+def test_caching_with_reasoning_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "anthropic/claude-sonnet-4-5-20250929",
+        "messages": [{"role": "user", "content": f"reasoning content {uuid.uuid4().hex}"}],
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+    }
+
+    completion(**request, mock_response="reasoned")
+    cached: Final = completion(**request, mock_response="different")
+
+    assert cached._hidden_params["cache_hit"] is True
+
+
+def test_custom_redis_cache_params(redis_client_without_network: None) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.REDIS, host="127.0.0.1", port="6379", db=4)
+
+    assert cache.cache.redis_client.connection_pool.connection_kwargs["db"] == 4
+
+
+def test_custom_redis_cache_with_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    request: Final = {
+        "model": "gpt-4o-mini",
+        "messages": [{"role": "user", "content": f"custom key {uuid.uuid4().hex}"}],
+        "caching": True,
+        "cache_key": f"custom-{uuid.uuid4().hex}",
+    }
+
+    first: Final = completion(**request, mock_response="stored")
+    second: Final = completion(
+        **{**request, "messages": [{"role": "user", "content": "different prompt, same key"}]},
+        mock_response="not stored",
+    )
+    uncached: Final = completion(
+        **{**request, "cache_key": f"other-{uuid.uuid4().hex}"},
+        mock_response="fresh",
+    )
+
+    assert second.id == first.id
+    assert second.choices[0].message.content == "stored"
+    assert uncached.id != first.id
+    assert uncached.choices[0].message.content == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_dual_cache_async_batch_get_cache_returns_memory_values() -> None:
+    cache: Final = InMemoryCache()
+    cache.set_cache("test-value", "cached")
+    dual_cache: Final = DualCache(in_memory_cache=cache)
+
+    result: Final = await dual_cache.async_batch_get_cache(keys=["test-value"])
+
+    assert result == ["cached"]
+
+
+def test_embedding_caching(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    inputs: Final = [f"embedding {uuid.uuid4().hex}"]
+
+    first: Final = embedding(model="text-embedding-3-small", input=inputs, caching=True, mock_response="0.1,0.2")
+    second: Final = embedding(model="text-embedding-3-small", input=inputs, caching=True, mock_response="0.3,0.4")
+
+    assert second.data[0]["embedding"] == first.data[0]["embedding"]
+
+
+def test_embedding_caching_azure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    request: Final = {
+        "model": "azure/text-embedding-3-small",
+        "input": [f"azure embedding {uuid.uuid4().hex}"],
+        "api_key": "test-key",
+        "api_base": "https://example.test",
+        "api_version": "2024-01-01",
+        "caching": True,
+    }
+
+    first: Final = embedding(**request, mock_response="0.1,0.2")
+    second: Final = embedding(**request, mock_response="0.3,0.4")
+
+    assert second.data[0]["embedding"] == first.data[0]["embedding"]
+
+
+@pytest.mark.asyncio
+async def test_embedding_caching_individual_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    item: Final = f"individual embedding {uuid.uuid4().hex}"
+
+    first: Final = await aembedding(model="text-embedding-3-small", input=item, caching=True, mock_response="0.1,0.2")
+    second: Final = await aembedding(model="text-embedding-3-small", input=item, caching=True, mock_response="0.3,0.4")
+
+    assert second.data[0].embedding == first.data[0].embedding
+    assert second._hidden_params["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_embedding_caching_azure_individual_items(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    shared: Final = f"shared azure embedding {uuid.uuid4().hex}"
+
+    await aembedding(
+        model="azure/text-embedding-3-small",
+        input=[shared],
+        api_key="test-key",
+        api_base="https://example.test",
+        api_version="2024-01-01",
+        caching=True,
+        mock_response="0.1,0.2",
+    )
+    result: Final = await aembedding(
+        model="azure/text-embedding-3-small",
+        input=[shared, f"new {uuid.uuid4().hex}"],
+        api_key="test-key",
+        api_base="https://example.test",
+        api_version="2024-01-01",
+        caching=True,
+        mock_response="0.3,0.4",
+    )
+
+    assert result._hidden_params["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_embedding_caching_azure_individual_items_reordered(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    first_item: Final = f"first reordered embedding {uuid.uuid4().hex}"
+    second_item: Final = f"second reordered embedding {uuid.uuid4().hex}"
+    first: Final = await aembedding(
+        model="azure/text-embedding-3-small",
+        input=first_item,
+        api_key="test-key",
+        api_base="https://example.test",
+        api_version="2024-01-01",
+        caching=True,
+        mock_response="0.1,0.2",
+    )
+    second: Final = await aembedding(
+        model="azure/text-embedding-3-small",
+        input=second_item,
+        api_key="test-key",
+        api_base="https://example.test",
+        api_version="2024-01-01",
+        caching=True,
+        mock_response="0.3,0.4",
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    reordered: Final = await aembedding(
+        model="azure/text-embedding-3-small",
+        input=[second_item, first_item],
+        api_key="test-key",
+        api_base="https://example.test",
+        api_version="2024-01-01",
+        caching=True,
+        mock_response="0.5,0.6",
+    )
+
+    assert reordered._hidden_params["cache_hit"] is True
+    assert [item.index for item in reordered.data] == [0, 1]
+    assert reordered.data[0].embedding == second.data[0].embedding
+    assert reordered.data[1].embedding == first.data[0].embedding
+
+
+@pytest.mark.asyncio
+async def test_embedding_caching_individual_items_and_then_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    first_item: Final = f"first embedding {uuid.uuid4().hex}"
+    second_item: Final = f"second embedding {uuid.uuid4().hex}"
+
+    first: Final = await aembedding(
+        model="text-embedding-3-small", input=first_item, caching=True, mock_response="0.1,0.2"
+    )
+    second: Final = await aembedding(
+        model="text-embedding-3-small", input=second_item, caching=True, mock_response="0.3,0.4"
+    )
+    combined: Final = await aembedding(
+        model="text-embedding-3-small",
+        input=[first_item, second_item],
+        caching=True,
+        mock_response="0.5,0.6",
+    )
+
+    assert combined.data[0].embedding == first.data[0].embedding
+    assert combined.data[1].embedding == second.data[0].embedding
+    assert combined._hidden_params["cache_hit"] is True
+
+
+@pytest.mark.asyncio
+async def test_caching_with_cache_controls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    sync_no_ttl_messages: Final = [{"role": "user", "content": f"sync controls {uuid.uuid4().hex}"}]
+    sync_no_ttl_first: Final = completion(
+        model="gpt-4o-mini", messages=sync_no_ttl_messages, cache={"ttl": 0}, mock_response="first"
+    )
+    sync_no_ttl_second: Final = completion(
+        model="gpt-4o-mini", messages=sync_no_ttl_messages, cache={"s-maxage": 10}, mock_response="second"
+    )
+    sync_ttl_messages: Final = [{"role": "user", "content": f"sync ttl {uuid.uuid4().hex}"}]
+    sync_ttl_first: Final = completion(
+        model="gpt-4o-mini", messages=sync_ttl_messages, cache={"ttl": 25}, mock_response="third"
+    )
+    sync_ttl_second: Final = completion(
+        model="gpt-4o-mini", messages=sync_ttl_messages, cache={"s-maxage": 25}, mock_response="fourth"
+    )
+    async_no_ttl_messages: Final = [{"role": "user", "content": f"async controls {uuid.uuid4().hex}"}]
+    async_no_ttl_first: Final = await acompletion(
+        model="gpt-4o-mini", messages=async_no_ttl_messages, cache={"ttl": 0}, mock_response="first"
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    async_no_ttl_second: Final = await acompletion(
+        model="gpt-4o-mini", messages=async_no_ttl_messages, cache={"s-maxage": 10}, mock_response="second"
+    )
+    async_ttl_messages: Final = [{"role": "user", "content": f"async ttl {uuid.uuid4().hex}"}]
+    async_ttl_first: Final = await acompletion(
+        model="gpt-4o-mini", messages=async_ttl_messages, cache={"ttl": 25}, mock_response="third"
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    async_ttl_second: Final = await acompletion(
+        model="gpt-4o-mini", messages=async_ttl_messages, cache={"s-maxage": 25}, mock_response="fourth"
+    )
+
+    assert sync_no_ttl_first.id != sync_no_ttl_second.id
+    assert sync_ttl_first.id == sync_ttl_second.id
+    assert async_no_ttl_first.id != async_no_ttl_second.id
+    assert async_ttl_first.id == async_ttl_second.id
+
+
+@pytest.mark.asyncio
+async def test_embedding_caching_redis_ttl(monkeypatch: pytest.MonkeyPatch, redis_client_without_network: None) -> None:
+    mock_pipeline: Final = AsyncMock()
+    mock_set: Final = AsyncMock()
+    mock_pipeline.__aenter__.return_value.set = mock_set
+    monkeypatch.setattr("redis.asyncio.Redis.pipeline", lambda *args, **kwargs: mock_pipeline)
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.REDIS, host="unused", port="6379", default_in_redis_ttl=2),
+    )
+
+    await aembedding(
+        model="text-embedding-3-small",
+        input=[f"redis ttl embedding {uuid.uuid4().hex}"],
+        encoding_format="base64",
+        caching=True,
+        mock_response="0.1,0.2",
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert [call.kwargs["ex"] for call in mock_set.call_args_list] == [timedelta(seconds=2)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_logging_turn_off_message_logging_streaming(
+    sync_mode: bool, monkeypatch: pytest.MonkeyPatch, drained_logging_worker: None
+) -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+    messages: Final = [{"role": "user", "content": f"stream {uuid.uuid4().hex}"}]
+    if sync_mode:
+        stream: Final = completion(
+            model="gpt-4o-mini", messages=messages, caching=True, stream=True, mock_response="cached"
+        )
+        tuple(stream)
+    else:
+        stream: Final = await acompletion(
+            model="gpt-4o-mini", messages=messages, caching=True, stream=True, mock_response="cached"
+        )
+        tuple([chunk async for chunk in stream])
+
+    for _ in range(50):
+        await asyncio.sleep(0)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await asyncio.gather(*_PENDING_CACHE_WRITES)
+        if cache.cache.cache_dict:
+            break
+
+    assert len(cache.cache.cache_dict) == 1
+    cached_entry: Final = next(iter(cache.cache.cache_dict.values()))
+    cached_response: Final = json.loads(cached_entry["response"])
+    assert cached_response["choices"][0]["message"]["content"] == "cached"
+
+
+def test_redis_caching_default_ttl(monkeypatch: pytest.MonkeyPatch, redis_client_without_network: None) -> None:
+    monkeypatch.setattr(litellm, "default_redis_ttl", 120)
+    cache: Final = RedisCache(host="127.0.0.1", port="6379")
+
+    assert cache.default_ttl == 120
+
+
+def test_redis_caching_llm_caching_ttl(monkeypatch: pytest.MonkeyPatch, redis_client_without_network: None) -> None:
+    monkeypatch.setattr(litellm, "default_redis_ttl", 120)
+    cache: Final = RedisCache(host="127.0.0.1", port="6379")
+    set_cache: Final = MagicMock()
+    monkeypatch.setattr(cache.redis_client, "set", set_cache)
+
+    cache.set_cache(key="cache-key", value="cache-value")
+
+    assert set_cache.call_args.kwargs["ex"] == 120
+
+
+@pytest.mark.asyncio
+async def test_redis_caching_ttl_pipeline(monkeypatch: pytest.MonkeyPatch, redis_client_without_network: None) -> None:
+    monkeypatch.setattr(litellm, "default_redis_ttl", 120)
+    cache: Final = RedisCache(host="127.0.0.1", port="6379")
+    pipeline: Final = AsyncMock()
+    set_pipeline: Final = MagicMock()
+    monkeypatch.setattr(pipeline, "set", set_pipeline)
+
+    await cache._pipeline_helper(
+        pipe=pipeline,
+        cache_list=[("first", "one"), ("second", "two")],
+        ttl=None,
+    )
+
+    assert set_pipeline.call_args_list == [
+        call(name="first", value='"one"', ex=timedelta(seconds=120)),
+        call(name="second", value='"two"', ex=timedelta(seconds=120)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_redis_caching_ttl_sadd(monkeypatch: pytest.MonkeyPatch, redis_client_without_network: None) -> None:
+    monkeypatch.setattr(litellm, "default_redis_ttl", 120)
+    cache: Final = RedisCache(host="127.0.0.1", port="6379")
+    redis_client: Final = AsyncMock()
+
+    await cache._set_cache_sadd_helper(
+        redis_client=redis_client,
+        key="cache-key",
+        value=["cache-value"],
+        ttl=None,
+    )
+
+    redis_client.expire.assert_awaited_once_with("cache-key", timedelta(seconds=120))
+
+
+def test_cache_key_separates_model_ids_unless_a_model_group_owns_the_key() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    variants: Final[tuple[dict[str, object], ...]] = (
+        {"model_id": "component-a"},
+        {"model_id": "component-b"},
+        {},
+        {"model_id": "component-a"},
+        {"model_id": "component-a", "metadata": {"model_group": "embed"}},
+        {"model_id": "component-b", "metadata": {"model_group": "embed"}},
+    )
+    key_a, key_b, bare, key_a_again, grouped_a, grouped_b = (
+        cache.get_cache_key(model="sagemaker/openai/embed", input=["hello"], **extra) for extra in variants
+    )
+
+    assert key_a != key_b
+    assert key_a != bare
+    assert key_a == key_a_again
+    assert grouped_a == grouped_b

@@ -27,11 +27,11 @@ def get_function_names_from_file(file_path):
 def get_all_functions_called_in_tests(base_dir):
     """
     Returns a set of function names that are called in test functions
-    inside 'local_testing' and 'router_unit_test' directories,
+    inside the unit test directories,
     specifically in files containing the word 'router'.
     """
     called_functions = set()
-    test_dirs = ["local_testing", "router_unit_tests", "test_litellm", "unit"]
+    test_dirs = ["unit"]
 
     for test_dir in test_dirs:
         dir_path = os.path.join(base_dir, test_dir)
@@ -92,27 +92,70 @@ ignored_function_names = [
     "_wait_for_scheduler_turn",  # Tested through prioritized acompletion and atext_completion in test_router.py
     "arm_routing_read_prefetch",  # Tested in tests/unit/caching/test_request_redis_batch_pre_call.py (file lacks "router" in name)
     "_deployment_params_base_model",  # Tested through log_retry in test_router_helper_utils.py
+    "_deployment_usage_keys",  # Tested through image_generation and aimage_generation in test_router_helper_utils.py
+    "_count_sync_image_answer_usage",  # Tested through image_generation in test_router_helper_utils.py
     "_configured_model_info",  # Tested through get_configured_service_tiers in test_router.py
     "_routable_deployments",  # Tested through get_configured_service_tiers and get_routable_upstream_model in test_router.py
     "_async_get_available_deployment",  # Body of the `route {model}` phase wrapper, exercised through async_get_available_deployment in test_router.py
     "_async_get_available_deployment_for_pass_through",  # Same, through async_get_available_deployment_for_pass_through in test_router.py
     "_embedding",
     "_aembedding",
-    "_anthropic_stream_pre_content_error",  # Tested through the non-retriable retry error tests in test_router.py
+    "_stream_pre_content_error",  # Tested through the non-retriable retry error tests in test_router.py
+    "_narrow_to_video_deployment",  # Tested through video_status and avideo_status polls in test_router_provider_endpoints.py
+    "_video_call_pin",  # Tested through the video_status pin tests and the chat video_id test in test_router_provider_endpoints.py
     "_deployment_num_retries",  # Tested through the deployment num_retries mid-stream budget test in test_router.py
     "_request_fallback_list",  # Tested through every mid-stream retry test in test_router.py
     "_request_model_group",  # Tested through test_anthropic_messages_retry_budget_precedence_direct_call
+    "_search_tool_support",  # Tested through the test_get_search_tool_support_* tests
     "_mid_stream_retry_trigger",  # Tested through the retry policy mid-stream budget test in test_router.py
     "_anthropic_messages_group_retry_policy",  # Tested through the retry budget precedence test in test_router.py
     "_anthropic_messages_resolved_retry_policy",  # Tested through the malformed retry policy tests in test_router.py
     "_anthropic_messages_plain_retry_budget",  # Tested through the retry budget precedence test in test_router.py
-    "_anthropic_messages_should_retry",  # Tested through every mid-stream retry test in test_router.py
-    "_aanthropic_messages_retry_same_group",  # Tested through the dropped-before-content retry tests in test_router.py
+    "_stream_should_retry",  # Tested through every mid-stream retry test in test_router.py
+    "_astream_retry_same_group",  # Tested through the dropped-before-content retry tests in test_router.py
     "_aanthropic_messages_yield_recovered",  # Tested through every mid-stream retry and fallback test in test_router.py
     "_anthropic_messages_policy_retries",  # Tested through the retry budget precedence test in test_router.py
     "_get_wildcard_deployments",  # Tested through the get_model_list_of_routed_group wildcard test in test_router.py
     "_is_fallback_hop",  # Tested through the order fallback hop tests in test_router_order_fallback.py
     "_deployment_that_just_failed",  # Tested through the same-boundary hop test in test_router_order_fallback.py
+    "_merged_tools",  # Tested through the _update_kwargs_with_deployment tools merge tests in test_router.py
+    "_drops_malformed_request_tools",  # Tested through the _update_kwargs_with_deployment tools merge tests in test_router.py
+    "_collect_ptu_share_teams",  # Cached behind team_ptu_ceiling, tested through the live model list test in test_router.py
+    "_resolve_team_ptu_ceiling",  # Cached behind team_ptu_ceiling, tested through the live model list test in test_router.py
+    "_resolve_pre_call_check_input_tokens",  # Tested through the token-count failure pre-call check tests in test_router.py
+    "_params_neither_dropped_nor_allowed",  # Tested through the allowed-or-dropped param pre-call check tests in test_router.py
+    "_deployment_rejects_params",  # Tested through the unsupported-param pre-call check tests in test_router.py
+    "_deployment_lacks_params",  # Tested through the unsupported-param pre-call check tests in test_router.py
+    "_pre_call_check_requested_chat_params",  # Tested through the unsupported-param pre-call check tests in test_router.py
+    "_deployment_supports_param",  # Tested through the deployment-capability pre-call check tests in test_router.py
+    "_capability_model_and_provider",  # Tested through the authenticating-provider pre-call check test in test_router.py
+    "_route_capability_pin",  # Exercised through Decisions routing tests in test_router.py
+    "_deployment_serves_route",  # Exercised through mixed-group Decisions tests in test_router.py
+    "_without_deployments_that_cannot_serve_route",  # Exercised through Decisions routing tests in test_router.py
+    "_exact_base_model_max_input_tokens",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_base_model_widened_window",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_provider_model_id",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_names_route_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_declared_base_model",  # Tested through get_router_model_info in test_router_model_cost_isolation.py
+    "_is_sse_comment_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_is_keepalive_frame",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_stands_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_message_start_apart",  # Tested through the keepalive sharing a read with the retry's message_start test in test_router.py
+    "_opens_message_start",  # Tested through every live message_start retry test in test_router.py
+    "_whole_frames_by_read",  # Tested through every live message_start retry test in test_router.py
+    "_goes_out_live_while_held",  # Tested through the live and held message_start tests in test_router.py
+    "_is_whole_message_start",  # Tested through the first attempt cut inside its message_start test in test_router.py
+    "_message_start_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_anthropic_stream_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_keep_client_message_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "note_client_message_start",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "adopt_client_message_id",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "source_logging",  # Tested through the retry tests that log the message id the client saw in test_router.py
+    "_anthropic_replayed_stream",  # Tested through the retry answering without streaming test in test_router.py
+    "_anthropic_messages_other_fallback_available",  # Tested through the fallback-held and fallbacks-off tests in test_router.py
+    "_drop_clear_thinking_edits_the_deployment_cannot_keep",  # Tested through the tier effort none clear_thinking tests in test_complexity_router.py
+    "adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
+    "_adopt_final_response_cost",  # Tested through the router stream final cost tests in test_cost_calculator.py
 ]
 
 

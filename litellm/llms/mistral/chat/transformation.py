@@ -6,7 +6,7 @@ Why separate file? Make it easy to see how transformation works
 Docs - https://docs.mistral.ai/api/
 """
 
-from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, cast, get_type_hints, overload
 
 import httpx
@@ -15,6 +15,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     handle_messages_with_content_list_to_str_conversion,
+    strip_litellm_internal_message_fields,
     strip_none_values_from_message,
 )
 from litellm.llms.openai.chat.gpt_transformation import (
@@ -50,6 +51,10 @@ def _accepted_reasoning_effort(model: str, requested: str, custom_llm_provider: 
             requested,
         )
     return accepted
+
+
+_SENT_AS_IS: Final = frozenset(("temperature", "top_p", "stop"))
+_SENT_AS_IS_WHEN_SUPPORTED: Final = frozenset(("presence_penalty", "frequency_penalty", "n"))
 
 
 class MistralConfig(OpenAIGPTConfig):
@@ -175,6 +180,7 @@ class MistralConfig(OpenAIGPTConfig):
         model: str,
         drop_params: bool,
     ) -> dict:
+        supported_params: Final = frozenset(self.get_supported_openai_params(model))
         for param, value in non_default_params.items():
             if param == "max_tokens":
                 optional_params["max_tokens"] = value
@@ -185,12 +191,8 @@ class MistralConfig(OpenAIGPTConfig):
                 optional_params["tools"] = self._clean_tool_schema_for_mistral(value)
             if param == "stream" and value is True:
                 optional_params["stream"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "top_p":
-                optional_params["top_p"] = value
-            if param == "stop":
-                optional_params["stop"] = value
+            if param in _SENT_AS_IS or (param in _SENT_AS_IS_WHEN_SUPPORTED and param in supported_params):
+                optional_params[param] = value
             if param == "tool_choice" and isinstance(value, str):
                 optional_params["tool_choice"] = self._map_tool_choice(tool_choice=value)
             if param == "seed":
@@ -269,7 +271,7 @@ class MistralConfig(OpenAIGPTConfig):
                         return messages
 
         ## 2. If content is list, then convert to string
-        messages = handle_messages_with_content_list_to_str_conversion(messages)
+        messages = [self._with_flattened_content(m) for m in messages]
 
         ## 3. Handle name in message
         new_messages: Final[list[AllMessageValues]] = []
@@ -292,6 +294,22 @@ class MistralConfig(OpenAIGPTConfig):
         api_key: str | None,
     ) -> tuple[str, str | None]:
         return self._get_openai_compatible_provider_info(api_base, api_key)
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[True],
+    ) -> Coroutine[object, object, list[AllMessageValues]]: ...  # mutable-ok: mirrors override contract
+
+    @overload
+    def transform_messages(
+        self,
+        messages: list[AllMessageValues],  # mutable-ok: mirrors override contract
+        model: str,
+        is_async: Literal[False] = False,
+    ) -> list[AllMessageValues]: ...  # mutable-ok: mirrors override contract
 
     def transform_messages(
         self,
@@ -424,16 +442,23 @@ class MistralConfig(OpenAIGPTConfig):
     @classmethod
     def _strip_output_only_fields(cls, message: AllMessageValues) -> AllMessageValues:
         """
-        ``reasoning_content`` and ``thinking_blocks`` are output-only fields that
-        LiteLLM attaches to assistant responses. Mistral's input schema forbids
+        LiteLLM attaches output-only fields (``reasoning_content``, ``thinking_blocks``,
+        ``provider_specific_fields``) to assistant responses. Mistral's input schema forbids
         unknown fields, so replaying them verbatim in a follow-up turn triggers a
         422 ``extra_forbidden``. Drop them before the request is sent.
         """
         if message["role"] != "assistant":
             return message
-        return cast(
-            AllMessageValues,
-            {k: v for k, v in message.items() if k not in ("reasoning_content", "thinking_blocks")},
+        return strip_litellm_internal_message_fields(message)
+
+    @staticmethod
+    def _with_flattened_content(message: AllMessageValues) -> AllMessageValues:
+        return handle_messages_with_content_list_to_str_conversion([message])[0]
+
+    @staticmethod
+    def _with_content_parts(message: AllMessageValues, parts: Sequence[object]) -> AllMessageValues:
+        return cast(  # cast-ok: every message role takes a list of content parts
+            AllMessageValues, {**message, "content": list(parts)}
         )
 
     @classmethod

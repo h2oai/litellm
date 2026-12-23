@@ -2,8 +2,10 @@
 Azure Anthropic messages transformation config - extends AnthropicMessagesConfig with Azure authentication
 """
 
+from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
+from litellm.llms.anthropic.pass_through.messages.api_versions import requested_api_version
 from litellm.llms.anthropic.pass_through.messages.transformation import (
     AnthropicMessagesConfig,
 )
@@ -22,18 +24,17 @@ class AzureAnthropicMessagesConfig(AnthropicMessagesConfig):
     def custom_llm_provider(self) -> str | None:
         return "azure_ai"
 
-    @property
-    def _carries_thinking_block_binding(self) -> bool:
-        return type(self) is AzureAnthropicMessagesConfig
-
     def should_strip_billing_metadata(self) -> bool:
         return True
+
+    def anthropic_api_version(self, headers: Mapping[str, object], api_base: str | None) -> str | None:
+        return requested_api_version(headers)
 
     def validate_anthropic_messages_environment(
         self,
         headers: dict,
         model: str,
-        messages: list[Any],
+        messages: Sequence[object],
         optional_params: dict,
         litellm_params: dict,
         api_key: str | None = None,

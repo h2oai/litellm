@@ -1,6 +1,6 @@
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from enum import Enum
-from typing import Any, Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias
 
 from pydantic import ConfigDict
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
@@ -57,7 +57,7 @@ class AnthropicMessagesTool(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     defer_loading: bool
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
     eager_input_streaming: ReadOnly[bool]
 
 
@@ -84,9 +84,11 @@ class AnthropicWebSearchTool(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     max_uses: int | None
     user_location: AnthropicWebSearchUserLocation | None
+    allowed_domains: ReadOnly[Sequence[str] | None]
+    blocked_domains: ReadOnly[Sequence[str] | None]
     defer_loading: bool | None
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
 
 
 class AnthropicHostedTools(TypedDict, total=False):  # for bash_tool and text_editor
@@ -95,7 +97,7 @@ class AnthropicHostedTools(TypedDict, total=False):  # for bash_tool and text_ed
     cache_control: dict | ChatCompletionCachedContent | None
     defer_loading: bool | None
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
 
 
 class AnthropicCodeExecutionTool(TypedDict, total=False):
@@ -104,7 +106,7 @@ class AnthropicCodeExecutionTool(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     defer_loading: bool | None
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
 
 
 class AnthropicMemoryTool(TypedDict, total=False):
@@ -113,7 +115,7 @@ class AnthropicMemoryTool(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     defer_loading: bool | None
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
 
 
 class AnthropicToolSearchToolRegex(TypedDict, total=False):
@@ -131,7 +133,7 @@ class AnthropicToolSearchToolBM25(TypedDict, total=False):
     cache_control: dict | ChatCompletionCachedContent | None
     defer_loading: bool | None
     allowed_callers: list[str] | None
-    input_examples: list[dict[str, Any]] | None
+    input_examples: list[dict[str, object]] | None
 
 
 ANTHROPIC_ADVISOR_TOOL_TYPE: Final = "advisor_20260301"
@@ -152,6 +154,36 @@ class ToolReference(TypedDict, total=False):
 
     type: Required[Literal["tool_reference"]]
     tool_name: Required[str]
+
+
+class AnthropicToolReferenceBlock(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["tool_reference"] = "tool_reference"
+    tool_name: str
+
+
+class AnthropicToolSearchResultContent(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: str
+    tool_references: tuple[AnthropicToolReferenceBlock, ...] = ()
+
+
+class AnthropicToolSearchToolResultBlock(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["tool_search_tool_result"] = "tool_search_tool_result"
+    tool_use_id: str
+    content: AnthropicToolSearchResultContent
+
+    @property
+    def found_tools(self) -> bool:
+        return self.content.type == ANTHROPIC_TOOL_SEARCH_RESULT_CONTENT_TYPE
+
+    @property
+    def tool_names(self) -> tuple[str, ...]:
+        return tuple(reference.tool_name for reference in self.content.tool_references)
 
 
 class DirectToolCaller(TypedDict, total=False):
@@ -192,6 +224,7 @@ AllAnthropicToolsValues = (
 
 class AnthropicMcpServerToolConfiguration(TypedDict, total=False):
     allowed_tools: list[str] | None
+    enabled: ReadOnly[bool | None]
 
 
 class AnthropicMcpServerTool(TypedDict, total=False):
@@ -202,11 +235,30 @@ class AnthropicMcpServerTool(TypedDict, total=False):
     authorization_token: str
 
 
+class AnthropicMcpToolConfig(TypedDict, total=False):
+    enabled: ReadOnly[bool]
+    defer_loading: ReadOnly[bool]
+
+
+class AnthropicMcpToolset(TypedDict, total=False):
+    type: Required[ReadOnly[Literal["mcp_toolset"]]]
+    mcp_server_name: Required[ReadOnly[str]]
+    default_config: ReadOnly[AnthropicMcpToolConfig]
+    configs: ReadOnly[Mapping[str, AnthropicMcpToolConfig]]
+
+
 class AnthropicMessagesTextParam(TypedDict, total=False):
     type: Required[Literal["text"]]
     text: Required[str]
     cache_control: dict | ChatCompletionCachedContent | None
     prompt_cache_breakpoint: ReadOnly[PromptCacheBreakpoint]
+
+
+class AnthropicSearchResultParam(TypedDict, total=False):
+    type: Required[ReadOnly[Literal["search_result"]]]
+    source: Required[ReadOnly[str]]
+    title: Required[ReadOnly[str]]
+    content: Required[ReadOnly[Iterable[AnthropicMessagesTextParam]]]
 
 
 class AnthropicMessagesToolUseParam(TypedDict, total=False):
@@ -357,6 +409,7 @@ class AnthropicMessagesToolResultParam(TypedDict, total=False):
             AnthropicMessagesToolResultContent
             | AnthropicMessagesImageParam
             | AnthropicMessagesDocumentParam
+            | AnthropicSearchResultParam
             | ToolReference
         ]
     )
@@ -368,6 +421,7 @@ AnthropicMessagesUserMessageValues = (
     | AnthropicMessagesImageParam
     | AnthropicMessagesToolResultParam
     | AnthropicMessagesDocumentParam
+    | AnthropicSearchResultParam
     | AnthropicMessagesContainerUploadParam
 )
 
@@ -421,15 +475,16 @@ class AnthropicMessagesRequestOptionalParams(TypedDict, total=False):
     inference_geo: str | None
     top_p: float | None
     mcp_servers: list[AnthropicMcpServerTool] | None
-    context_management: dict[str, Any] | None
+    context_management: dict[str, object] | None
     compaction: ReadOnly[AnthropicCompaction | None]
-    container: dict[str, Any] | None  # Container config with skills for code execution
+    container: ReadOnly[str | dict[str, object] | None]  # Container id, or config with skills for code execution
     output_format: AnthropicOutputSchema | None  # Structured outputs support
     speed: str | None  # Fast mode support for Opus models
     output_config: AnthropicOutputConfig | None  # Configuration for Claude's output behavior
-    cache_control: dict[str, Any] | None  # Automatic prompt caching
+    cache_control: dict[str, object] | None  # Automatic prompt caching
     reasoning_effort: str | None
     safeguards: ReadOnly[list[dict[str, object]] | None]
+    service_tier: ReadOnly[str | None]
 
 
 class AnthropicMessagesRequest(AnthropicMessagesRequestOptionalParams, total=False):
@@ -535,7 +590,9 @@ class ContentBlockStartText(TypedDict):
     content_block: TextBlock
 
 
-ContentBlockContentBlockDict = ToolUseBlock | TextBlock | ChatCompletionThinkingBlock
+ContentBlockContentBlockDict = (
+    ToolUseBlock | TextBlock | ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock
+)
 
 ContentBlockStart = ContentBlockStartToolUse | ContentBlockStartText
 
@@ -546,10 +603,38 @@ class AnthropicStopDetails(TypedDict, total=False):
     explanation: ReadOnly[str | None]
 
 
+class SafeguardToolUseEvaluated(TypedDict):
+    type: ReadOnly[Literal["evaluated"]]
+    outcome: ReadOnly[Literal["flagged", "not_flagged"]]
+    explanation: NotRequired[ReadOnly[str]]
+
+
+class SafeguardToolUseUnavailable(TypedDict):
+    type: ReadOnly[Literal["unavailable"]]
+    reason: ReadOnly[Literal["timeout", "error", "refused", "input_too_long", "truncated"]]
+
+
+SafeguardToolUseVerdict: TypeAlias = SafeguardToolUseEvaluated | SafeguardToolUseUnavailable
+
+
+class SafeguardStatusAvailable(TypedDict):
+    type: ReadOnly[Literal["available"]]
+    tool_uses: ReadOnly[Mapping[str, SafeguardToolUseVerdict]]
+
+
+class SafeguardStatusUnsupported(TypedDict):
+    type: ReadOnly[Literal["unsupported"]]
+
+
+class SafeguardResult(TypedDict):
+    type: ReadOnly[Literal["dangerous_tool_use"]]
+    status: ReadOnly[SafeguardStatusAvailable | SafeguardStatusUnsupported]
+
+
 class MessageDelta(TypedDict, total=False):
     stop_reason: str | None
     stop_details: ReadOnly[AnthropicStopDetails]
-    safeguard_results: ReadOnly[list[dict[str, object]]]
+    safeguard_results: ReadOnly[Sequence[SafeguardResult]]
 
 
 class ServerToolUsage(TypedDict, total=False):
@@ -613,7 +698,7 @@ class MessageChunk(TypedDict, total=False):
     stop_reason: str | None
     stop_sequence: str | None
     usage: UsageDelta
-    safeguard_results: ReadOnly[list[dict[str, object]]]
+    safeguard_results: ReadOnly[Sequence[SafeguardResult]]
 
 
 class MessageStartBlock(TypedDict):
@@ -651,7 +736,7 @@ class AnthropicResponseContentBlockToolUse(LiteLLMBaseModel):
     id: str
     name: str
     input: dict
-    provider_specific_fields: dict[str, Any] | None = None
+    provider_specific_fields: dict[str, object] | None = None
 
     model_config = ConfigDict(extra="allow")  # Allow provider_specific_fields
 
@@ -659,7 +744,7 @@ class AnthropicResponseContentBlockToolUse(LiteLLMBaseModel):
 class AnthropicResponseContentBlockThinking(LiteLLMBaseModel):
     type: Literal["thinking"]
     thinking: str
-    signature: str | None
+    signature: str
 
 
 class AnthropicResponseContentBlockRedactedThinking(LiteLLMBaseModel):
@@ -737,7 +822,7 @@ class AnthropicThinkingBlockBinding(TypedDict, total=False):
 
 
 class AnthropicThinkingParam(TypedDict, total=False):
-    type: ReadOnly[Literal["enabled", "adaptive", "disabled"]]
+    type: ReadOnly[Literal["enabled", "adaptive", "disabled", "between_tools"]]
     budget_tokens: int
     display: ReadOnly[Literal["summarized", "omitted", "updates"]]
     block_binding: ReadOnly[AnthropicThinkingBlockBinding]
@@ -751,6 +836,9 @@ class ANTHROPIC_HOSTED_TOOLS(str, Enum):
     WEB_FETCH = "web_fetch"
     MEMORY = "memory"
     TOOL_SEARCH_TOOL = "tool_search_tool"
+
+
+ANTHROPIC_UNRENDERED_BLOCK_TYPES: Final = frozenset({"fallback"})
 
 
 class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
@@ -769,6 +857,8 @@ class ANTHROPIC_BETA_HEADER_VALUES(str, Enum):
     ADVISOR_TOOL_2026_03_01 = "advisor-tool-2026-03-01"
     PER_TURN_CONTROL_2026_07_01 = "per-turn-control-2026-07-01"
     DANGEROUS_TOOL_USE_2026_09_03 = "dangerous-tool-use-2026-09-03"
+    MCP_CLIENT_2025_04_04 = "mcp-client-2025-04-04"
+    SERVER_SIDE_FALLBACK_2026_06_01 = "server-side-fallback-2026-06-01"
 
 
 # Tool search beta header constant (for Anthropic direct API and Microsoft Foundry)
@@ -777,6 +867,9 @@ ANTHROPIC_TOOL_SEARCH_BETA_HEADER: Final = "advanced-tool-use-2025-11-20"
 ANTHROPIC_TOOL_SEARCH_TOOL_TYPES: Final = frozenset(
     {"tool_search_tool_regex_20251119", "tool_search_tool_bm25_20251119"}
 )
+ANTHROPIC_TOOL_SEARCH_TOOL_NAMES: Final = frozenset({"tool_search_tool_regex", "tool_search_tool_bm25"})
+ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX: Final = "srvtoolu_"
+ANTHROPIC_TOOL_SEARCH_RESULT_CONTENT_TYPE: Final = "tool_search_tool_search_result"
 
 # Effort beta header constant
 ANTHROPIC_EFFORT_BETA_HEADER: Final = "effort-2025-11-24"

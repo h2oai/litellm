@@ -1,7 +1,11 @@
+import json
+from typing import Final
 from unittest.mock import MagicMock, patch
 
+import httpx
 import litellm
 import pytest
+import respx
 
 from litellm.utils import (
     get_optional_params,
@@ -10,6 +14,19 @@ from litellm.utils import (
     get_requester_metadata,
     validate_openai_optional_params,
 )
+from litellm.exceptions import UnsupportedParamsError
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.prompt_templates.factory import map_system_message_pt
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_llm import CustomLLM
+
+
+COHERE_CHAT_RESPONSE: Final = {
+    "id": "response-1",
+    "finish_reason": "COMPLETE",
+    "message": {"content": [{"type": "text", "text": "ok"}]},
+    "usage": {"billed_units": {"input_tokens": 1, "output_tokens": 1}},
+}
 
 
 def _check_additional_properties(schema):
@@ -110,6 +127,65 @@ def test_get_optional_params_with_allowed_openai_params():
     assert optional_params["tools"] == tools
     assert optional_params["response_format"] == response_format
     assert optional_params["reasoning_effort"] == reasoning_effort
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    ["user", "seed, user", "seed user", '["user"]', {"user": True}],
+    ids=["bare-string", "comma-separated", "space-separated", "json-list-string", "dict"],
+)
+def test_get_optional_params_reads_param_names_from_a_string_or_dict_allowlist(
+    monkeypatch: pytest.MonkeyPatch, allowlist: str | dict[str, bool]
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    optional_params: Final = get_optional_params(
+        model="cf/llama-3.1-70b-instruct",
+        custom_llm_provider="cloudflare",
+        allowed_openai_params=allowlist,
+        user="end-user-1",
+    )
+
+    assert optional_params["user"] == "end-user-1"
+
+
+def test_get_optional_params_an_allowlist_that_is_no_string_mapping_or_sequence_allowlists_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    optional_params: Final = get_optional_params(
+        model="cf/llama-3.1-70b-instruct",
+        custom_llm_provider="cloudflare",
+        allowed_openai_params=5,
+        user="end-user-1",
+    )
+
+    assert "user" not in optional_params
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        ["dimensions"],
+        "dimensions",
+        "dimensions,user",
+        "dimensions encoding_format",
+        '["dimensions"]',
+        {"dimensions": True},
+    ],
+    ids=["list", "bare-string", "comma-separated", "space-separated", "json-list-string", "dict"],
+)
+def test_get_optional_params_embeddings_keeps_dimensions_the_allowlist_names(
+    allowlist: list[str] | str | dict[str, bool],
+):
+    optional_params: Final = get_optional_params_embeddings(
+        model="text-embedding-ada-002",
+        custom_llm_provider="openai",
+        dimensions=256,
+        allowed_openai_params=allowlist,
+        drop_params=False,
+    )
+
+    assert optional_params["dimensions"] == 256
 
 
 def test_allowed_openai_params_does_not_forward_unset_params():
@@ -251,6 +327,63 @@ def test_bedrock_optional_params_embeddings_dimension(model, expected_dimensions
 
     if dimensions_kwarg is not None:
         assert dimensions_kwarg in optional_params
+
+
+NOVA_EMBEDDING_MODELS: Final = (
+    "amazon.nova-2-multimodal-embeddings-v1:0",
+    "async_invoke/amazon.nova-2-multimodal-embeddings-v1:0",
+)
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("drop_params", [False, True])
+@pytest.mark.parametrize(
+    ("encoding_format", "expected_params"),
+    [
+        ("float", {"embedding_dimension": 256}),
+        ("base64", {"embedding_dimension": 256, "encoding_format": "base64"}),
+    ],
+)
+def test_bedrock_nova_embeddings_accept_the_encoding_formats_openai_serves(
+    model: str, drop_params: bool, encoding_format: str, expected_params: dict[str, object]
+) -> None:
+    optional_params: Final = get_optional_params_embeddings(
+        model=model,
+        encoding_format=encoding_format,
+        dimensions=256,
+        custom_llm_provider="bedrock",
+        drop_params=drop_params,
+    )
+
+    assert optional_params == expected_params
+
+
+NOVA_UNSERVABLE_ENCODING_FORMATS: Final = ("int8", ["float"])
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("encoding_format", NOVA_UNSERVABLE_ENCODING_FORMATS)
+def test_bedrock_nova_embeddings_reject_an_encoding_format_nova_cannot_produce(
+    model: str, encoding_format: str
+) -> None:
+    with pytest.raises(UnsupportedParamsError, match="encoding_format"):
+        get_optional_params_embeddings(model=model, encoding_format=encoding_format, custom_llm_provider="bedrock")
+
+
+@pytest.mark.parametrize("model", NOVA_EMBEDDING_MODELS)
+@pytest.mark.parametrize("encoding_format", NOVA_UNSERVABLE_ENCODING_FORMATS)
+def test_bedrock_nova_embeddings_drop_an_encoding_format_nova_cannot_produce_under_drop_params(
+    model: str, encoding_format: str
+) -> None:
+    optional_params: Final = get_optional_params_embeddings(
+        model=model,
+        encoding_format=encoding_format,
+        dimensions=256,
+        custom_llm_provider="bedrock",
+        drop_params=True,
+    )
+
+    assert optional_params == {"embedding_dimension": 256}
 
 
 def test_google_ai_studio_optional_params_embeddings():
@@ -470,30 +603,20 @@ def test_azure_tool_choice(api_version):
         )
 
 
-@pytest.mark.parametrize(
-    "model, provider, should_drop",
-    [("command-r", "cohere", True), ("gpt-3.5-turbo", "openai", False)],
-)
-def test_drop_params_parallel_tool_calls(model, provider, should_drop):
+def test_drop_params_keeps_parallel_tool_calls_the_provider_supports():
     """
     https://github.com/BerriAI/litellm/issues/4584
     """
     response = litellm.utils.get_optional_params(
-        model=model,
-        custom_llm_provider=provider,
+        model="gpt-3.5-turbo",
+        custom_llm_provider="openai",
         response_format={"type": "json"},
         parallel_tool_calls=True,
         drop_params=True,
     )
 
-    print(response)
-
-    if should_drop:
-        assert "response_format" not in response
-        assert "parallel_tool_calls" not in response
-    else:
-        assert "response_format" in response
-        assert "parallel_tool_calls" in response
+    assert "response_format" in response
+    assert "parallel_tool_calls" in response
 
 
 def test_dynamic_drop_additional_params_stream_options():
@@ -539,8 +662,8 @@ def test_bedrock_optional_params_embeddings_provider_specific_params():
         "vertex_ai_beta",
     ],
 )
-def test_vertex_safety_settings(provider):
-    litellm.vertex_ai_safety_settings = [
+def test_vertex_safety_settings(provider, monkeypatch):
+    monkeypatch.setattr(litellm, "vertex_ai_safety_settings", [
         {
             "category": "HARM_CATEGORY_HARASSMENT",
             "threshold": "BLOCK_NONE",
@@ -557,7 +680,7 @@ def test_vertex_safety_settings(provider):
             "category": "HARM_CATEGORY_DANGEROUS_CONTENT",
             "threshold": "BLOCK_NONE",
         },
-    ]
+    ])
 
     optional_params = get_optional_params(
         model="gemini-1.5-pro", custom_llm_provider=provider
@@ -1861,3 +1984,255 @@ def test_store_param_passed_through_openai_azure():
     )
     assert "store" in optional_params_false
     assert optional_params_false["store"] is False
+
+
+def test_cohere_drop_params_removes_unsupported_param(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    params: Final = get_optional_params(
+        model="command-r-plus-08-2024",
+        custom_llm_provider="cohere",
+        parallel_tool_calls=True,
+        drop_params=True,
+    )
+    assert "parallel_tool_calls" not in params
+
+
+@pytest.mark.parametrize("drop_params", [False, None])
+def test_cohere_drop_params_rejects_unsupported_param(
+    drop_params: bool | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    with pytest.raises(litellm.UnsupportedParamsError) as rejection:
+        get_optional_params(
+            model="command-r-plus-08-2024",
+            custom_llm_provider="cohere",
+            parallel_tool_calls=True,
+            drop_params=drop_params,
+        )
+
+    assert rejection.value.response.status_code == rejection.value.status_code == 400
+    assert rejection.value.args == (rejection.value.message,)
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_completion_sends_json_object_response_format(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.cohere.com/v2/chat")
+    route.return_value = httpx.Response(200, json=COHERE_CHAT_RESPONSE)
+
+    litellm.completion(
+        model="cohere/command-r-plus-08-2024",
+        messages=[{"role": "user", "content": "hello"}],
+        response_format={"type": "json_object"},
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body == {
+        "model": "command-r-plus-08-2024",
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "json_object"},
+    }
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_completion_drops_parallel_tool_calls_from_request(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.cohere.com/v2/chat")
+    route.return_value = httpx.Response(200, json=COHERE_CHAT_RESPONSE)
+
+    litellm.completion(
+        model="cohere/command-r-plus-08-2024",
+        messages=[{"role": "user", "content": "hello"}],
+        parallel_tool_calls=True,
+        drop_params=True,
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body == {"model": "command-r-plus-08-2024", "messages": [{"role": "user", "content": "hello"}]}
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_completion_passes_extra_params_without_api_key(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.cohere.com/v2/chat")
+    route.return_value = httpx.Response(200, json=COHERE_CHAT_RESPONSE)
+
+    litellm.completion(
+        model="cohere/command-r-plus-08-2024",
+        messages=[{"role": "user", "content": "hello"}],
+        custom_param="test",
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body == {
+        "model": "command-r-plus-08-2024",
+        "messages": [{"role": "user", "content": "hello"}],
+        "custom_param": "test",
+    }
+
+
+def test_cohere_additional_drop_params_removes_only_selected_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    params: Final = get_optional_params(
+        model="command-r-plus-08-2024",
+        custom_llm_provider="cohere",
+        max_tokens=32,
+        response_format={"type": "json_object"},
+        additional_drop_params=["response_format"],
+    )
+
+    assert params["max_tokens"] == 32
+    assert "response_format" not in params
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_cohere_completion_applies_additional_drop_params_to_request(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.cohere.com/v2/chat")
+    route.return_value = httpx.Response(200, json=COHERE_CHAT_RESPONSE)
+
+    litellm.completion(
+        model="cohere/command-r-plus-08-2024",
+        messages=[{"role": "user", "content": "hello"}],
+        response_format={"type": "json_object"},
+        additional_drop_params=["response_format"],
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body == {"model": "command-r-plus-08-2024", "messages": [{"role": "user", "content": "hello"}]}
+
+
+class _PreCallOptionalParamsCapture(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.max_retries: tuple[object, ...] = ()
+
+    def log_pre_api_call(self, model: str, messages: list[object], kwargs: dict[str, dict[str, object]]) -> None:
+        self.max_retries = (*self.max_retries, kwargs["optional_params"].get("max_retries"))
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_completion_passes_num_retries_to_optional_params_as_max_retries(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    capture: Final = _PreCallOptionalParamsCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-retries",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "gpt-5.6",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="gpt-5.6",
+        messages=[{"role": "user", "content": "Hello world"}],
+        num_retries=10,
+        api_key="sk-openai-test",
+    )
+
+    assert capture.max_retries == (10,)
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_responses_allowed_openai_params_are_sent(
+    respx_mock: respx.MockRouter,
+) -> None:
+    route: Final = respx_mock.post("https://api.perplexity.ai/v1/responses")
+    route.return_value = httpx.Response(
+        200,
+        json={
+            "id": "resp_1",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-5.6",
+            "output": [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "status": "completed",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ok", "annotations": []}],
+                }
+            ],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+        },
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        litellm.responses(
+            model="perplexity/sonar",
+            input="Hello",
+            store=True,
+            api_key="test-api-key",
+            client=HTTPHandler(),
+        )
+
+    litellm.responses(
+        model="perplexity/sonar",
+        input="Hello",
+        store=True,
+        allowed_openai_params=["store"],
+        api_key="test-api-key",
+        client=HTTPHandler(),
+    )
+
+    request_body: Final = json.loads(route.calls[0].request.content)
+    assert request_body["store"] is True
+
+
+def test_supports_system_message_merges_system_prompt_into_user_message() -> None:
+    messages: Final = [
+        {"role": "system", "content": "Listen here!"},
+        {"role": "user", "content": "Hello there!"},
+    ]
+
+    assert map_system_message_pt(messages=messages) == [{"role": "user", "content": "Listen here! Hello there!"}]
+
+
+@pytest.fixture
+def custom_provider_named(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> str:
+    monkeypatch.setattr(litellm, "custom_provider_map", [{"provider": request.param, "custom_handler": CustomLLM()}])
+    monkeypatch.setattr(litellm, "_custom_providers", [*litellm._custom_providers])
+    monkeypatch.setattr(litellm, "provider_list", [*litellm.provider_list])
+    litellm.utils.custom_llm_setup()
+    return request.param
+
+
+@pytest.mark.parametrize("custom_provider_named", ["studio"], indirect=True)
+def test_image_params_pass_through_unmapped_for_a_custom_provider(custom_provider_named: str) -> None:
+    assert get_optional_params_image_gen(
+        model="flare-1", custom_llm_provider=custom_provider_named, n=2, size="1024x1536", quality="low", user="u-1"
+    ) == {"n": 2, "size": "1024x1536", "quality": "low", "user": "u-1"}
+
+
+@pytest.mark.parametrize("custom_provider_named", ["vertex_ai"], indirect=True)
+def test_image_params_keep_the_builtin_mapping_when_a_custom_provider_reuses_its_name(
+    custom_provider_named: str,
+) -> None:
+    assert get_optional_params_image_gen(
+        model="imagegeneration", custom_llm_provider=custom_provider_named, n=2, size="1024x1024"
+    ) == {"sampleCount": 2, "aspectRatio": "1:1"}

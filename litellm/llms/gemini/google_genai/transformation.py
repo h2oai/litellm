@@ -6,6 +6,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import httpx
+from pydantic import JsonValue
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -14,7 +15,9 @@ from litellm.llms.base_llm.google_genai.transformation import (
 )
 from litellm.llms.vertex_ai.common_utils import (
     build_vertex_schema,
+    has_const,
     supports_response_json_schema,
+    with_pins_that_fit,
 )
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import VertexLLM
 from litellm.types.router import GenericLiteLLMParams
@@ -101,7 +104,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         self,
         generate_content_config_dict: GenerateContentConfigDict,
         model: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
         """
         Map Google GenAI parameters to provider-specific format.
 
@@ -327,8 +330,11 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         else:
             if json_schema_key is not None:
                 generate_content_config_dict.pop(json_schema_key)
-            generate_content_config_dict[schema_key] = build_vertex_schema(
-                parameters=deepcopy(value), add_property_ordering=True
+            generate_content_config_dict[schema_key] = with_pins_that_fit(
+                lambda pin_consts: build_vertex_schema(
+                    parameters=deepcopy(value), add_property_ordering=True, pin_consts=pin_consts
+                ),
+                has_const(cast(JsonValue, value)),  # cast-ok: response schemas are JSON request data
             )
 
     def transform_generate_content_request(
@@ -337,7 +343,7 @@ class GoogleGenAIConfig(BaseGoogleGenAIGenerateContentConfig, VertexLLM):
         contents: GenerateContentContentListUnionDict,
         tools: ToolConfigDict | None,
         generate_content_config_dict: dict,
-        system_instruction: Any | None = None,
+        system_instruction: object | None = None,
     ) -> dict:
         from litellm.types.google_genai.main import (
             GenerateContentConfigDict,

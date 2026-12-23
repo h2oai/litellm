@@ -3,17 +3,31 @@ Utility functions for base LLM classes.
 """
 
 import copy
+import functools
+import itertools
 import json
+import math
+import re
+import secrets
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
-from typing import Any, Final
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Final, TypeAlias
 
 from openai.lib import _parsing, _pydantic  # pyright: ignore[reportPrivateUsage]  # SDK parser internals
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
+from typing_extensions import TypeIs  # noqa: TID251  # json.loads with the number hooks yields only answer values
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.openai import AllMessageValues, ChatCompletionToolCallChunk
-from litellm.types.utils import Message, ProviderSpecificModelInfo, TokenCountMessagesFormat, TokenCountResponse
+from litellm.types.utils import (
+    CountContextManagement,
+    Message,
+    ProviderSpecificModelInfo,
+    TokenCountMessagesFormat,
+    TokenCountResponse,
+)
 
 
 class BaseTokenCounter(ABC):
@@ -22,13 +36,14 @@ class BaseTokenCounter(ABC):
         self,
         model_to_use: str,
         messages: list[dict[str, Any]] | None,
-        contents: list[dict[str, Any]] | None,
-        deployment: dict[str, Any] | None = None,
+        contents: list[dict[str, object]] | None,
+        deployment: dict[str, object] | None = None,
         request_model: str = "",
         tools: list[dict[str, Any]] | None = None,
         system: Any | None = None,
         messages_format: TokenCountMessagesFormat = "openai",
         output_format: JsonValue = None,
+        context_management: CountContextManagement | None = None,
     ) -> TokenCountResponse | None:
         pass
 
@@ -141,15 +156,13 @@ def convert_tool_response_to_message(
     json_mode_content_str: Final[str | None] = tool_calls[0]["function"].get("arguments")
     try:
         if json_mode_content_str is not None:
-            args: Final = json.loads(json_mode_content_str)
-            if isinstance(args, dict) and (values := args.get("values")) is not None:
-                _message = Message(content=json.dumps(values))
-                return _message
-            else:
-                # a lot of the times the `values` key is not present in the tool response
-                # relevant issue: https://github.com/BerriAI/litellm/issues/6741
-                _message = Message(content=json.dumps(args))
-                return _message
+            args: Final = _DECODED_JSON.validate_python(json.loads(json_mode_content_str))
+            args_object: Final = as_str_mapping(args)
+            if args_object is not None and (values := args_object.get("values")) is not None:
+                return Message(content=json.dumps(values))
+            # a lot of the times the `values` key is not present in the tool response
+            # relevant issue: https://github.com/BerriAI/litellm/issues/6741
+            return Message(content=json.dumps(args))
     except json.JSONDecodeError:
         # json decode error does occur, return the original tool response str
         return Message(content=json_mode_content_str)
@@ -157,6 +170,256 @@ def convert_tool_response_to_message(
 
 
 _convert_tool_response_to_message = convert_tool_response_to_message
+
+
+@dataclass(frozen=True, slots=True)
+class ResponseFormatSchema:
+    property_names: frozenset[str]
+    required_names: frozenset[str] = frozenset()
+    allows_undeclared_keys: bool = False
+
+    @property
+    def accepts_a_lone_undeclared_key(self) -> bool:
+        return self.allows_undeclared_keys and not self.required_names
+
+
+_DECODED_JSON: Final = TypeAdapter(object)
+_JSON_OBJECT: Final = TypeAdapter(Mapping[str, JsonValue])
+_NAMES: Final = TypeAdapter(frozenset[str])
+
+
+def as_json_object(value: object) -> Mapping[str, JsonValue] | None:
+    try:
+        return _JSON_OBJECT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class SourceNumber:
+    text: str
+
+
+_JsonScalar: TypeAlias = str | bool | int | float | None
+AnswerValue: TypeAlias = SourceNumber | _JsonScalar | Sequence["AnswerValue"] | Mapping[str, "AnswerValue"]
+
+
+def as_answer_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
+    return value if isinstance(value, Mapping) else None
+
+
+def _source_float(text: str) -> float | SourceNumber:
+    value: Final = float(text)
+    written_as_zero: Final = not any(digit in "123456789" for digit in text.lower().partition("e")[0])
+    return value if math.isfinite(value) and (value != 0 or written_as_zero) else SourceNumber(text)
+
+
+def _source_int(text: str) -> int | SourceNumber:
+    try:
+        return int(text)
+    except ValueError:
+        return SourceNumber(text)
+
+
+def _is_decoded_json_object(
+    decoded: object,
+) -> TypeIs[Mapping[str, AnswerValue]]:  # guard-ok: json.loads with the source-number hooks yields only answer values
+    return isinstance(decoded, dict)
+
+
+def decoded_answer_object(text: str) -> Mapping[str, AnswerValue] | None:
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(
+            json.loads(text, parse_float=_source_float, parse_int=_source_int)
+        )
+    except (json.JSONDecodeError, RecursionError):
+        return None
+    return decoded if _is_decoded_json_object(decoded) else None
+
+
+def _marked_source_number(marker: str, number: SourceNumber) -> str:
+    return marker + number.text
+
+
+def answer_json_text(value: AnswerValue, *, ensure_ascii: bool) -> str:
+    marker: Final = secrets.token_hex(16)
+    encoded: Final = json.dumps(
+        value, ensure_ascii=ensure_ascii, default=functools.partial(_marked_source_number, marker)
+    )
+    return re.sub(f'"{marker}([^"]*)"', r"\1", encoded)
+
+
+def _names(value: object) -> frozenset[str]:
+    try:
+        return _NAMES.validate_python(value)
+    except ValidationError:
+        return frozenset()
+
+
+def _allows_undeclared_keys(document: Mapping[str, JsonValue]) -> bool:
+    additional_properties: Final = document.get("additionalProperties")
+    return (
+        additional_properties is True
+        or as_json_object(additional_properties) is not None
+        or bool(as_json_object(document.get("patternProperties")))
+    )
+
+
+def response_format_schema(value: object) -> ResponseFormatSchema | None:
+    document: Final = as_json_object(value)
+    if document is None:
+        return None
+    properties: Final = as_json_object(document.get("properties", {}))
+    if properties is None:
+        return None
+    return ResponseFormatSchema(
+        property_names=frozenset(properties),
+        required_names=_names(document.get("required", ())),
+        allows_undeclared_keys=_allows_undeclared_keys(document),
+    )
+
+
+RESPONSE_FORMAT_ENVELOPE_NAME_KEYS: Final = frozenset({"name", "tool_name"})
+
+
+@dataclass(frozen=True, slots=True)
+class _EnvelopeLayer:
+    inner: Mapping[str, AnswerValue]
+    names_the_tool: bool
+
+
+def _answer_object_or_encoded_object(value: AnswerValue) -> Mapping[str, AnswerValue] | None:
+    return decoded_answer_object(value) if isinstance(value, str) else as_answer_object(value)
+
+
+def _label_keys(payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema) -> frozenset[str]:
+    if not schema.required_names:
+        return frozenset()
+    declared: Final = schema.property_names | schema.required_names
+    return frozenset(key for key, value in payload_object.items() if isinstance(value, str) and key not in declared)
+
+
+def _envelope_layer(
+    payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema, tool_name: str
+) -> _EnvelopeLayer | None:
+    name_keys: Final = frozenset(
+        key for key in RESPONSE_FORMAT_ENVELOPE_NAME_KEYS if payload_object.get(key) == tool_name
+    )
+    label_keys: Final = name_keys or _label_keys(payload_object, schema)
+    wrapper_keys: Final = tuple(key for key in payload_object if key not in label_keys)
+    if len(wrapper_keys) != 1 or wrapper_keys[0] in schema.property_names:
+        return None
+    wrapped: Final = payload_object[wrapper_keys[0]]
+    inner: Final = _answer_object_or_encoded_object(wrapped) if name_keys else as_answer_object(wrapped)
+    return None if inner is None else _EnvelopeLayer(inner=inner, names_the_tool=bool(name_keys))
+
+
+def _envelope_layers(
+    payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema, tool_name: str
+) -> Iterator[_EnvelopeLayer]:
+    layer = _envelope_layer(payload_object, schema, tool_name)  # rebind-ok: the recursion gate needs a loop
+    while layer is not None:
+        yield layer
+        layer = _envelope_layer(layer.inner, schema, tool_name)
+
+
+def _schema_object_inside_envelope(
+    payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema, tool_name: str
+) -> Mapping[str, AnswerValue] | None:
+    layers: Final = _envelope_layers(payload_object, schema, tool_name)
+    candidates: Final = layers if schema.property_names else itertools.islice(layers, 1)
+    return next((layer.inner for layer in candidates if _holds_the_schema_object(layer, schema)), None)
+
+
+def _holds_the_schema_object(layer: _EnvelopeLayer, schema: ResponseFormatSchema) -> bool:
+    if layer.names_the_tool:
+        return True
+    return not schema.accepts_a_lone_undeclared_key and not schema.property_names.isdisjoint(layer.inner)
+
+
+def response_format_envelope_contents(
+    payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema, tool_name: str
+) -> AnswerValue:
+    schema_object: Final = _schema_object_inside_envelope(payload_object, schema, tool_name)
+    if schema_object is not None:
+        return schema_object
+    return None if "values" in schema.property_names else payload_object.get("values")
+
+
+def unwrap_response_format_envelope(
+    payload_object: Mapping[str, AnswerValue], schema: ResponseFormatSchema, tool_name: str
+) -> AnswerValue:
+    contents: Final = response_format_envelope_contents(payload_object, schema, tool_name)
+    return payload_object if contents is None else contents
+
+
+def _field_names(
+    blocks: tuple[Mapping[str, AnswerValue], ...], key: str, schema: ResponseFormatSchema
+) -> tuple[str, ...] | None:
+    values: Final = (block[key] for block in blocks)
+    names: Final = tuple(value for value in values if isinstance(value, str) and value in schema.property_names)
+    return names if len(frozenset(names)) == len(blocks) else None
+
+
+def _is_a_label_every_block_repeats(blocks: tuple[Mapping[str, AnswerValue], ...], key: str) -> bool:
+    return isinstance(blocks[0][key], str) and all(block[key] == blocks[0][key] for block in blocks)
+
+
+def _value_key(blocks: tuple[Mapping[str, AnswerValue], ...], keys: frozenset[str]) -> str | None:
+    if len(keys) == 1:
+        return next(iter(keys))
+    varying: Final = tuple(key for key in keys if not _is_a_label_every_block_repeats(blocks, key))
+    return varying[0] if len(varying) == 1 else None
+
+
+def _split_answer_fields(
+    blocks: tuple[Mapping[str, AnswerValue], ...], schema: ResponseFormatSchema
+) -> Mapping[str, AnswerValue] | None:
+    keys: Final = frozenset(blocks[0])
+    if not keys.isdisjoint(schema.property_names) or any(frozenset(block) != keys for block in blocks):
+        return None
+    named: Final = tuple((key, names) for key in keys if (names := _field_names(blocks, key, schema)) is not None)
+    if len(named) != 1:
+        return None
+    ((name_key, field_names),) = named
+    value_key: Final = _value_key(blocks, keys - {name_key})
+    if value_key is None:
+        return None
+    return dict(zip(field_names, (block[value_key] for block in blocks), strict=True))
+
+
+def _merged_partial_answers(
+    blocks: tuple[Mapping[str, AnswerValue], ...], schema: ResponseFormatSchema
+) -> Mapping[str, AnswerValue] | None:
+    keys: Final = frozenset(itertools.chain.from_iterable(blocks))
+    if not keys <= schema.property_names or len(keys) != sum(len(block) for block in blocks):
+        return None
+    return dict(itertools.chain.from_iterable(block.items() for block in blocks))
+
+
+def split_response_format_answer(
+    encoded_blocks: Sequence[str], schema: ResponseFormatSchema
+) -> Mapping[str, AnswerValue] | None:
+    decoded: Final = tuple(decoded_answer_object(encoded) for encoded in encoded_blocks)
+    blocks: Final = tuple(block for block in decoded if block is not None)
+    if len(blocks) < 2 or len(blocks) != len(decoded):
+        return None
+    named_fields: Final = _split_answer_fields(blocks, schema)
+    return named_fields if named_fields is not None else _merged_partial_answers(blocks, schema)
+
+
+def partial_response_format_answer(
+    encoded_block: str, schema: ResponseFormatSchema
+) -> Mapping[str, AnswerValue] | None:
+    block: Final = decoded_answer_object(encoded_block)
+    return block if block is not None and frozenset(block) <= schema.property_names else None
+
+
+def names_a_response_format_property(encoded_block: str, schema: ResponseFormatSchema) -> bool:
+    block: Final = decoded_answer_object(encoded_block)
+    if block is None:
+        return False
+    return any(isinstance(value, str) and value in schema.property_names for value in block.values())
 
 
 def _dict_to_response_format_helper(response_format: dict, ref_template: str | None = None) -> dict:

@@ -1,10 +1,14 @@
+import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from copy import deepcopy
+from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache
+from itertools import accumulate, chain, starmap
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast, get_type_hints
+from typing import Any, Final, Literal, TypeVar, cast, get_type_hints
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -13,16 +17,30 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
+from litellm.llms.gemini.common_utils import (
+    GEMINI_IMAGE_ASPECT_RATIOS,
+    GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
+    map_openai_size_to_gemini_image_config,
+)
+from litellm.llms.vertex_ai.request_labels import (
+    VERTEX_REQUEST_LABELS_MAX,
+    resolve_vertex_request_labels,
+    string_labels,
+    vertex_metadata_sources,
+    vertex_request_label_fields,
+)
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.llms.vertex_ai import (
     VERTEX_AI_PROVIDER_METADATA_FIELDS,
     PartType,
     Schema,
 )
-from litellm.types.utils import TokenCountMessagesFormat, TokenCountResponse
+from litellm.types.router import GenericLiteLLMParams
+from litellm.types.utils import CountContextManagement, TokenCountMessagesFormat, TokenCountResponse
 from litellm.utils import supports_response_schema, supports_system_messages
 
 GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
@@ -31,6 +49,89 @@ GEMINI_VIDEO_METADATA_KEYS: Final = MappingProxyType(
 
 
 GEMINI_FILES_API_URI_PREFIX: Final = "https://generativelanguage.googleapis.com/v1beta/files/"
+GEMINI_FILES_API_V1_URI_PREFIX: Final = "https://generativelanguage.googleapis.com/v1/files/"
+GEMINI_FILES_API_URI_PREFIXES: Final = (
+    GEMINI_FILES_API_URI_PREFIX,
+    GEMINI_FILES_API_V1_URI_PREFIX,
+)
+
+
+def _gemini_catalog_flag(model: str, key: str, custom_llm_provider: str | None) -> bool | None:
+    name: Final = model.rsplit("/", 1)[-1]
+    qualified_name: Final = f"gemini/{name}"
+    catalog: Final = cast(  # cast-ok: the live model-cost table contains model rows
+        Mapping[str, Mapping[str, object]], litellm.model_cost
+    )
+    candidates: Final = (
+        (model, qualified_name, f"vertex_ai/{name}", name)
+        if custom_llm_provider is None
+        else (f"{custom_llm_provider}/{name}", name)
+    )
+    for candidate in candidates:
+        row = catalog.get(candidate)
+        if row is None:
+            continue
+        flag = row.get(key)
+        if isinstance(flag, bool):
+            return flag
+    defaults: Final = match_fill_missing_generalizations(qualified_name, custom_llm_provider or "gemini")
+    default_flag: Final = defaults.get(key) if defaults is not None else None
+    return default_flag if isinstance(default_flag, bool) else None
+
+
+def gemini_media_capability(
+    model: str,
+    key: Literal["supports_part_media_resolution", "supports_media_in_tool_response"],
+    *,
+    custom_llm_provider: str | None = None,
+) -> bool:
+    flag: Final = _gemini_catalog_flag(model, key, custom_llm_provider)
+    if flag is not None:
+        return flag
+
+    from .gemini.vertex_and_google_ai_studio_gemini import VertexGeminiConfig
+
+    # Older cost maps lack these flags, including for models no longer listed in the catalog.
+    return VertexGeminiConfig.is_gemini_3_or_newer(model)
+
+
+def gemini_creates_explicit_context_caches(model: str, custom_llm_provider: str) -> bool:
+    return _gemini_catalog_flag(model, "supports_explicit_context_caching", custom_llm_provider) is not False
+
+
+_YOUTUBE_VIDEO_URL: Final = re.compile(
+    r"(?i:https?://(?:(?:www|m)\.)?youtube\.com(?::443)?/)(?:watch\?(?:[^#]*&)?v=|shorts/|embed/)[\w-]"
+    r"|(?i:https?://youtu\.be(?::443)?/)[\w-]"
+)
+
+
+def gemini_fetches_url_itself(url: str) -> bool:
+    return url.startswith(GEMINI_FILES_API_URI_PREFIXES) or _YOUTUBE_VIDEO_URL.match(url) is not None
+
+
+def youtube_video_mime_type(url: str) -> str | None:
+    return "video/mp4" if _YOUTUBE_VIDEO_URL.match(url) else None
+
+
+def normalize_youtube_url(url: str) -> str:
+    if _YOUTUBE_VIDEO_URL.match(url) is None:
+        return url
+    parts: Final = urlsplit(url)
+    return urlunsplit(parts._replace(scheme=parts.scheme.lower(), netloc=parts.hostname or parts.netloc))
+
+
+def map_vertex_image_size(size: object, model: str) -> Mapping[str, str] | None:
+    if not isinstance(size, str) or (image_config := map_openai_size_to_gemini_image_config(size, model)) is None:
+        return None
+
+    width, height = map(int, size.lower().split("x"))
+    aspect_ratio: Final = image_config["aspectRatio"]
+    if (
+        not math.isclose(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio], width / height)
+        and GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height)) != aspect_ratio
+    ):
+        verbose_logger.warning("Vertex AI size %s is approximated with aspectRatio %s", size, aspect_ratio)
+    return MappingProxyType(image_config)
 
 
 def gemini_video_metadata_from_openai(video_metadata: Mapping[str, object]) -> dict[str, object]:
@@ -142,29 +243,12 @@ def redact_vertex_ai_metadata_from_logged_object(obj: object) -> None:
             hidden_params.pop(field, None)
 
 
-def redact_vertex_ai_metadata_from_litellm_params(model_call_details: dict) -> None:
-    """
-    success_handler() merges response._hidden_params into
-    litellm_params.metadata['hidden_params'] before redaction runs, so the Vertex
-    metadata must be scrubbed from that copy too.
-    """
-    litellm_params: Final = model_call_details.get("litellm_params")
-    if not isinstance(litellm_params, dict):
-        return
-
-    for metadata_key in ("metadata", "litellm_metadata"):
-        metadata = litellm_params.get(metadata_key)
-        if not isinstance(metadata, dict):
-            continue
-        hidden_params = metadata.get("hidden_params")
-        if not isinstance(hidden_params, dict):
-            continue
-        for field in VERTEX_AI_PROVIDER_METADATA_FIELDS:
-            hidden_params.pop(field, None)
+_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
+_CALLER_LABELS: Final = TypeAdapter(object)
 
 
 def vertex_request_labels_from_litellm_params(
-    litellm_params: dict | None,
+    litellm_params: Mapping[str, object] | None,
 ) -> dict[str, str] | None:
     """
     Build Vertex/GCP billing labels from LiteLLM user metadata on ``litellm_params``:
@@ -172,23 +256,23 @@ def vertex_request_labels_from_litellm_params(
     using ``requester_metadata`` string key-value pairs (same convention as Gemini).
     ``metadata`` is tried first when both are present.
     """
-    if not litellm_params:
-        return None
-    for key in ("metadata", "litellm_metadata"):
-        if key not in litellm_params:
-            continue
-        metadata = litellm_params[key]
-        if metadata is None or not isinstance(metadata, dict):
-            continue
-        if "requester_metadata" not in metadata:
-            continue
-        rm = metadata["requester_metadata"]
-        if not isinstance(rm, dict):
-            continue
-        labels = {k: v for k, v in rm.items() if isinstance(v, str)}
-        if labels:
-            return labels
-    return None
+    sources: Final = vertex_metadata_sources(litellm_params or {})
+    candidates: Final = (dict(string_labels(source.get("requester_metadata"))) for source in sources)
+    return next((labels for labels in candidates if labels), None)
+
+
+def pop_vertex_caller_labels(
+    optional_params: dict | None,
+    litellm_params: Mapping[str, object] | None,
+) -> dict[str, str] | None:
+    """
+    Pop the caller's optional ``labels`` (Gemini-style), falling back to ``requester_metadata``
+    on ``litellm_params["metadata"]`` / ``litellm_params["litellm_metadata"]``.
+    """
+    raw: Final = (
+        _CALLER_LABELS.validate_python(optional_params.pop("labels", None)) if optional_params is not None else None
+    )
+    return dict(string_labels(raw)) or vertex_request_labels_from_litellm_params(litellm_params)
 
 
 def pop_vertex_request_labels(
@@ -196,18 +280,29 @@ def pop_vertex_request_labels(
     litellm_params: dict | None,
 ) -> dict[str, str] | None:
     """
-    Resolve labels from optional ``labels`` (Gemini-style) and/or
-    ``litellm_params["metadata"]`` / ``litellm_params["litellm_metadata"]``
-    (``requester_metadata``). Pops ``labels`` from optional_params when present.
+    The caller's labels from ``pop_vertex_caller_labels``, plus the proxy identity
+    ``litellm.vertex_request_label_fields`` allows.
     """
-    labels: dict[str, str] | None = None
-    if optional_params is not None and "labels" in optional_params:
-        raw: Final = optional_params.pop("labels")
-        if isinstance(raw, dict):
-            labels = {k: v for k, v in raw.items() if isinstance(v, str)}
-    if not labels:
-        labels = vertex_request_labels_from_litellm_params(litellm_params)
-    return labels if labels else None
+    request_params: Final = _LITELLM_PARAMS.validate_python(litellm_params or {})
+    labels: Final = pop_vertex_caller_labels(optional_params, request_params)
+    allowed_fields: Final = vertex_request_label_fields()
+    if not allowed_fields:
+        return labels
+    resolved: Final = resolve_vertex_request_labels(allowed_fields, labels, request_params, VERTEX_REQUEST_LABELS_MAX)
+    return dict(resolved) if resolved else None
+
+
+def vertex_top_level_request_fields(
+    request_fields: Mapping[str, object] | None,
+    litellm_params: GenericLiteLLMParams,
+) -> Mapping[str, object] | None:
+    """The caller's top-level body fields with ``labels`` replaced by ``pop_vertex_request_labels`` while the setting is on."""
+    if not vertex_request_label_fields():
+        return request_fields
+    fields: Final = request_fields or {}
+    unlabelled: Final = {name: value for name, value in fields.items() if name != "labels"}
+    labels: Final = pop_vertex_request_labels({"labels": fields.get("labels")}, dict(litellm_params))
+    return {**unlabelled, "labels": labels} if labels else unlabelled
 
 
 class VertexAIModelRoute(str, Enum):
@@ -226,7 +321,7 @@ class VertexAIModelRoute(str, Enum):
 VERTEX_AI_MODEL_ROUTES: Final = [f"{route.value}/" for route in VertexAIModelRoute]
 
 
-def get_vertex_ai_model_route(model: str, litellm_params: dict | None = None) -> VertexAIModelRoute:
+def get_vertex_ai_model_route(model: str, litellm_params: Mapping[str, object] | None = None) -> VertexAIModelRoute:
     """
     Determine which handler to use for a Vertex AI model based on the model name.
 
@@ -257,10 +352,9 @@ def get_vertex_ai_model_route(model: str, litellm_params: dict | None = None) ->
         VertexAIPartnerModels,
     )
 
-    # Check base_model in litellm_params for gemini override
-    if litellm_params and litellm_params.get("base_model") is not None:
-        if "gemini" in litellm_params["base_model"]:
-            return VertexAIModelRoute.GEMINI
+    base_model: Final = litellm_params.get("base_model") if litellm_params else None
+    if isinstance(base_model, str) and "gemini" in base_model:
+        return VertexAIModelRoute.GEMINI
 
     # Check for agent_engine models (Reasoning Engines)
     if "agent_engine/" in model:
@@ -296,6 +390,13 @@ def get_vertex_ai_model_route(model: str, litellm_params: dict | None = None) ->
 
     # Default to non-gemini (legacy vertex models like chat-bison, text-bison, etc.)
     return VertexAIModelRoute.NON_GEMINI
+
+
+GEMINI_API_ROUTES: Final = frozenset({VertexAIModelRoute.GEMINI, VertexAIModelRoute.NON_GEMINI})
+
+
+def uses_vertex_gemini_api(model: str, litellm_params: Mapping[str, object] | None = None) -> bool:
+    return get_vertex_ai_model_route(model, litellm_params) in GEMINI_API_ROUTES
 
 
 def get_supports_system_message(
@@ -708,7 +809,186 @@ def _fix_enum_types(schema, depth=0):
                 _fix_enum_types(item, depth=depth + 1)
 
 
-def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
+_MAP_SCHEMA_KEYWORDS: Final = frozenset({"properties", "$defs", "definitions", "patternProperties"})
+_SINGLE_SCHEMA_KEYWORDS: Final = frozenset({"items", "additionalProperties", "not", "contains"})
+_LIST_SCHEMA_KEYWORDS: Final = frozenset({"items", "anyOf", "oneOf", "allOf", "prefixItems"})
+
+
+GEMINI_MAX_ENUM_BYTES: Final = 2000
+_GEMINI_EXACT_INT_MAX: Final = 2**53 - 1
+
+
+def _json_children(node: JsonValue) -> Iterable[JsonValue]:
+    match node:
+        case dict():
+            return node.values()
+        case list():
+            return node
+        case _:
+            return ()
+
+
+def _enum_bytes(node: JsonValue) -> int:
+    match node:
+        case {"enum": list() as values}:
+            return sum(len(str(value).encode()) for value in values)
+        case _:
+            return 0
+
+
+def _json_nodes(schema: JsonValue) -> Iterator[JsonValue]:
+    on_path: Final = {id(schema)}
+    frames: Final = [(schema, iter(_json_children(schema)))]
+    yield schema
+    while frames:
+        node, children = frames[-1]
+        if (child := next((c for c in children if isinstance(c, (dict, list)) and id(c) not in on_path), None)) is None:
+            frames.pop()
+            on_path.discard(id(node))
+            continue
+        yield child
+        on_path.add(id(child))
+        frames.append((child, iter(_json_children(child))))
+
+
+def enums_fit(request_parts: JsonValue) -> bool:
+    return all(total <= GEMINI_MAX_ENUM_BYTES for total in accumulate(map(_enum_bytes, _json_nodes(request_parts))))
+
+
+def has_const(schema: JsonValue) -> bool:
+    return any(isinstance(node, dict) and "const" in node for node in _json_nodes(schema))
+
+
+_GeminiRequestPart: Final = TypeVar("_GeminiRequestPart")
+
+
+def with_pins_that_fit(build: Callable[[bool], _GeminiRequestPart], pin_consts: bool) -> _GeminiRequestPart:
+    if not pin_consts:
+        return build(False)
+    pinned: Final = build(True)
+    if enums_fit(cast(JsonValue, pinned)):  # cast-ok: built tools and schemas are JSON request data
+        return pinned
+    verbose_logger.debug(
+        "Gemini consts sent unpinned: the request's enum values exceed %s bytes", GEMINI_MAX_ENUM_BYTES
+    )
+    return build(False)
+
+
+def _pinnable_type_of(value: JsonValue) -> Literal["boolean", "integer", "number", "string"] | None:
+    match value:
+        case bool():
+            return "boolean"
+        case int() if -_GEMINI_EXACT_INT_MAX <= value <= _GEMINI_EXACT_INT_MAX:
+            return "integer"
+        case float():
+            return "number"
+        case str():
+            return "string"
+        case _:
+            return None
+
+
+_TYPES_HOLDING: Final = MappingProxyType(
+    {
+        "boolean": frozenset({"boolean"}),
+        "integer": frozenset({"integer", "number"}),
+        "number": frozenset({"number"}),
+        "string": frozenset({"string"}),
+    }
+)
+
+
+def _declared_type_holds(
+    declared_type: JsonValue, json_type: Literal["boolean", "integer", "number", "string"]
+) -> bool:
+    match declared_type:
+        case None:
+            return True
+        case str():
+            return declared_type.lower() in _TYPES_HOLDING[json_type]
+        case list():
+            return any(isinstance(item, str) and item.lower() in _TYPES_HOLDING[json_type] for item in declared_type)
+        case _:
+            return False
+
+
+def _subschemas(keyword: str, value: JsonValue) -> Iterable[JsonValue]:
+    match value:
+        case dict() if keyword in _MAP_SCHEMA_KEYWORDS:
+            return value.values()
+        case dict() if keyword in _SINGLE_SCHEMA_KEYWORDS:
+            return (value,)
+        case list() if keyword in _LIST_SCHEMA_KEYWORDS:
+            return value
+        case _:
+            return ()
+
+
+def _const_as_declared(value: JsonValue, declared_type: JsonValue) -> JsonValue:
+    match value:
+        case float() if value.is_integer() and not _declared_type_holds(declared_type, "number"):
+            return int(value)
+        case _:
+            return value
+
+
+def _branch_holds(branch: JsonValue, const: JsonValue) -> bool:
+    if not isinstance(branch, dict):
+        return True
+    if "$ref" in branch or ("const" in branch and branch["const"] != const):
+        return False
+    declared_type: Final = branch.get("type")
+    json_type: Final = _pinnable_type_of(_const_as_declared(const, declared_type))
+    return json_type is not None and _declared_type_holds(declared_type, json_type)
+
+
+def _union_keyword(schema: Mapping[str, JsonValue]) -> Literal["anyOf", "oneOf"]:
+    return "anyOf" if "anyOf" in schema else "oneOf"
+
+
+def _is_union(schema: Mapping[str, JsonValue]) -> bool:
+    return "anyOf" in schema or "oneOf" in schema
+
+
+def _push_const_into_branches(schema: JsonValue) -> None:
+    if not isinstance(schema, dict) or _pinnable_type_of(schema.get("const")) is None:
+        return
+    keyword: Final = _union_keyword(schema)
+    branches: Final = schema.get(keyword)
+    if not isinstance(branches, list):
+        return
+    const: Final = schema["const"]
+    holding: Final = tuple(branch for branch in branches if _branch_holds(branch, const))
+    if not holding:
+        return
+    del schema["const"]  # rebind-ok: the schema builders edit their own copy in place
+    schema[keyword] = [  # rebind-ok: the schema builders edit their own copy in place
+        {**branch, "const": const} if isinstance(branch, dict) else branch for branch in holding
+    ]
+
+
+def _pin_scalar_consts(schema: JsonValue, *, pins_empty_string: bool, depth: int = 0) -> None:
+    if depth > DEFAULT_MAX_RECURSE_DEPTH or not isinstance(schema, dict):
+        return
+    _push_const_into_branches(schema)
+    declared_type: Final = schema.get("type")
+    const: Final = _const_as_declared(schema.get("const"), declared_type)
+    unresolved: Final = _is_union(schema) or "$ref" in schema
+    unpinned_empty_string: Final = const == "" and not pins_empty_string
+    json_type: Final = None if unresolved or unpinned_empty_string else _pinnable_type_of(const)
+    if json_type is not None and _declared_type_holds(declared_type, json_type):
+        del schema["const"]  # rebind-ok: the schema builders edit their own copy in place
+        schema["enum"] = [const]  # rebind-ok: the schema builders edit their own copy in place
+        schema["type"] = declared_type if isinstance(declared_type, str) else json_type  # rebind-ok: same copy
+    if unpinned_empty_string and declared_type is None and not unresolved:
+        schema["type"] = "string"  # rebind-ok: the schema builders edit their own copy in place
+    for subschema in chain.from_iterable(starmap(_subschemas, schema.items())):
+        _pin_scalar_consts(subschema, pins_empty_string=pins_empty_string, depth=depth + 1)
+
+
+def build_vertex_schema(
+    parameters: dict, add_property_ordering: bool = False, pin_consts: bool = True
+) -> dict[str, object]:
     """
     This is a modified version of https://github.com/google-gemini/generative-ai-python/blob/8f77cc6ac99937cd3a81299ecf79608b91b06bbb/google/generativeai/types/content_types.py#L419
 
@@ -718,6 +998,7 @@ def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
         parameters: dict - the json schema to build from
         add_property_ordering: bool - whether to add propertyOrdering to the schema. This is only applicable to schemas for structured outputs. See
           set_schema_property_ordering for more details.
+        pin_consts: bool - whether to send each scalar `const` as a one-value enum, since Gemini ignores `const`
     Returns:
         parameters: dict - the input parameters, modified in place
     """
@@ -730,14 +1011,19 @@ def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
     # with circular references (see issue #19098). unpack_defs handles nested
     # refs recursively and correctly detects/skips circular references.
     unpack_defs(parameters, defs)
+    if pin_consts:
+        _pin_scalar_consts(
+            cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
+            pins_empty_string=False,
+        )
+
+    _convert_schema_types(parameters)
 
     # 5. Nullable fields:
     #     * https://github.com/pydantic/pydantic/issues/1270
     #     * https://stackoverflow.com/a/58841311
     #     * https://github.com/pydantic/pydantic/discussions/4872
     convert_anyof_null_to_nullable(parameters)
-
-    _convert_schema_types(parameters)
 
     # Handle empty strings in enum values - Gemini doesn't accept empty strings in enums
     _fix_enum_empty_strings(parameters)
@@ -762,7 +1048,7 @@ def build_vertex_schema(parameters: dict, add_property_ordering: bool = False):
 _build_vertex_schema = build_vertex_schema
 
 
-def build_json_schema(parameters: dict) -> dict:
+def build_json_schema(parameters: Mapping[str, object], pin_consts: bool = True) -> dict[str, object]:
     """
     Build a JSON Schema for use with Gemini's responseJsonSchema parameter.
 
@@ -773,19 +1059,22 @@ def build_json_schema(parameters: dict) -> dict:
     - Preserves $defs/$ref (Gemini 2.0+ supports JSON Schema references natively)
 
     Parameters:
-        parameters: dict - the JSON schema to process
+        parameters: Mapping - the JSON schema to process, left unchanged
 
     Returns:
         dict - the processed schema in standard JSON Schema format
     """
-    # Gemini 2.0+ with responseJsonSchema accepts standard JSON Schema as-is,
-    # including $ref, $defs, anyOf, etc. No transformations needed — the
-    # OpenAPI-specific fixes (unpack_defs, add_object_type, convert_anyof, etc.)
+    # The OpenAPI-specific fixes (unpack_defs, add_object_type, convert_anyof, etc.)
     # are only required for responseSchema (Gemini 1.5) and can break valid
     # JSON Schema by adding conflicting fields to $ref nodes.
     # See: https://blog.google/technology/developers/gemini-api-structured-outputs/
-
-    return parameters
+    schema: Final = deepcopy(dict(parameters))
+    if pin_consts:
+        _pin_scalar_consts(
+            cast(JsonValue, schema),  # cast-ok: response schemas are JSON request data
+            pins_empty_string=True,
+        )
+    return schema
 
 
 _build_json_schema = build_json_schema
@@ -919,34 +1208,28 @@ def convert_anyof_null_to_nullable(schema, depth=0):
         )
     """ Converts null objects within anyOf by removing them and adding nullable to all remaining objects """
     anyof: Final = schema.get("anyOf", None)
-    if anyof is not None:
-        contains_null = False
+    if isinstance(anyof, list):
+        non_null_branches: Final = [
+            atype for atype in anyof if not (isinstance(atype, dict) and atype.get("type") == "null")
+        ]
+        contains_null: Final = len(non_null_branches) < len(anyof)
+        anyof[:] = non_null_branches or anyof[:1]
         for atype in anyof:
-            if isinstance(atype, dict) and atype.get("type") == "null":
-                # remove null type
-                anyof.remove(atype)
-                contains_null = True
-            elif "type" not in atype and len(atype) == 0:
-                # Handle empty object case
+            if not isinstance(atype, dict):
+                continue
+            if not atype:
                 atype["type"] = "object"
-
-        if len(anyof) == 0:
-            # Edge case: response schema with only null type present is invalid in Vertex AI
-            raise ValueError(
-                "Invalid input: AnyOf schema with only null type is not supported. Please provide a non-null type."
-            )
-
-        if contains_null:
-            # set all types to nullable following guidance found here: https://cloud.google.com/vertex-ai/generative-ai/docs/samples/generativeaionvertexai-gemini-controlled-generation-response-schema-3#generativeaionvertexai_gemini_controlled_generation_response_schema_3-python
-            # Empty `items: {}` on array branches is left in place; downstream
-            # process_items() converts it to {"type": "object"}, which Vertex
-            # requires whenever type == "array" (even inside anyOf).
-            for atype in anyof:
+            if contains_null:
+                # set all types to nullable following guidance found here: https://cloud.google.com/vertex-ai/generative-ai/docs/samples/generativeaionvertexai-gemini-controlled-generation-response-schema-3#generativeaionvertexai_gemini_controlled_generation_response_schema_3-python
+                # Empty `items: {}` on array branches is left in place; downstream
+                # process_items() converts it to {"type": "object"}, which Vertex
+                # requires whenever type == "array" (even inside anyOf).
                 atype["nullable"] = True
+            convert_anyof_null_to_nullable(atype, depth=depth + 1)
 
     properties: Final = schema.get("properties", None)
     if properties is not None:
-        for name, value in properties.items():
+        for value in properties.values():
             convert_anyof_null_to_nullable(value, depth=depth + 1)
 
     items: Final = schema.get("items", None)
@@ -1000,18 +1283,18 @@ def strip_field(schema, field_name: str):
         strip_field(items, field_name)
 
 
+_VERTEX_DATETIME_FRACTION: Final = re.compile(r"\.\d+(?=Z$)", re.IGNORECASE)
+
+
 def convert_vertex_datetime_to_openai_datetime(vertex_datetime: str) -> int:
     """
-    Converts a Vertex AI datetime string to an OpenAI datetime integer
+    Converts a Vertex AI / GCS RFC 3339 UTC timestamp to Unix epoch seconds
 
     vertex_datetime: str = "2024-12-04T21:53:12.120184Z"
-    returns: int = 1722729192
+    returns: int = 1733349192
     """
-    from datetime import datetime
-
-    # Parse the ISO format string to datetime object
-    dt: Final = datetime.strptime(vertex_datetime, "%Y-%m-%dT%H:%M:%S.%fZ")
-    # Convert to Unix timestamp (seconds since epoch)
+    whole_seconds: Final = _VERTEX_DATETIME_FRACTION.sub("", vertex_datetime)
+    dt: Final = datetime.strptime(whole_seconds, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     return int(dt.timestamp())
 
 
@@ -1273,9 +1556,11 @@ class VertexAITokenCounter(BaseTokenCounter):
         system: object | None = None,
         messages_format: TokenCountMessagesFormat = "openai",
         output_format: JsonValue = None,
+        context_management: CountContextManagement | None = None,
     ) -> TokenCountResponse | None:
         import copy
 
+        from litellm.llms.vertex_ai.vertex_ai_partner_models.count_tokens.handler import count_tokens_publisher
         from litellm.llms.vertex_ai.vertex_ai_partner_models.main import (
             VertexAIError as PartnerVertexAIError,
         )
@@ -1285,6 +1570,28 @@ class VertexAITokenCounter(BaseTokenCounter):
 
         deployment = deployment or {}
         count_tokens_params_request: Final = copy.deepcopy(deployment.get("litellm_params", {}))
+
+        if not VertexAIPartnerModels.is_vertex_partner_model(model_to_use) and not uses_vertex_gemini_api(
+            model_to_use, count_tokens_params_request
+        ):
+            return None
+
+        without_count_route: Final = (
+            VertexAIPartnerModels.is_vertex_partner_model(model_to_use) and count_tokens_publisher(model_to_use) is None
+        )
+        model_info: Final[Mapping[str, object]] = deployment.get("model_info") or {}
+        if without_count_route and messages and model_info.get("custom_tokenizer") is not None:
+            return None
+        if without_count_route:
+            return TokenCountResponse(
+                total_tokens=0,
+                request_model=request_model,
+                model_used=model_to_use,
+                tokenizer_type="vertex_ai_partner_models",
+                error=True,
+                error_message=f"LiteLLM does not support counting tokens for Vertex AI model {model_to_use}.",
+                status_code=400,
+            )
 
         # Check if this is a partner model (Claude, Mistral, etc.)
         if VertexAIPartnerModels.is_vertex_partner_model(model_to_use):
@@ -1346,6 +1653,7 @@ class VertexAITokenCounter(BaseTokenCounter):
         else:
             from litellm.llms.vertex_ai.count_tokens.context import (
                 VertexGeminiCountContextError,
+                count_context_edits,
                 count_context_error_response,
                 gemini_count_contents,
                 inference_request_view,
@@ -1355,7 +1663,14 @@ class VertexAITokenCounter(BaseTokenCounter):
             )
             from litellm.llms.vertex_ai.count_tokens.handler import VertexAITokenCounter
 
-            request_view: Final = inference_request_view(messages or [], system, messages_format)
+            request_view: Final = await inference_request_view(
+                messages or [],
+                system,
+                messages_format,
+                count_context_edits(context_management, tools, count_tokens_params_request, model_to_use),
+            )
+            if isinstance(request_view, VertexGeminiCountContextError):
+                return count_context_error_response(request_view, request_model, model_to_use)
             count_context: Final = vertex_gemini_count_context(system=request_view.system, tools=tools)
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)
