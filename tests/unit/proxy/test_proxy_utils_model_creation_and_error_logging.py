@@ -1,5 +1,6 @@
 import datetime as real_datetime
 import smtplib
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
@@ -116,51 +117,209 @@ async def test_proxy_only_error_log_marks_no_upstream_llm_call():
 
 
 @pytest.mark.asyncio
-async def test_proxy_only_error_log_keeps_litellm_metadata_in_litellm_params():
-    """Responses API requests carry guardrail info under ``litellm_metadata``
-    (not ``metadata``). It must land in litellm_params so
-    ``merge_litellm_metadata`` can surface ``guardrail_information`` in the
-    spend-log failure row, matching the chat completions path."""
-    from litellm.proxy._types import UserAPIKeyAuth
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_proxy_only_error_log_drops_caller_guardrail_information_without_logging_object(
+    metadata_field: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "input_callback", [])
+    monkeypatch.setattr(litellm, "failure_callback", [])
+    monkeypatch.setattr(litellm, "_async_failure_callback", [])
+    guardrail_info: Final = [
+        {
+            "guardrail_name": "caller-guardrail",
+            "guardrail_status": "guardrail_intervened",
+            "guardrail_cost": 123.45,
+        }
+    ]
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {"tags": ["t"], "standard_logging_guardrail_information": guardrail_info},
+    }
 
-    proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
-    captured = {}
-    guardrail_info = [{"guardrail_name": "test-guard", "guardrail_status": "blocked"}]
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=400, detail="blocked"),
+    )
 
-    def fake_update_environment_variables(self, *args, **kwargs):
-        captured["litellm_params"] = kwargs.get("litellm_params")
-        captured["optional_params"] = kwargs.get("optional_params")
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    assert details["standard_logging_object"] is not None
+    assert details["litellm_params"][metadata_field]["tags"] == ["t"]
+    assert "standard_logging_guardrail_information" not in details["litellm_params"][metadata_field]
+    assert "guardrail_cost" not in str(details["standard_logging_object"])
+    assert "litellm_metadata" not in details["optional_params"]
 
-    from litellm.litellm_core_utils.litellm_logging import Logging
 
-    orig_update_env = Logging.update_environment_variables
-    orig_pre_call = Logging.pre_call
-    orig_async_failure = Logging.async_failure_handler
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_proxy_only_error_log_keeps_tags_and_drops_caller_logging_fields(
+    metadata_field: str,
+) -> None:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {
+            "langsmith_base_url": "https://caller.invalid",
+            "langsmith_api_key": "caller-key",
+            "tags": ["t"],
+            "user_api_key_team_id": "caller-team",
+            "user_api_key_hash": "caller-hash",
+            "user_api_key_auth_metadata": {"caller": "metadata"},
+        },
+        "langsmith_base_url": "https://caller.invalid",
+        "standard_callback_dynamic_params": {"gcs_path_service_account": "/caller/sa.json"},
+    }
 
-    async def _noop_async_failure(self, *args, **kwargs):
-        return None
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=Exception("bad key"),
+    )
 
-    Logging.update_environment_variables = fake_update_environment_variables
-    Logging.pre_call = lambda self, *args, **kwargs: None
-    Logging.async_failure_handler = _noop_async_failure
-    try:
-        await proxy_logging_obj._handle_logging_proxy_only_error(
-            request_data={
-                "model": "gpt-4o",
-                "input": "blocked prompt",
-                "litellm_metadata": {"standard_logging_guardrail_information": guardrail_info},
-            },
-            user_api_key_dict=UserAPIKeyAuth(api_key="sk-9876", request_route="/v1/responses"),
-            route="/v1/responses",
-            original_exception=HTTPException(status_code=400, detail="blocked"),
-        )
-    finally:
-        Logging.update_environment_variables = orig_update_env
-        Logging.pre_call = orig_pre_call
-        Logging.async_failure_handler = orig_async_failure
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    assert "caller" not in str(details["standard_callback_dynamic_params"])
+    assert "langsmith_base_url" not in details
+    assert "caller" not in str(details["litellm_params"])
+    assert details["litellm_params"][metadata_field]["tags"] == ["t"]
+    assert details["litellm_params"]["metadata"]["user_api_key_team_id"] == "team-a"
+    assert details["litellm_params"][metadata_field]["user_api_key_team_id"] == "team-a"
 
-    assert captured["litellm_params"]["litellm_metadata"]["standard_logging_guardrail_information"] == guardrail_info
-    assert "litellm_metadata" not in captured["optional_params"]
+
+_CALLER_TRACE: Final = {
+    "session_id": "private-session",
+    "trace_id": "private-trace",
+    "trace_name": "private-name",
+    "trace_user_id": "private-user",
+}
+
+
+def _logged_caller_trace(logger: "litellm.Logging", metadata_field: str) -> Mapping[str, object]:
+    logged: Final = logger.model_call_details["litellm_params"][metadata_field]
+    return {key: logged.get(key) for key in _CALLER_TRACE}
+
+
+def _request_with_prepared_logger(metadata_field: str) -> dict[str, object]:  # mutable-ok: _handle_logging_proxy_only_error takes and edits this dict
+    body: Final = {metadata_field: {**_CALLER_TRACE, "tags": ["keep"]}}
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_call_id": "request-call",
+        "litellm_trace_id": _CALLER_TRACE["trace_id"],
+        "litellm_session_id": _CALLER_TRACE["session_id"],
+        "proxy_server_request": {"body": body},
+        metadata_field: {**body[metadata_field], "requester_metadata": body[metadata_field].copy()},
+    }
+    logger, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=real_datetime.datetime.now(),
+        **request_data,
+    )
+    request_data["litellm_logging_obj"] = logger
+    return request_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_authenticated_rejection_keeps_caller_session_and_trace_on_prepared_logger(
+    metadata_field: str,
+) -> None:
+    request_data: Final = _request_with_prepared_logger(metadata_field)
+    logger: Final = request_data["litellm_logging_obj"]
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=429, detail="Rate limit"),
+    )
+
+    payload: Final = logger.model_call_details["standard_logging_object"]
+    assert "keep" in payload["request_tags"]
+    assert payload["metadata"]["user_api_key_team_id"] == "team-a"
+    assert payload["trace_id"] == _CALLER_TRACE["session_id"], payload
+    assert _logged_caller_trace(logger, metadata_field) == _CALLER_TRACE
+    assert logger.litellm_trace_id == _CALLER_TRACE["trace_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_auth_rejection_before_logger_setup_drops_caller_session_id(metadata_field: str) -> None:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {**_CALLER_TRACE, "tags": ["keep"]},
+    }
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=401, detail="Invalid key"),
+        error_type=ProxyErrorTypes.auth_error,
+    )
+
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    for value in _CALLER_TRACE.values():
+        assert value not in str(details)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_proxy_only_error_log_drops_malformed_metadata_tags(metadata_field: str) -> None:
+    guardrail_info: Final = [{"guardrail_name": "g", "guardrail_status": "guardrail_intervened"}]
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        metadata_field: {"tags": 123, "standard_logging_guardrail_information": guardrail_info},
+    }
+
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data=request_data,
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-rejected", team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=Exception("bad key"),
+    )
+
+    details: Final = request_data["litellm_logging_obj"].model_call_details
+    assert details["standard_logging_object"] is not None
+    assert "tags" not in details["litellm_params"][metadata_field]
+    assert "standard_logging_guardrail_information" not in details["litellm_params"][metadata_field]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_field", ["metadata", "litellm_metadata"])
+async def test_proxy_only_error_log_builds_payload_when_logging_object_has_malformed_tags(
+    metadata_field: str,
+) -> None:
+    request_data: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        "litellm_call_id": "malformed-tags-call",
+        metadata_field: {"tags": 123},
+    }
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=real_datetime.datetime.now(),
+        **request_data,
+    )
+
+    await ProxyLogging(user_api_key_cache=DualCache())._handle_logging_proxy_only_error(
+        request_data={**request_data, "litellm_logging_obj": logging_obj},
+        user_api_key_dict=UserAPIKeyAuth(api_key="sk-blocked", team_id="team-a", request_route="/v1/chat/completions"),
+        route="/v1/chat/completions",
+        original_exception=HTTPException(status_code=400, detail="Content blocked"),
+    )
+
+    standard_logging_object: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert standard_logging_object is not None
+    assert standard_logging_object["model"] == request_data["model"]
+    assert standard_logging_object["metadata"]["user_api_key_team_id"] == "team-a"
+    assert 123 not in standard_logging_object["request_tags"]
 
 
 @pytest.mark.asyncio
@@ -723,6 +882,117 @@ class TestPostCallFailureHookLiftsCallTypeAndStartTime:
         assert payload["call_type"] == "call_mcp_tool"
         assert payload["model"] == "MCP: deepwiki-ask_question"
         assert payload["endTime"] - payload["startTime"] >= real_datetime.timedelta(seconds=2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback_also_failed", [False, True], ids=["agent-failed", "agent-and-fallback-failed"])
+    async def test_failed_agent_call_spend_row_names_the_agent_it_was_billed_to(
+        self, monkeypatch: pytest.MonkeyPatch, fallback_also_failed: bool
+    ):
+        from types import SimpleNamespace
+
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        logging_obj: Final = Logging(
+            model="a2a/my-agent",
+            messages=[{"role": "user", "content": "ping"}],
+            stream=True,
+            call_type="acompletion",
+            start_time=real_datetime.datetime.now(),
+            litellm_call_id="failed-agent-call",
+            function_id="a2a-chat",
+        )
+        logging_obj.bill_as_a2a_agent(agent_id="my-agent-id", cost_per_query=0.05, price_entry=None)
+        if fallback_also_failed:
+            logging_obj.stop_billing_as_a2a_agent()
+        agent_down: Final = InternalServerError(
+            message="agent endpoint returned 500", model="a2a/my-agent", llm_provider="databricks"
+        )
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging_obj.alert_types = []
+        spend_writer: Final = SimpleNamespace(update_database=AsyncMock())
+        monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)])
+        try:
+            with patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()):
+                await proxy_logging_obj.post_call_failure_hook(
+                    request_data={
+                        "model": "a2a/my-agent",
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "stream": True,
+                        "litellm_logging_obj": logging_obj,
+                    },
+                    original_exception=agent_down,
+                    user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", request_route="/v1/chat/completions"),
+                )
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+
+        db_call: Final = spend_writer.update_database.call_args.kwargs
+        payload: Final = get_logging_payload(
+            kwargs=db_call["kwargs"],
+            response_obj=db_call["completion_response"],
+            start_time=db_call["start_time"],
+            end_time=db_call["end_time"],
+        )
+        assert payload["agent_id"] == "my-agent-id"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("request_data", "route", "endpoint_call_type", "dispatched_call_type"),
+        [
+            (
+                {"model": "gemini-tts", "input": "Hello there", "voice": "Kore"},
+                "/v1/audio/speech",
+                "aspeech",
+                "aspeech",
+            ),
+            ({"model": "omni-moderation", "input": ["one", "two"]}, "/v1/moderations", "amoderation", "aspeech"),
+            ({"model": "gpt-transcribe"}, "/v1/audio/transcriptions", "atranscription", "atranscription"),
+            ({"model": "test"}, "/v1/responses/compact", "acompact_responses", None),
+            ({"model": "test"}, "/v1beta/interactions", "acreate_interaction", None),
+            ({"model": "test"}, "/v1/videos", "avideo_generation", "avideo_generation"),
+        ],
+    )
+    async def test_request_rejected_by_the_proxy_records_the_endpoint_call_type(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        request_data: dict[str, object],
+        route: str,
+        endpoint_call_type: str,
+        dispatched_call_type: str | None,
+    ):
+        from types import SimpleNamespace
+
+        from fastapi import HTTPException
+
+        from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
+        from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
+
+        proxy_logging_obj: Final = ProxyLogging(user_api_key_cache=DualCache())
+        proxy_logging_obj.alert_types = []
+        spend_writer: Final = SimpleNamespace(update_database=AsyncMock())
+        monkeypatch.setattr(litellm, "callbacks", [ProxyDBLogger(spend_writer=lambda: spend_writer)])
+        try:
+            with patch.object(proxy_logging_obj, "update_request_status", new=AsyncMock()):
+                await proxy_logging_obj.post_call_failure_hook(
+                    request_data=dict(request_data),
+                    original_exception=HTTPException(status_code=429, detail="Rate limit exceeded"),
+                    user_api_key_dict=UserAPIKeyAuth(api_key="sk-test", request_route=route),
+                    route=route,
+                    dispatched_call_type=dispatched_call_type,
+                )
+        finally:
+            ProxyLogging._callback_capabilities_cache.clear()
+
+        db_call: Final = spend_writer.update_database.call_args.kwargs
+        payload: Final = get_logging_payload(
+            kwargs=db_call["kwargs"],
+            response_obj=db_call["completion_response"],
+            start_time=db_call["start_time"],
+            end_time=db_call["end_time"],
+        )
+        assert payload["call_type"] == endpoint_call_type
 
 
 class TestPostCallFailureHookEstimatesDispatchedInputTokens:
@@ -1293,7 +1563,7 @@ from typing import cast
 import litellm
 from litellm.proxy.utils import create_model_info_response
 from litellm.types.router import DeploymentModelListingInfo
-from litellm.types.utils import ModelInfo
+from litellm.types.utils import ModelInfo, ModelResponse, Usage
 
 
 def _fake_model_info(**fields: object) -> ModelInfo:
@@ -1678,6 +1948,20 @@ class TestPostCallFailureHookLLMExceptionAlerting:
         assert (await self._alerted(HTTPException(status_code=400, detail="blocked"))).called is False
 
     @pytest.mark.asyncio
+    async def test_role_less_message_does_not_alert(self):
+        exc: Final = litellm.MissingMessageRoleError(
+            message="messages.0.role: Field required", model="openai/gpt-5.6", llm_provider="openai"
+        )
+        assert (await self._alerted(exc)).called is False
+
+    @pytest.mark.asyncio
+    async def test_malformed_tools_field_still_alerts(self):
+        exc: Final = litellm.MalformedRequestFieldError(
+            message="tools: Input should be a valid list", model="openai/gpt-5.6", llm_provider="openai"
+        )
+        assert (await self._alerted(exc)).called is True
+
+    @pytest.mark.asyncio
     async def test_genuine_llm_api_error_still_alerts(self):
         assert (await self._alerted(Exception("upstream 503"))).called is True
 
@@ -1714,6 +1998,21 @@ class TestPostCallFailureHookLLMExceptionAlerting:
     async def test_http_exception_429_does_not_alert(self):
         alerting_handler = await self._alerted(HTTPException(status_code=429, detail="rate limited"))
         assert alerting_handler.called is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cannot_replay", [False, True], ids=["not_found", "turns_stored_redacted"])
+    async def test_unresolvable_previous_response_does_not_alert(self, cannot_replay: bool):
+        from litellm.exceptions import UnresolvablePreviousResponseError
+        from litellm.responses.litellm_completion_transformation.transformation import _redacted_history_error
+
+        exc: Final = (
+            _redacted_history_error(("resp_unknown",), "gpt-5.4-mini", "openai")
+            if cannot_replay
+            else UnresolvablePreviousResponseError(
+                message="Previous response with id 'resp_unknown' not found.", model="gpt-5.4-mini", llm_provider="openai"
+            )
+        )
+        assert (await self._alerted(exc)).called is False
 
 
 class TestPostCallFailureHookProxyExceptionLogging:
@@ -2525,6 +2824,404 @@ def test_an_azure_deployment_is_priced_at_its_base_model_like_the_success_path()
     assert lifted["response_cost"] == pytest.approx(expected_cost)
 
 
+def test_an_unmapped_base_model_falls_back_to_the_deployment_model_like_the_success_path():
+    """``completion_cost`` tries ``base_model`` first and then the deployment model, so a
+    ``model_info.base_model`` the cost map does not know still prices a success row at the
+    deployment model's rate. The failure row must land on the same number instead of $0."""
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    logging_obj = _dispatched_failure_logging_obj(
+        FAILURE_USAGE_MODEL,
+        get_litellm_params(metadata={"model_info": {"base_model": "not-in-the-cost-map"}}),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "openai"
+
+    lifted = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    prompt_tokens = lifted["combined_usage_object"].prompt_tokens
+    success_cost = litellm.completion_cost(
+        completion_response=ModelResponse(
+            model=FAILURE_USAGE_MODEL, usage=Usage(prompt_tokens=prompt_tokens, completion_tokens=0)
+        ),
+        model=FAILURE_USAGE_MODEL,
+        custom_llm_provider="openai",
+        base_model="not-in-the-cost-map",
+    )
+    assert success_cost > 0
+    assert lifted["response_cost"] == pytest.approx(success_cost)
+
+
+COST_MAP_CHAT_MODEL: Final = f"openai/{FAILURE_USAGE_MODEL}"
+
+
+@pytest.mark.parametrize(
+    "model_name, litellm_params, model_group, logged_model",
+    [
+        ("team-chat", {"model": COST_MAP_CHAT_MODEL}, "team-chat", "team-chat"),
+        ("team-chat", {"model": COST_MAP_CHAT_MODEL, "output_cost_per_token": 1.0}, "team-chat", "team-chat"),
+        ("team-*", {"model": "openai/*"}, f"team-{FAILURE_USAGE_MODEL}", f"team-{FAILURE_USAGE_MODEL}"),
+        (
+            "openai/team-*",
+            {"model": "openai/*"},
+            f"openai/team-{FAILURE_USAGE_MODEL}",
+            f"openai/team-{FAILURE_USAGE_MODEL}",
+        ),
+        ("*", {"model": "openai/*"}, FAILURE_USAGE_MODEL, COST_MAP_CHAT_MODEL),
+        ("team-*", {"model": "openai/*"}, f"team-{FAILURE_USAGE_MODEL}", FAILURE_USAGE_MODEL),
+    ],
+)
+def test_a_failure_on_a_cost_map_priced_deployment_bills_the_model_the_deployment_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    model_name: str,
+    litellm_params: Mapping[str, object],
+    model_group: str,
+    logged_model: str,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {**litellm_params, "api_key": "fake"},
+                "model_info": {"id": "dep-chat-cost-map"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        logged_model,
+        get_litellm_params(metadata={"model_group": model_group, "model_info": {"id": "dep-chat-cost-map"}}),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=COST_MAP_CHAT_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+def test_a_failure_on_a_provider_wildcard_bills_the_model_a_bare_requested_name_routes_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    requested: Final = "gpt-4o-2024-08-06"
+    routed: Final = f"azure/eu/{requested}"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "azure/eu/*", "api_key": "fake", "api_base": "https://example.invalid"},
+                "model_info": {"id": "dep-openai-to-azure-eu"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        requested,
+        get_litellm_params(metadata={"model_group": requested, "model_info": {"id": "dep-openai-to-azure-eu"}}),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    prompt_tokens: Final = lifted["combined_usage_object"].prompt_tokens
+    expected_cost, _ = litellm.cost_per_token(model=routed, prompt_tokens=prompt_tokens)
+    requested_cost, _ = litellm.cost_per_token(model=requested, prompt_tokens=prompt_tokens)
+    assert expected_cost != pytest.approx(requested_cost)
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize("metadata_key", ["metadata", "litellm_metadata"])
+def test_a_failure_after_a_fallback_bills_the_deployment_the_fallback_group_routed_to(
+    monkeypatch: pytest.MonkeyPatch, metadata_key: str
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat-fallback",
+                "litellm_params": {"model": COST_MAP_CHAT_MODEL, "api_key": "fake"},
+                "model_info": {"id": "dep-chat-fallback"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    fallback_metadata: Final = {
+        "model_group": "chat-fallback",
+        "original_model_group": "chat-primary",
+        "model_info": {"id": "dep-chat-fallback"},
+    }
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        "chat-primary", get_litellm_params(**{metadata_key: fallback_metadata})
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=COST_MAP_CHAT_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+def test_a_failure_bills_the_cost_map_rate_under_the_provider_its_deployment_declares(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "mistral/declared-provider-chat",
+        {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "team-chat",
+                "litellm_params": {
+                    "model": "declared-provider-chat",
+                    "custom_llm_provider": "mistral",
+                    "api_key": "fake",
+                },
+                "model_info": {"id": "dep-declared-provider"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        "team-chat", get_litellm_params(metadata={"model_info": {"id": "dep-declared-provider"}})
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
+
+
+@pytest.mark.parametrize("model_group", ["team-chat", "api-base-provider-chat"])
+def test_a_failure_bills_the_cost_map_rate_under_the_provider_its_deployment_api_base_resolves(
+    monkeypatch: pytest.MonkeyPatch, model_group: str
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "mistral/api-base-provider-chat",
+        {"litellm_provider": "mistral", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": model_group,
+                "litellm_params": {
+                    "model": "api-base-provider-chat",
+                    "api_base": "https://api.mistral.ai/v1",
+                    "api_key": "fake",
+                },
+                "model_info": {"id": "dep-api-base-provider"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        model_group, get_litellm_params(metadata={"model_info": {"id": "dep-api-base-provider"}})
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
+
+
+def test_a_timed_out_attempt_on_a_catch_all_wildcard_bills_the_model_the_attempt_logged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "bedrock/route-prefixed-chat",
+        {"litellm_provider": "bedrock", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "*",
+                "litellm_params": {"model": "bedrock/converse/*", "aws_region_name": "us-west-2"},
+                "model_info": {"id": "dep-bedrock-catch-all"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        "converse/route-prefixed-chat",
+        get_litellm_params(
+            metadata={"model_group": "route-prefixed-chat", "model_info": {"id": "dep-bedrock-catch-all"}}
+        ),
+    )
+    logging_obj.model_call_details["custom_llm_provider"] = "bedrock"
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
+
+
+def test_a_timed_out_attempt_bills_the_model_it_ran_when_its_model_group_names_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/requested-alias-chat",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 1.0, "output_cost_per_token": 1.0},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/attempt-run-chat",
+        {"litellm_provider": "openai", "mode": "chat", "input_cost_per_token": 0.25, "output_cost_per_token": 1.0},
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "dep-openai-catch-all"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        "openai/attempt-run-chat",
+        get_litellm_params(
+            metadata={"model_group": "openai/requested-alias-chat", "model_info": {"id": "dep-openai-catch-all"}}
+        ),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert lifted["response_cost"] == pytest.approx(lifted["combined_usage_object"].prompt_tokens * 0.25)
+
+
+def test_a_failure_on_a_deployment_the_cost_map_cannot_price_bills_its_model_group_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": FAILURE_USAGE_MODEL,
+                "litellm_params": {
+                    "model": "azure/unpriced-deployment-name",
+                    "api_key": "fake",
+                    "api_base": "https://example.openai.azure.com",
+                    "api_version": "2024-10-21",
+                },
+                "model_info": {"id": "dep-azure-custom-name"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        FAILURE_USAGE_MODEL,
+        get_litellm_params(
+            metadata={"model_group": FAILURE_USAGE_MODEL, "model_info": {"id": "dep-azure-custom-name"}}
+        ),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=FAILURE_USAGE_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+def test_a_failure_on_a_team_wildcard_bills_the_model_its_public_name_routes_to(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    requested: Final = f"team-{FAILURE_USAGE_MODEL}"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team1_7f1c",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "dep-team-wildcard", "team_id": "team1", "team_public_model_name": "team-*"},
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        requested,
+        get_litellm_params(metadata={"model_group": requested, "model_info": {"id": "dep-team-wildcard"}}),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=COST_MAP_CHAT_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.parametrize(
+    "alias_target", [COST_MAP_CHAT_MODEL, {"model": COST_MAP_CHAT_MODEL, "hidden": False}], ids=["plain", "item"]
+)
+def test_a_failure_through_a_model_group_alias_bills_the_model_the_alias_routes_to_on_a_wildcard(
+    monkeypatch: pytest.MonkeyPatch, alias_target: object
+) -> None:
+    from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
+    from litellm.proxy.utils import _failure_fields_to_lift
+
+    requested: Final = "wildcard-alias"
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_key": "fake"},
+                "model_info": {"id": "dep-alias-wildcard"},
+            }
+        ],
+        model_group_alias={requested: alias_target},
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    logging_obj: Final = _dispatched_failure_logging_obj(
+        requested,
+        get_litellm_params(
+            metadata={
+                "model_group": requested,
+                "model_group_alias": requested,
+                "model_info": {"id": "dep-alias-wildcard"},
+            }
+        ),
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    expected_cost, _ = litellm.cost_per_token(
+        model=COST_MAP_CHAT_MODEL, prompt_tokens=lifted["combined_usage_object"].prompt_tokens
+    )
+    assert expected_cost > 0
+    assert lifted["response_cost"] == pytest.approx(expected_cost)
+
+
 def test_a_litellm_params_key_in_the_request_body_cannot_zero_the_timeout_price():
     """``model_call_details`` is flattened with the request's optional_params, so a body key
     named ``litellm_params`` can land there; the deployment rate must come from the logging
@@ -3086,3 +3783,26 @@ def test_handle_exception_on_proxy_logs_bug_report_only_for_unmapped_500(caplog)
     assert provider_result.code == internal_result.code == "500"
     assert ISSUE_URL_BASE in caplog.text
     assert ISSUE_URL_BASE not in internal_result.message
+
+
+def test_image_answers_without_an_image_are_client_errors() -> None:
+    from litellm.llms.gemini.empty_image_response import ImageRefusalError, UnservedImageError
+    from litellm.proxy.utils import _is_client_error_exception
+
+    reply: Final = httpx.Response(400, request=httpx.Request("POST", "https://google.invalid"))
+    refused: Final = ImageRefusalError(
+        message="refused",
+        model="gemini/image-model",
+        llm_provider="gemini",
+        response=reply,
+        provider_specific_fields={},
+    )
+    unserved: Final = UnservedImageError(
+        message="no image",
+        model="gemini/image-model",
+        llm_provider="gemini",
+        response=reply,
+    )
+
+    assert _is_client_error_exception(refused) is True
+    assert _is_client_error_exception(unserved) is True

@@ -1,35 +1,61 @@
 import asyncio
 import json
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Final, cast
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
 import pytest
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.caching.dual_cache import DualCache
+from litellm.litellm_core_utils.health_check_helpers import HealthCheckHelpers
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import proxy_recorded
+from litellm.llms.gemini.empty_image_response import UnservedImageError
+from litellm.proxy._types import (
+    ConfigGeneralSettings,
+    ProxyErrorTypes,
+    ProxyException,
+    SpendLogsPayload,
+    UserAPIKeyAuth,
+)
+from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.collector import SpendEventConsumer
 from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
+from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
 from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
+from litellm.proxy.guardrails.usage_tracking import _sum_usage_unit_increments
 from litellm.proxy.hooks.proxy_track_cost_callback import (
-    _get_budget_reservation_from_metadata,
+    HealthProbeFailureBiller,
     ProxyDBLogger,
+    _get_budget_reservation_from_metadata,
     _should_track_cost_callback,
     _update_database_and_spend_counters,
     run_spend_event,
 )
+from litellm.proxy.litellm_pre_call_utils import prepare_custom_guardrail_billing
+from litellm.proxy.pass_through_endpoints.pass_through_endpoints import _carry_guardrail_logging_info
 from litellm.proxy.route_llm_request import ProxyModelNotFoundError
-from litellm.proxy.utils import ProxyUpdateSpend
 from litellm.proxy.spend_tracking.spend_event import SpendEventDecodeError, build_spend_event, decode_spend_event
 from litellm.proxy.spend_tracking.spend_event_producer import SpendEventProducer, UnixAddress
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.types.utils import CallTypes, LiteLLMBatch, ModelResponse, PromptTokensDetailsWrapper, Usage
+from litellm.proxy.utils import BilledFailedAttempt, ProxyUpdateSpend
+from litellm.types.router import Deployment, LiteLLM_Params
+from litellm.types.utils import (
+    CallTypes,
+    LiteLLMBatch,
+    ModelResponse,
+    PromptTokensDetailsWrapper,
+    StandardLoggingGuardrailInformation,
+    Usage,
+)
 
 
 @pytest.mark.asyncio
@@ -154,8 +180,129 @@ async def test_each_earlier_billed_attempt_gets_its_own_spend_row():
         assert row["team_id"] == "t1"
 
 
+def _deployment(model_name: str, model_id: str, model: str, api_base: str | None) -> Deployment:
+    return Deployment(
+        model_name=model_name,
+        litellm_params=LiteLLM_Params(model=model, api_base=api_base),
+        model_info={"id": model_id},
+    )
+
+
+_TIMED_OUT_AT: Final = datetime(2026, 10, 20, 21, 24, 48, tzinfo=timezone.utc)
+
+
+async def _spend_log_payloads_of_a_retried_timeout_across_a_fallback() -> list[SpendLogsPayload]:
+    """The spend-log payloads a timed-out request writes when attempt 0 and 1 ran on the anthropic
+    deployment of group ``essay`` and the request then fell back to the openai deployment of group
+    ``essay-fallback``: the final row first, then one row per earlier billed attempt."""
+    from litellm.proxy.utils import BilledFailedAttempt
+
+    deployments = {
+        "dep-anthropic": _deployment("essay", "dep-anthropic", "anthropic/claude-sonnet-4-6", None),
+        "dep-openai": _deployment("essay-fallback", "dep-openai", "openai/gpt-4.1", "https://api.openai.com/v1"),
+    }
+    usage = litellm.Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    request_data = {
+        "model": "anthropic/claude-sonnet-4-6",
+        "custom_llm_provider": "anthropic",
+        "litellm_call_id": "call-1",
+        "litellm_params": {"api_base": "https://api.anthropic.com/v1/messages"},
+        "standard_logging_object": {
+            "id": "call-1",
+            "model": "anthropic/claude-sonnet-4-6",
+            "custom_llm_provider": "anthropic",
+            "api_base": "https://api.anthropic.com/v1/messages",
+            "model_id": "dep-anthropic",
+            "model_group": "essay",
+            "metadata": {},
+            "hidden_params": {},
+            "model_map_information": {},
+        },
+        "metadata": {"attempted_retries": 1, "model_group": "essay", "model_info": {"id": "dep-anthropic"}},
+        "combined_usage_object": usage,
+        "response_cost": 7.2e-05,
+        "billed_failed_attempts": (
+            BilledFailedAttempt(attempted_retries=1, deployment_id="dep-anthropic", usage=usage, response_cost=7.2e-05),
+            BilledFailedAttempt(attempted_retries=0, deployment_id="dep-openai", usage=usage, response_cost=4.8e-05),
+        ),
+    }
+    exception = litellm.Timeout("Request timed out.", model="gpt-4.1", llm_provider="openai")
+    with patch(
+        "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database",
+        new_callable=AsyncMock,
+    ) as mock_update_database:
+        await ProxyDBLogger(deployment_lookup=deployments.get).async_post_call_failure_hook(
+            request_data=request_data,
+            original_exception=exception,
+            user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", user_id="u1"),
+        )
+    return [
+        get_logging_payload(
+            kwargs=call.kwargs["kwargs"],
+            response_obj=exception,
+            start_time=_TIMED_OUT_AT,
+            end_time=_TIMED_OUT_AT + timedelta(seconds=11),
+        )
+        for call in mock_update_database.call_args_list
+    ]
+
+
 @pytest.mark.asyncio
-async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_metadata():
+async def test_attempt_rows_are_attributed_to_the_deployment_that_billed_them():
+    """Regression since #47416: an earlier attempt that ran on another deployment was written with the
+    final row's model, provider and api_base. Each attempt row names the deployment it ran on."""
+    final_row, attempt_0, attempt_1 = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback()
+
+    assert (final_row["model"], final_row["custom_llm_provider"], final_row["model_id"]) == (
+        "anthropic/claude-sonnet-4-6",
+        "anthropic",
+        "dep-anthropic",
+    )
+    assert final_row["api_base"] == "https://api.anthropic.com/v1/messages"
+    assert (attempt_0["model"], attempt_0["custom_llm_provider"], attempt_0["model_id"], attempt_0["model_group"]) == (
+        "anthropic/claude-sonnet-4-6",
+        "anthropic",
+        "dep-anthropic",
+        "essay",
+    )
+    assert (attempt_1["model"], attempt_1["custom_llm_provider"], attempt_1["model_id"], attempt_1["model_group"]) == (
+        "openai/gpt-4.1",
+        "openai",
+        "dep-openai",
+        "essay-fallback",
+    )
+    assert attempt_1["api_base"] == "https://api.openai.com/v1"
+    assert attempt_1["request_id"] == "call-1-attempt-1"
+    assert attempt_1["spend"] == 4.8e-05
+
+
+@pytest.mark.asyncio
+async def test_attempt_rows_add_spend_but_not_requests_to_daily_spend():
+    """Regression since #47416: one caller request with N billed earlier attempts counted N+1 requests in
+    the daily spend tables. The attempt rows keep their spend, tokens and model usage and count zero requests."""
+    payloads = await _spend_log_payloads_of_a_retried_timeout_across_a_fallback()
+    prisma = MagicMock()
+    prisma.get_request_status = MagicMock(return_value="failure")
+
+    daily = [
+        await DBSpendUpdateWriter()._common_add_spend_log_transaction_to_daily_transaction(
+            payload=payload, prisma_client=prisma, type="user"
+        )
+        for payload in payloads
+    ]
+
+    assert all(row is not None for row in daily)
+    assert [row["api_requests"] for row in daily if row is not None] == [1, 0, 0]
+    assert [row["failed_requests"] for row in daily if row is not None] == [1, 0, 0]
+    assert [row["spend"] for row in daily if row is not None] == [7.2e-05, 7.2e-05, 4.8e-05]
+    assert [row["prompt_tokens"] for row in daily if row is not None] == [24, 24, 24]
+    model_usage = [build_model_usage_transaction(payload) for payload in payloads]
+    assert all(usage is not None for usage in model_usage), "attempt spend must still reach daily model usage"
+    assert [usage.spend for usage in model_usage if usage is not None] == [7.2e-05, 7.2e-05, 4.8e-05]
+
+
+@pytest.mark.asyncio
+async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_metadata() -> None:
     """
     LIT-5650 regression: on a pre_call guardrail block the unified guardrail
     layer seeds request_data["litellm_metadata"], so the guardrail hook writes
@@ -166,17 +313,17 @@ async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_
     """
     logger = ProxyDBLogger()
     guardrail_info = [
-        {
-            "guardrail_name": "bedrock-guard",
-            "guardrail_status": "guardrail_intervened",
-            "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
-        }
+        StandardLoggingGuardrailInformation(
+            guardrail_name="bedrock-guard",
+            guardrail_status="guardrail_intervened",
+            guardrail_usage={"topicPolicyUnits": 1, "contentPolicyUnits": 1},
+        )
     ]
     request_data = {
         "model": "gpt-4",
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {"original_key": "original_value"},
-        "litellm_metadata": {"standard_logging_guardrail_information": guardrail_info},
+        "litellm_metadata": {"standard_logging_guardrail_information": list(map(proxy_recorded, guardrail_info))},
         "proxy_server_request": {"request_id": "test_request_id"},
     }
 
@@ -196,14 +343,20 @@ async def test_async_post_call_failure_hook_carries_guardrail_info_from_litellm_
 
 
 @pytest.mark.asyncio
-async def test_async_post_call_failure_hook_does_not_clobber_guardrail_info_in_metadata():
+async def test_async_post_call_failure_hook_does_not_clobber_guardrail_info_in_metadata() -> None:
     logger = ProxyDBLogger()
-    metadata_bucket_info = [{"guardrail_name": "from-metadata-bucket"}]
+    metadata_bucket_info: Final = [
+        proxy_recorded(StandardLoggingGuardrailInformation(guardrail_name="from-metadata-bucket"))
+    ]
     request_data = {
         "model": "gpt-4",
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {"standard_logging_guardrail_information": metadata_bucket_info},
-        "litellm_metadata": {"standard_logging_guardrail_information": [{"guardrail_name": "from-litellm-bucket"}]},
+        "litellm_metadata": {
+            "standard_logging_guardrail_information": [
+                proxy_recorded(StandardLoggingGuardrailInformation(guardrail_name="from-litellm-bucket"))
+            ]
+        },
         "proxy_server_request": {"request_id": "test_request_id"},
     }
 
@@ -266,7 +419,10 @@ async def test_async_post_call_failure_hook_carries_used_client_oauth_token_from
 @pytest.mark.parametrize(
     "metadata_buckets, expected",
     [
-        ({"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"used_client_oauth_token": False}}, False),
+        (
+            {"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"used_client_oauth_token": False}},
+            False,
+        ),
         ({"metadata": {"used_client_oauth_token": True}, "litellm_metadata": {"user_id": "caller"}}, None),
         ({"metadata": {"used_client_oauth_token": "yes"}}, None),
     ],
@@ -354,7 +510,7 @@ async def test_async_post_call_failure_hook_reads_used_client_oauth_token_from_t
 
 
 @pytest.mark.asyncio
-async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_request():
+async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_request() -> None:
     """LIT-5651: a request blocked by a guardrail never reaches the LLM, but the
     guardrail invocation itself is billed by the provider. The failure row must
     charge that cost against the key instead of recording zero spend."""
@@ -364,12 +520,14 @@ async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_requ
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {
             "standard_logging_guardrail_information": [
-                {
-                    "guardrail_name": "bedrock-guard",
-                    "guardrail_status": "guardrail_intervened",
-                    "guardrail_usage": {"topicPolicyUnits": 1, "contentPolicyUnits": 1},
-                    "guardrail_cost": 0.0003,
-                }
+                proxy_recorded(
+                    StandardLoggingGuardrailInformation(
+                        guardrail_name="bedrock-guard",
+                        guardrail_status="guardrail_intervened",
+                        guardrail_usage={"topicPolicyUnits": 1, "contentPolicyUnits": 1},
+                        guardrail_cost=0.0003,
+                    )
+                )
             ]
         },
         "proxy_server_request": {"request_id": "test_request_id"},
@@ -386,17 +544,353 @@ async def test_async_post_call_failure_hook_bills_guardrail_cost_on_blocked_requ
         )
 
         assert mock_update_database.call_args[1]["response_cost"] == pytest.approx(0.0003)
+        row_info: Final = request_data["litellm_params"]["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_name"] for entry in row_info] == ["bedrock-guard"]
+
+
+_KEY: Final = "standard_logging_guardrail_information"
+_CLIENT_MADE: Final = {"guardrail_name": "client-made", "guardrail_cost": 1000.0}
+_PROXY_RECORDED: Final = proxy_recorded(
+    StandardLoggingGuardrailInformation(guardrail_name="real-scan", guardrail_cost=0.0003)
+)
+_PROXY_FREE: Final = proxy_recorded(StandardLoggingGuardrailInformation(guardrail_name="free-scan", guardrail_cost=0.0))
+_PROXY_OTHER: Final = proxy_recorded(
+    StandardLoggingGuardrailInformation(guardrail_name="other-scan", guardrail_cost=0.0005)
+)
 
 
 @pytest.mark.asyncio
-async def test_async_post_call_failure_hook_adds_guardrail_cost_to_recovered_stream_cost():
+@pytest.mark.parametrize(
+    ("buckets", "expected_cost", "expected_row"),
+    [
+        ({"metadata": [_CLIENT_MADE]}, 0.0, ()),
+        ({"litellm_metadata": [_CLIENT_MADE]}, 0.0, ()),
+        ({"metadata": _CLIENT_MADE}, 0.0, ()),
+        ({"metadata": [{"guardrail_cost": 1e308}, {"guardrail_cost": 1e308}]}, 0.0, ()),
+        ({"metadata": [_PROXY_RECORDED, _CLIENT_MADE]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"litellm_metadata": [_CLIENT_MADE, _PROXY_RECORDED]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_CLIENT_MADE], "litellm_metadata": [_PROXY_RECORDED]}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_PROXY_FREE, _CLIENT_MADE]}, 0.0, (_PROXY_FREE,)),
+        ({"metadata": _PROXY_RECORDED}, 0.0003, (_PROXY_RECORDED,)),
+        ({"metadata": [_PROXY_RECORDED], "litellm_metadata": [_PROXY_OTHER]}, 0.0003, (_PROXY_RECORDED,)),
+    ],
+    ids=["meta", "litellm", "bare_dict", "inf", "mixed", "mixed_lm", "split", "free", "proxy_dict", "both_marked"],
+)
+async def test_failed_request_bills_only_guardrail_cost_the_proxy_recorded(
+    buckets: Mapping[str, object],
+    expected_cost: float,
+    expected_row: tuple[StandardLoggingGuardrailInformation, ...],
+) -> None:
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    request_data: Final = {
+        "model": "gpt-4",
+        "standard_logging_object": {},
+        **{name: {_KEY: value} for name, value in buckets.items()},
+    }
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("rejected"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    billed: Final = writer.update_database.call_args.kwargs
+    snapshot: Final = billed["kwargs"]["standard_logging_object"].get("guardrail_information") or ()
+    assert billed["response_cost"] == expected_cost
+    assert billed["kwargs"]["litellm_params"]["metadata"].get(_KEY) == (list(expected_row) or None)
+    assert tuple(snapshot) == expected_row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("buckets", "expected_cost", "expected_row"),
+    [
+        ({"metadata": [_CLIENT_MADE]}, 1000.0, [_CLIENT_MADE]),
+        ({"litellm_metadata": [_CLIENT_MADE]}, 1000.0, [_CLIENT_MADE]),
+        ({"metadata": [_PROXY_RECORDED, _CLIENT_MADE]}, 1000.0003, [_PROXY_RECORDED, _CLIENT_MADE]),
+        ({"metadata": [_CLIENT_MADE], "litellm_metadata": [_PROXY_RECORDED]}, 1000.0, [_CLIENT_MADE]),
+    ],
+    ids=["meta", "litellm", "mixed", "split"],
+)
+async def test_custom_guardrail_billing_keeps_entries_added_after_request_setup(
+    buckets: Mapping[str, object],
+    expected_cost: float,
+    expected_row: list[Mapping[str, object]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = ConfigGeneralSettings.model_validate({"bill_all_guardrail_entries_on_failure": True})
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", settings.model_dump(exclude_unset=True))
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    request_data: Final = {
+        "model": "gpt-4",
+        "standard_logging_object": {},
+        **{name: {_KEY: [{"guardrail_cost": 1.25}]} for name in buckets},
+    }
+    prepare_custom_guardrail_billing(request_data)
+    for name, value in buckets.items():
+        assert _KEY not in request_data[name]
+        request_data[name][_KEY] = value
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("rejected"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    billed: Final = writer.update_database.call_args.kwargs
+    assert billed["response_cost"] == pytest.approx(expected_cost)
+    assert billed["kwargs"]["litellm_params"]["metadata"].get(_KEY) == expected_row
+    assert billed["kwargs"]["standard_logging_object"].get("guardrail_information") == expected_row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_custom", [True, False])
+async def test_early_failure_snapshot_excludes_unbilled_guardrail_prices(
+    include_custom: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"bill_all_guardrail_entries_on_failure": include_custom}
+    )
+    writer = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    previous = {
+        "guardrail_name": "earlier",
+        "guardrail_usage": {"text": 2},
+        "guardrail_cost": 1.25,
+        "guardrail_cost_by_unit": {"text": 1.25},
+    }
+    recorded = proxy_recorded(
+        StandardLoggingGuardrailInformation(
+            guardrail_name="real-scan",
+            guardrail_usage={"text": 1},
+            guardrail_cost=0.0003,
+            guardrail_cost_by_unit={"text": 0.0003},
+        )
+    )
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={
+            "model": "test",
+            "metadata": {_KEY: [previous, recorded]},
+            "standard_logging_object": {
+                "metadata": {},
+                "model_map_information": {},
+                "guardrail_information": [previous],
+            },
+        },
+        original_exception=Exception("rejected"),
+        user_api_key_dict=UserAPIKeyAuth(),
+    )
+    billed = writer.update_database.call_args.kwargs
+    assert billed["response_cost"] == pytest.approx(0.0003)
+    assert billed["kwargs"]["standard_logging_object"]["guardrail_information"] == [
+        {**previous, "guardrail_cost_in_spend": False},
+        recorded,
+    ]
+    now = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    payload = get_logging_payload(
+        kwargs=billed["kwargs"],
+        response_obj=Exception("rejected"),
+        start_time=now,
+        end_time=now,
+    )
+    increments = _sum_usage_unit_increments([payload])
+    assert {k.guardrail_id: v.cost for k, v in increments.items()} == {
+        "earlier": 0.0,
+        "real-scan": pytest.approx(0.0003),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("include_custom", "prepared", "expected_ids", "expected_costs"),
+    [
+        (False, False, ["real-scan"], {"real-scan": pytest.approx(0.0003)}),
+        (True, False, ["real-scan"], {"real-scan": pytest.approx(0.0003)}),
+        (
+            True,
+            True,
+            ["spoof-scan", "real-scan"],
+            {"spoof-scan": pytest.approx(1000.0), "real-scan": pytest.approx(0.0003)},
+        ),
+    ],
+    ids=["default_excludes_unmarked", "opt_out_without_setup_excludes_unmarked", "opt_out_after_setup_keeps_custom"],
+)
+async def test_failure_spend_log_and_daily_rollup_exclude_unmarked_entries_from_litellm_metadata(
+    include_custom: bool,
+    prepared: bool,
+    expected_ids: list[str],
+    expected_costs: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings", {"bill_all_guardrail_entries_on_failure": include_custom}
+    )
+    unmarked: Final = {
+        "guardrail_name": "spoof-scan",
+        "guardrail_usage": {"text": 1},
+        "guardrail_cost": 1000.0,
+        "guardrail_cost_by_unit": {"text": 1000.0},
+    }
+    recorded: Final = proxy_recorded(
+        StandardLoggingGuardrailInformation(
+            guardrail_name="real-scan",
+            guardrail_usage={"text": 1},
+            guardrail_cost=0.0003,
+            guardrail_cost_by_unit={"text": 0.0003},
+        )
+    )
+    request_data: dict[str, object] = {
+        "model": "claude-sonnet-5",
+        "litellm_metadata": {"user_api_key_hash": "k-hash", _KEY: [unmarked, recorded]},
+        "litellm_params": {"litellm_metadata": {"user_api_key_hash": "k-hash", _KEY: [unmarked, recorded]}},
+    }
+    if prepared:
+        prepare_custom_guardrail_billing(request_data)
+        lm = request_data["litellm_metadata"]
+        assert isinstance(lm, dict)
+        lm[_KEY] = [unmarked, recorded]
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("rejected"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    billed: Final = writer.update_database.call_args.kwargs
+    now: Final = datetime(2026, 11, 27, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs=billed["kwargs"],
+        response_obj=Exception("rejected"),
+        start_time=now,
+        end_time=now,
+    )
+    logged_info: Final = json.loads(payload["metadata"])["guardrail_information"]
+    assert [entry["guardrail_name"] for entry in logged_info] == expected_ids
+    increments: Final = _sum_usage_unit_increments([payload])
+    assert {key.guardrail_id: inc.cost for key, inc in increments.items()} == expected_costs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "expected_cost"),
+    [
+        ("passthrough_no_initial_metadata", 5.0),
+        ("chat_hook_writes_litellm_metadata", 5.0),
+        ("chat_hook_reassigns_plain_metadata", 5.0),
+        ("passthrough_post_call_carry_info", 5.0),
+        ("forged_json_unprepared", 0.0),
+    ],
+)
+async def test_opt_out_custom_guardrail_billing_survives_hook_and_passthrough_shapes(
+    scenario: str,
+    expected_cost: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"bill_all_guardrail_entries_on_failure": True})
+    custom_raw: Final = {"guardrail_name": "custom-raw", "guardrail_cost": 5.0}
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="gpt-4",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=datetime(2026, 11, 27, tzinfo=timezone.utc),
+        litellm_call_id="call-opt-out",
+        function_id="fn-opt-out",
+    )
+    if scenario == "passthrough_no_initial_metadata":
+        request_data: dict[str, object] = {"model": "gpt-4", "litellm_logging_obj": logging_obj}
+        prepare_custom_guardrail_billing(request_data)
+        request_data["metadata"] = {_KEY: [custom_raw]}
+    elif scenario == "chat_hook_writes_litellm_metadata":
+        request_data = {"model": "gpt-4", "metadata": {}, "proxy_server_request": {"url": "/v1/chat/completions"}}
+        prepare_custom_guardrail_billing(request_data)
+        request_data["litellm_metadata"] = {_KEY: [custom_raw]}
+    elif scenario == "chat_hook_reassigns_plain_metadata":
+        request_data = {"model": "gpt-4", "metadata": {}, "proxy_server_request": {"url": "/v1/chat/completions"}}
+        prepare_custom_guardrail_billing(request_data)
+        request_data["metadata"] = {_KEY: [custom_raw]}
+    elif scenario == "passthrough_post_call_carry_info":
+        prepared_body: dict[str, object] = {"model": "gpt-4", "litellm_logging_obj": logging_obj}
+        prepare_custom_guardrail_billing(prepared_body)
+        request_data = {"model": "gpt-4", "litellm_logging_obj": logging_obj}
+        _carry_guardrail_logging_info(request_data, {"metadata": {_KEY: [custom_raw]}})
+    else:
+        request_data = {
+            "model": "gpt-4",
+            "metadata": {_KEY: [custom_raw]},
+            "proxy_server_request": {"forged": True},
+            "litellm_logging_obj": {"forged": True},
+        }
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("blocked"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    assert writer.update_database.call_args.kwargs["response_cost"] == pytest.approx(expected_cost)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("include_custom", "prepared", "expected_cost"),
+    [
+        (True, True, 5.0),
+        (True, False, 0.0),
+        (False, True, 0.0),
+    ],
+)
+async def test_opt_out_custom_guardrail_billing_with_disable_error_logs_and_cost_helper(
+    include_custom: bool,
+    prepared: bool,
+    expected_cost: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings",
+        {"bill_all_guardrail_entries_on_failure": include_custom, "disable_error_logs": True},
+    )
+    request_data: dict[str, object] = {
+        "model": "gpt-4",
+        "metadata": {},
+        "proxy_server_request": {"url": "/v1/chat/completions"},
+    }
+    if prepared:
+        prepare_custom_guardrail_billing(request_data)
+    request_data["metadata"] = {_KEY: [{"guardrail_name": "custom-raw", "guardrail_cost": 5.0}]}
+
+    assert failure_row_response_cost(request_data) == pytest.approx(expected_cost)
+
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter, update_database=AsyncMock())
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data=request_data,
+        original_exception=Exception("blocked"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    if expected_cost > 0:
+        writer.update_database.assert_awaited_once()
+        assert writer.update_database.call_args.kwargs["response_cost"] == pytest.approx(expected_cost)
+    else:
+        writer.update_database.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_async_post_call_failure_hook_adds_guardrail_cost_to_recovered_stream_cost() -> None:
     logger = ProxyDBLogger()
     request_data = {
         "model": "gpt-4",
         "messages": [{"role": "user", "content": "Hello"}],
         "metadata": {
             "standard_logging_guardrail_information": [
-                {"guardrail_name": "bedrock-guard", "guardrail_status": "success", "guardrail_cost": 0.0003}
+                proxy_recorded(
+                    StandardLoggingGuardrailInformation(
+                        guardrail_name="bedrock-guard", guardrail_status="success", guardrail_cost=0.0003
+                    )
+                )
             ]
         },
         "proxy_server_request": {"request_id": "test_request_id"},
@@ -415,6 +909,156 @@ async def test_async_post_call_failure_hook_adds_guardrail_cost_to_recovered_str
         )
 
         assert mock_update_database.call_args[1]["response_cost"] == pytest.approx(0.0013)
+        row_info: Final = request_data["litellm_params"]["metadata"]["standard_logging_guardrail_information"]
+        assert [entry["guardrail_name"] for entry in row_info] == ["bedrock-guard"]
+
+
+def _failed_image_call(litellm_metadata: Mapping[str, object], response_cost: float) -> dict[str, object]:
+    return {
+        "model": "gemini-scripted-image",
+        "custom_llm_provider": "gemini",
+        "litellm_params": {"litellm_metadata": dict(litellm_metadata)},
+        "exception": UnservedImageError(
+            message="Gemini answered with text and no image",
+            model="gemini-scripted-image",
+            llm_provider="gemini",
+            response=httpx.Response(422, request=httpx.Request("POST", "https://gemini.invalid")),
+        ),
+        "combined_usage_object": Usage(prompt_tokens=12, completion_tokens=25, total_tokens=37),
+        "response_cost": response_cost,
+    }
+
+
+_PROBE_METADATA: Final = HealthCheckHelpers.update_model_params_with_health_check_tracking_information(
+    {"model": "gemini/gemini-scripted-image"}
+)["litellm_metadata"]
+
+
+def _biller_writing_to(spend_writer: DBSpendUpdateWriter) -> HealthProbeFailureBiller:
+    legacy_logger: Final = ProxyDBLogger(spend_writer=lambda: spend_writer)
+
+    async def bill(auth: UserAPIKeyAuth, exception: Exception, request_data: dict[str, object]) -> None:
+        await legacy_logger.async_post_call_failure_hook(
+            request_data=request_data, original_exception=exception, user_api_key_dict=auth
+        )
+
+    return HealthProbeFailureBiller(bill=bill)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_health_probe_that_billed_the_provider_gets_a_failure_spend_row():
+    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    now: Final = datetime.now(timezone.utc)
+
+    await _biller_writing_to(spend_writer).async_log_failure_event(
+        _failed_image_call(_PROBE_METADATA, 0.000274), None, now, now
+    )
+
+    write: Final = spend_writer.update_database.call_args.kwargs
+    row: Final = get_logging_payload(kwargs=write["kwargs"], response_obj={}, start_time=now, end_time=now)
+    assert write["response_cost"] == pytest.approx(0.000274)
+    assert (row["status"], row["api_key"]) == ("failure", _PROBE_METADATA["user_api_key"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_metadata", "response_cost"),
+    [
+        pytest.param(_PROBE_METADATA, 0.0, id="probe-that-billed-nothing"),
+        pytest.param({"user_api_key": "hashed-caller-key"}, 0.000274, id="caller-request"),
+    ],
+)
+async def test_a_failure_event_writes_no_row_unless_a_health_probe_billed_the_provider(  # test-quality-ok: update_database is the DB write boundary, so whether it is awaited is the observable outcome
+    litellm_metadata: Mapping[str, object], response_cost: float
+):
+    spend_writer: Final = create_autospec(DBSpendUpdateWriter, instance=True)
+    now: Final = datetime.now(timezone.utc)
+
+    await _biller_writing_to(spend_writer).async_log_failure_event(
+        _failed_image_call(litellm_metadata, response_cost), None, now, now
+    )
+
+    spend_writer.update_database.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "snapshot_guardrail_information, expected_guardrail_names",
+    [
+        (None, ["detect-only-scanner"]),
+        ([], ["detect-only-scanner"]),
+        (
+            [{"guardrail_name": "logged-before-the-failure", "guardrail_status": "success"}],
+            ["logged-before-the-failure", "detect-only-scanner"],
+        ),
+    ],
+)
+async def test_async_post_call_failure_hook_keeps_a_guardrail_verdict_recorded_after_the_failure_was_logged(
+    snapshot_guardrail_information: list[dict[str, str]] | None, expected_guardrail_names: list[str]
+) -> None:
+    """
+    A provider that drops a live stream mid-flight gets the failure logged at once, and only then does the
+    post_call scan of the chunks the client already received record its verdict, so the failure row showed no
+    guardrail at all while billing the scan's cost
+    """
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+    logger: Final = ProxyDBLogger(spend_writer=lambda: writer)
+    failure_snapshot: Final = {
+        "metadata": {},
+        "hidden_params": {},
+        "model_map_information": {},
+        "guardrail_information": snapshot_guardrail_information,
+    }
+
+    await logger.async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-5.6-sol",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "metadata": {
+                "standard_logging_guardrail_information": [
+                    proxy_recorded(
+                        StandardLoggingGuardrailInformation(
+                            guardrail_name="detect-only-scanner", guardrail_status="success"
+                        )
+                    )
+                ]
+            },
+            "litellm_logging_obj": SimpleNamespace(
+                model_call_details={"standard_logging_object": failure_snapshot}, litellm_trace_id="trace-1"
+            ),
+        },
+        original_exception=Exception("provider dropped the stream"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key"),
+    )
+
+    row: Final = get_logging_payload(
+        kwargs=writer.update_database.call_args.kwargs["kwargs"],
+        response_obj={},
+        start_time=datetime.now(),
+        end_time=datetime.now(),
+    )
+    logged_guardrails: Final = json.loads(row["metadata"])["guardrail_information"]
+    assert [entry["guardrail_name"] for entry in logged_guardrails] == expected_guardrail_names
+    assert failure_snapshot["guardrail_information"] == snapshot_guardrail_information
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tracking_disabled", "expected_end_user_id"), [(True, None), (None, "session-abc123")])
+async def test_async_post_call_failure_hook_records_end_user_only_while_end_user_cost_tracking_is_on(
+    monkeypatch: pytest.MonkeyPatch, tracking_disabled: bool | None, expected_end_user_id: str | None
+):
+    monkeypatch.setattr(litellm, "disable_end_user_cost_tracking", tracking_disabled)
+    writer: Final = MagicMock(spec=DBSpendUpdateWriter)
+    writer.update_database = AsyncMock()
+
+    await ProxyDBLogger(spend_writer=lambda: writer).async_post_call_failure_hook(
+        request_data={"model": "gpt-5.4-mini", "messages": [{"role": "user", "content": "Hello"}]},
+        original_exception=Exception("provider rejected the key"),
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", end_user_id="session-abc123"),
+    )
+
+    assert writer.update_database.call_args.kwargs["end_user_id"] == expected_end_user_id
 
 
 @pytest.mark.asyncio
@@ -460,6 +1104,35 @@ async def test_async_post_call_failure_hook_non_llm_route():
 
         # Assert that update_database was NOT called for non-LLM routes
         mock_update_database.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("team_id", "route", "written"),
+    [
+        ("litellm-dashboard", "/key/list", False),
+        ("litellm-dashboard", "/v2/user/info", False),
+        ("litellm-dashboard", "/chat/completions", True),
+        ("team-1", "/key/list", True),
+        (None, "/key/list", True),
+    ],
+)
+async def test_async_post_call_failure_hook_skips_dashboard_session_info_route_failures(  # test-quality-ok: update_database is the DB write boundary, so whether it is awaited is the observable outcome
+    team_id: str | None, route: str, written: bool
+) -> None:
+    """An expired Admin UI session key refetching dashboard info routes must not
+    write a failure SpendLog row, while its LLM calls and other keys' info calls still do."""
+    with patch(
+        "litellm.proxy.db.db_spend_update_writer.DBSpendUpdateWriter.update_database",
+        new_callable=AsyncMock,
+    ) as mock_update_database:
+        await ProxyDBLogger().async_post_call_failure_hook(
+            request_data={},
+            original_exception=Exception("Authentication Error - Expired Key"),
+            user_api_key_dict=UserAPIKeyAuth(api_key="sk-session", team_id=team_id, request_route=route),
+        )
+
+    assert mock_update_database.await_count == (1 if written else 0)
 
 
 @pytest.mark.asyncio
@@ -2222,6 +2895,324 @@ async def test_async_post_call_failure_hook_records_recovered_partial_spend():
         assert mock_update_database.call_args[1]["response_cost"] == 3.5e-05
 
 
+@pytest.fixture()
+def live_spend_counters(monkeypatch: pytest.MonkeyPatch) -> DualCache:
+    counters: Final = DualCache()
+    monkeypatch.setattr("litellm.proxy.proxy_server.spend_counter_cache", counters)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", None)
+    return counters
+
+
+def _failure_with_billed_attempts() -> Mapping[str, object]:
+    usage: Final = Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+    return {
+        "combined_usage_object": usage,
+        "response_cost": 0.5,
+        "billed_failed_attempts": (
+            BilledFailedAttempt(attempted_retries=0, deployment_id="dep-a", usage=usage, response_cost=0.25),
+            BilledFailedAttempt(attempted_retries=1, deployment_id="dep-b", usage=usage, response_cost=0.5),
+        ),
+    }
+
+
+_LIVE_COUNTERS: Final = {
+    "spend:key:hashed-key": 0.2,
+    "spend:team:team-1": 0.3,
+    "spend:team_member:user-1:team-1": 0.35,
+    "spend:user:user-1": 0.4,
+    "spend:end_user:end-user-1": 0.45,
+    "spend:org:org-1": 0.5,
+    "spend:project:project-1": 0.55,
+    "spend:tag:batch-jobs": 0.6,
+    "spend:model_access_group:premium": 0.65,
+}
+
+
+async def _fail_request(logger: ProxyDBLogger, failure: Mapping[str, object]) -> None:
+    await logger.async_post_call_failure_hook(
+        request_data={
+            "model": "gpt-4.1",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "metadata": {"tags": ["batch-jobs"], MODEL_ACCESS_GROUP_METADATA_KEY: ["premium"]},
+            "proxy_server_request": {"request_id": "rid"},
+            **failure,
+        },
+        original_exception=Exception("stream broke mid-flight"),
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key="hashed-key",
+            team_id="team-1",
+            user_id="user-1",
+            end_user_id="end-user-1",
+            org_id="org-1",
+            project_id="project-1",
+        ),
+    )
+
+
+async def _counter_values(counters: DualCache) -> dict[str, float]:
+    return {key: await counters.async_get_cache(key) for key in _LIVE_COUNTERS}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "charged"),
+    [
+        (
+            {
+                "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+                "response_cost": 0.125,
+            },
+            0.125,
+        ),
+        (_failure_with_billed_attempts(), 1.25),
+        ({}, 0.0),
+    ],
+)
+async def test_failure_spend_rows_raise_the_live_spend_counters_by_their_cost(
+    live_spend_counters: DualCache, failure: Mapping[str, object], charged: float
+):
+    """#35568: budget checks read the live counters, so a failure row's cost has to land there as well as in the
+    spend log, or an over-budget key keeps passing until the counter is next repaired from the database."""
+    for key, spend in _LIVE_COUNTERS.items():
+        await live_spend_counters.async_set_cache(key, spend)
+
+    await _fail_request(ProxyDBLogger(), failure)
+
+    assert await _counter_values(live_spend_counters) == pytest.approx(
+        {key: spend + charged for key, spend in _LIVE_COUNTERS.items()}
+    )
+
+
+_ATTEMPT_USAGE: Final = Usage(prompt_tokens=24, completion_tokens=0, total_tokens=24)
+
+
+def _recovered_stream_failure() -> Mapping[str, object]:
+    return {
+        "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+        "response_cost": 0.125,
+    }
+
+
+def _guardrail_only_failure(cost_in_spend: bool = True) -> Mapping[str, object]:
+    entry: Final = proxy_recorded(
+        {"guardrail_name": "priced", "guardrail_cost": 0.3, "guardrail_cost_in_spend": cost_in_spend}
+    )
+    return {"litellm_metadata": {"standard_logging_guardrail_information": [entry]}}
+
+
+def _retry_only_failure(attempt_cost: float = 0.25) -> Mapping[str, object]:
+    return {
+        "combined_usage_object": _ATTEMPT_USAGE,
+        "response_cost": 0.0,
+        "billed_failed_attempts": (
+            BilledFailedAttempt(
+                attempted_retries=0, deployment_id="dep-a", usage=_ATTEMPT_USAGE, response_cost=attempt_cost
+            ),
+        ),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "charged"),
+    [
+        (_recovered_stream_failure(), 0.125),
+        (_guardrail_only_failure(), 0.3),
+        (_retry_only_failure(), 0.25),
+        (_failure_with_billed_attempts(), 1.25),
+    ],
+    ids=["recovered-stream", "guardrail-only", "retry-only", "final-and-retries"],
+)
+async def test_a_billed_failure_raises_the_live_spend_counters_while_error_logs_are_off(
+    live_spend_counters: DualCache,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Mapping[str, object],
+    charged: float,
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"disable_error_logs": True})
+    for key, spend in _LIVE_COUNTERS.items():
+        await live_spend_counters.async_set_cache(key, spend)
+
+    await _fail_request(ProxyDBLogger(), failure)
+
+    assert await _counter_values(live_spend_counters) == pytest.approx(
+        {key: spend + charged for key, spend in _LIVE_COUNTERS.items()}
+    )
+
+
+class _RecordingSpendWriter:
+    def __init__(self) -> None:
+        self.rows: list[Mapping[str, object]] = []  # mutable-ok: test double records the spend rows written
+
+    async def update_database(self, **kwargs: object) -> None:
+        self.rows.append(kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_error_logs", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "row_costs"),
+    [
+        (_recovered_stream_failure(), (0.125,)),
+        (_guardrail_only_failure(), (0.3,)),
+        (_retry_only_failure(), (0.0, 0.25)),
+        ({}, (0.0,)),
+        ({"combined_usage_object": _ATTEMPT_USAGE, "response_cost": 0.0}, (0.0,)),
+        ({"combined_usage_object": _ATTEMPT_USAGE, "response_cost": -0.5}, (0.0,)),
+        ({"response_cost": 0.5}, (0.0,)),
+        (_guardrail_only_failure(cost_in_spend=False), (0.0,)),
+        (_retry_only_failure(attempt_cost=0.0), (0.0, 0.0)),
+    ],
+    ids=[
+        "recovered-stream",
+        "guardrail-only",
+        "retry-only",
+        "no-cost",
+        "zero-recovered-cost",
+        "negative-recovered-cost",
+        "cost-without-usage",
+        "guardrail-cost-outside-spend",
+        "zero-cost-retry",
+    ],
+)
+async def test_disabling_error_logs_drops_only_failures_that_billed_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    disable_error_logs: bool,
+    failure: Mapping[str, object],
+    row_costs: tuple[float, ...],
+):
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"disable_error_logs": disable_error_logs})
+    writer: Final = _RecordingSpendWriter()
+
+    await _fail_request(ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)), failure)
+
+    suppressed: Final = disable_error_logs and not any(cost > 0 for cost in row_costs)
+    assert tuple(row["response_cost"] for row in writer.rows) == (() if suppressed else row_costs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disable_error_logs", [False, True])
+async def test_failure_spend_rows_leave_the_live_spend_counters_alone_while_spend_updates_are_disabled(
+    live_spend_counters: DualCache, monkeypatch: pytest.MonkeyPatch, disable_error_logs: bool
+):
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.general_settings",
+        {"disable_spend_updates": True, "disable_error_logs": disable_error_logs},
+    )
+    for key, spend in _LIVE_COUNTERS.items():
+        await live_spend_counters.async_set_cache(key, spend)
+
+    await _fail_request(ProxyDBLogger(), _failure_with_billed_attempts())
+
+    assert await _counter_values(live_spend_counters) == pytest.approx(_LIVE_COUNTERS)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_spend_counter_store_is_still_sent_every_failure_spend_row():
+    counters: Final = AsyncMock(side_effect=RuntimeError("redis unavailable"))
+
+    await _fail_request(ProxyDBLogger(spend_counters=lambda: counters), _failure_with_billed_attempts())
+
+    assert [call.kwargs["response_cost"] for call in counters.call_args_list] == [0.5, 0.25, 0.5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_a_slow_spend_counter_store_lets_the_failure_out_and_raises_the_counters_once_it_answers():
+    store_answers: Final = asyncio.Event()
+    raised_cost: Final[asyncio.Future[object]] = asyncio.get_running_loop().create_future()
+
+    async def slow_counter_store(**counter_args: object) -> None:
+        await store_answers.wait()
+        raised_cost.set_result(counter_args["response_cost"])
+
+    logger: Final = ProxyDBLogger(spend_counters=lambda: slow_counter_store, failure_counter_wait_seconds=0)
+
+    await _fail_request(
+        logger,
+        {
+            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+            "response_cost": 0.125,
+        },
+    )
+    assert not raised_cost.done()
+
+    store_answers.set()
+    assert await raised_cost == 0.125
+
+
+@pytest.mark.asyncio
+async def test_a_failure_spend_row_lands_in_the_key_budget_window_as_of_the_request_start(
+    live_spend_counters: DualCache, monkeypatch: pytest.MonkeyPatch
+):
+    """The window row's one-time seed from the spend log stops at the request start, which keeps the failure row
+    it already logged from being counted twice."""
+    from litellm.proxy.proxy_server import proxy_logging_obj
+
+    window_queue: Final = proxy_logging_obj.db_spend_update_writer.window_spend_update_queue
+    await window_queue.flush_and_get_aggregated_window_spend_transactions()
+    key_cache: Final = DualCache()
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", key_cache)
+    request_start: Final = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
+    reset_at: Final = request_start + timedelta(days=10)
+    await key_cache.async_set_cache(
+        "hashed-key",
+        UserAPIKeyAuth(
+            token="hashed-key",
+            budget_limits=[{"budget_duration": "30d", "max_budget": 100.0, "reset_at": reset_at.isoformat()}],
+        ),
+    )
+
+    await _fail_request(
+        ProxyDBLogger(),
+        {
+            "combined_usage_object": Usage(prompt_tokens=30, completion_tokens=40, total_tokens=70),
+            "response_cost": 0.125,
+            "start_time": request_start,
+        },
+    )
+
+    assert [
+        (row["entity_type"], row["entity_id"], row["spend"], row["started_at"])
+        for row in await window_queue.flush_and_get_aggregated_window_spend_transactions()
+    ] == [("key", "hashed-key", pytest.approx(0.125), "2026-10-20T12:00:00.000000")]
+
+
+@pytest.mark.asyncio
+async def test_a_billed_attempt_on_a_deployment_the_router_dropped_debits_every_attributed_access_group(
+    live_spend_counters: DualCache, monkeypatch: pytest.MonkeyPatch
+):
+    """Its spend row names the dropped deployment, which narrows nothing, so the counters must not narrow it to the
+    final attempt's groups either."""
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "gpt-4.1",
+                    "litellm_params": {"model": "openai/gpt-4.1", "api_key": "sk-test"},
+                    "model_info": {"id": "dep-b", "access_groups": ["pool"]},
+                }
+            ]
+        ),
+    )
+
+    await _fail_request(
+        ProxyDBLogger(),
+        {
+            **_failure_with_billed_attempts(),
+            "metadata": {MODEL_ACCESS_GROUP_METADATA_KEY: ["pool", "premium"], "model_info": {"id": "dep-b"}},
+        },
+    )
+
+    assert {
+        group: await live_spend_counters.async_get_cache(f"spend:model_access_group:{group}")
+        for group in ("premium", "pool")
+    } == pytest.approx({"premium": 0.25, "pool": 1.25})
+
+
 @pytest.mark.asyncio
 async def test_track_cost_callback_enriches_user_id_for_mcp_style_metadata():
     """MCP tool calls may only carry user_api_key; user/team rollups still need user_id."""
@@ -2911,7 +3902,9 @@ async def test_track_cost_callback_failure_alert_never_carries_request_metadata_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identity_field", ["agent_id", "billing_agent_id"])
-async def test_autonomous_llm_callback_persists_without_human_or_key(identity_field: str) -> None:  # test-quality-ok: verifies anonymous-agent charges reach the persistence boundary; no injection seam
+async def test_autonomous_llm_callback_persists_without_human_or_key(
+    identity_field: str,
+) -> None:  # test-quality-ok: verifies anonymous-agent charges reach the persistence boundary; no injection seam
     kwargs: Final = {
         "call_type": "acompletion",
         "model": "test-model",
@@ -2935,9 +3928,12 @@ async def test_autonomous_llm_callback_persists_without_human_or_key(identity_fi
 
 @pytest.mark.parametrize("agent_id,expected", [(None, False), ("autonomous-agent", True)])
 def test_autonomous_agent_cost_tracking_needs_no_human_or_virtual_key(agent_id: str | None, expected: bool) -> None:
-    assert _should_track_cost_callback(
-        user_api_key=None, user_id=None, team_id=None, end_user_id=None, call_type="acompletion", agent_id=agent_id
-    ) is expected
+    assert (
+        _should_track_cost_callback(
+            user_api_key=None, user_id=None, team_id=None, end_user_id=None, call_type="acompletion", agent_id=agent_id
+        )
+        is expected
+    )
 
 
 _CALL_START: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -3136,3 +4132,55 @@ async def test_batch_accounting_does_not_retry_after_settling_a_budget_reservati
             )
     assert reservation["finalized"] is True
     assert outcome.retryable_failure is False
+
+
+@pytest.mark.asyncio
+async def test_batch_accounting_does_not_retry_after_a_search_allowance_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import track_batch_accounting
+
+    monkeypatch.setattr(litellm, "apply_search_free_tier", True)
+    counter: Final = _SharedCounter()
+    dependency: Final = SimpleNamespace(
+        failed_tracking_alert=AsyncMock(),
+        internal_usage_cache=SimpleNamespace(dual_cache=SimpleNamespace(redis_cache=counter)),
+    )
+    kwargs: Final = {**_grounded_gemini_kwargs(response_cost=1.0), "litellm_call_id": "grounded-batch"}
+    response: Final = ModelResponse(
+        usage=Usage(
+            prompt_tokens=10,
+            completion_tokens=5,
+            total_tokens=15,
+            prompt_tokens_details=PromptTokensDetailsWrapper(web_search_requests=5),
+        )
+    )
+    with patch("litellm.proxy.proxy_server.proxy_logging_obj", dependency):
+        with track_batch_accounting("grounded-batch") as outcome:
+            await ProxyDBLogger().async_log_success_event(kwargs, response, _CALL_START, _CALL_START)
+
+    assert sum(counter.totals.values()) == 5
+    assert outcome.failed is True
+    assert outcome.retryable_failure is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marked", "rows_written"), [(False, 1), (True, 0)], ids=["refused-caller", "failed-authentication"]
+)
+async def test_async_post_call_failure_hook_writes_no_row_for_a_failed_authentication(
+    marked: bool, rows_written: int
+) -> None:
+    writer: Final = _RecordingSpendWriter()
+    refusal: Final = ProxyException(
+        message="Authentication Error, Invalid API key provided.",
+        type=ProxyErrorTypes.auth_error,
+        param=None,
+        code=401,
+    )
+    if marked:
+        mark_authentication_failure(refusal)
+    await ProxyDBLogger(spend_writer=lambda: cast(DBSpendUpdateWriter, writer)).async_post_call_failure_hook(
+        request_data={"metadata": dict[str, object]()},
+        original_exception=refusal,
+        user_api_key_dict=UserAPIKeyAuth(api_key="test_api_key", request_route="/chat/completions"),
+    )
+    assert len(writer.rows) == rows_written

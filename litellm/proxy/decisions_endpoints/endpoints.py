@@ -3,13 +3,14 @@ from types import MappingProxyType
 from typing import Annotated, Final, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from fastapi.responses import ORJSONResponse  # pyright: ignore[reportDeprecated]  # required endpoint contract
-from pydantic import TypeAdapter, ValidationError
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.exceptions import BadRequestError
+from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.common_utils.custom_openapi_spec import inline_request_body
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.types.decisions import (
     DecisionsRequest,
     DecisionsRequestBody,
@@ -20,7 +21,7 @@ from litellm.types.decisions import (
 )
 
 router: Final = APIRouter()
-_REQUEST_DATA_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_REQUEST_DATA_ADAPTER: Final[TypeAdapter[dict[str, JsonValue]]] = TypeAdapter(dict[str, JsonValue])
 _DECISIONS_REQUEST_BODY_ADAPTER: Final[TypeAdapter[DecisionsRequestBody]] = TypeAdapter(DecisionsRequestBody)
 _OPENAI_DECISION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBody]] = TypeAdapter(
     OpenAIDecisionRequestBody
@@ -92,19 +93,66 @@ async def _invalid_request(
     )
 
 
-_FIELDS_CHECKED_AFTER_ROUTING: Final = frozenset({"safety_identifier", "images", "assets", "audio", "videos"})
+_FIELDS_CHECKED_AFTER_ROUTING: Final = frozenset(
+    {"safety_identifier", "prompt_cache_key", "prompt_cache_options", "images", "assets", "audio", "videos"}
+)
 
 
 def _fields_checked_before_routing(data: Mapping[str, object]) -> Mapping[str, object]:
-    return MappingProxyType({key: value for key, value in data.items() if key not in _FIELDS_CHECKED_AFTER_ROUTING})
+    return MappingProxyType(
+        {
+            key: without_raw_prompt_cache_breakpoints(value) if key == "input" else value
+            for key, value in data.items()
+            if key not in _FIELDS_CHECKED_AFTER_ROUTING
+        }
+    )
 
 
-async def _request_data(request: Request, user_api_key_dict: UserAPIKeyAuth) -> dict[str, object]:
+_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy"})
+_FALLBACK_FIELDS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
+
+
+def _without_deployment_only_fields(params: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {
+        key: _routing_value_without_deployment_only_fields(key, value)
+        for key, value in params.items()
+        if key not in _DEPLOYMENT_ONLY_FIELDS
+    }
+
+
+def _routing_value_without_deployment_only_fields(key: str, value: JsonValue) -> JsonValue:
+    if key in _FALLBACK_FIELDS:
+        return _fallback_entries_without_deployment_only_fields(value)
+    if key == "router_settings_override" and isinstance(value, dict):
+        return dict(_without_deployment_only_fields(value))
+    return value
+
+
+def _fallback_entries_without_deployment_only_fields(entries: JsonValue) -> JsonValue:
+    if not isinstance(entries, list):
+        return entries
+    return [_fallback_entry_without_deployment_only_fields(entry) for entry in entries]
+
+
+def _fallback_entry_without_deployment_only_fields(entry: JsonValue) -> JsonValue:
+    if not isinstance(entry, dict):
+        return entry
+    if isinstance(entry.get("model"), str):
+        return dict(_without_deployment_only_fields(entry))
+    return {
+        group: _fallback_entries_without_deployment_only_fields(targets)
+        for group, targets in entry.items()
+        if group not in _DEPLOYMENT_ONLY_FIELDS
+    }
+
+
+async def _request_data(request: Request, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, JsonValue]:
     body: Final = await request.body()
     try:
-        return _REQUEST_DATA_ADAPTER.validate_json(body)
+        data: Final = _REQUEST_DATA_ADAPTER.validate_json(body)
     except ValidationError as error:
         raise await _invalid_request(raw_data={}, error=error, user_api_key_dict=user_api_key_dict)
+    return _without_deployment_only_fields(data)
 
 
 async def _process_decisions(
@@ -144,7 +192,7 @@ async def _process_decisions(
     user_api_base: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_api_base)
     user_model: Final = _OPTIONAL_STRING_ADAPTER.validate_python(proxy_user_model)
     user_temperature: Final = _OPTIONAL_FLOAT_ADAPTER.validate_python(proxy_user_temperature)
-    processor: Final = ProxyBaseLLMRequestProcessing(data=data)
+    processor: Final = ProxyBaseLLMRequestProcessing(data=dict(data))
     try:
         return await processor.base_process_llm_request(
             request=request,
@@ -176,7 +224,7 @@ async def _process_decisions(
 @router.post(
     "/v1/systemone",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask named questions about a state (System One format)",
     responses={200: {"model": DecisionsResponse}},
@@ -185,7 +233,7 @@ async def _process_decisions(
 @router.post(
     "/systemone",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask named questions about a state (System One format)",
     responses={200: {"model": DecisionsResponse}},
@@ -220,7 +268,7 @@ async def systemone(
 @router.post(
     "/v1/decisions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask questions about an input (OpenAI Decisions format)",
     responses={200: {"model": OpenAIDecisionResponse}},
@@ -229,7 +277,7 @@ async def systemone(
 @router.post(
     "/decisions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
     tags=["decisions"],
     summary="Ask questions about an input (OpenAI Decisions format)",
     responses={200: {"model": OpenAIDecisionResponse}},

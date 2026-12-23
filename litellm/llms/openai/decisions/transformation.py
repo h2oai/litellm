@@ -6,6 +6,7 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig, decisions_text
+from litellm.llms.openai.workload_identity import resolve_openai_bearer_token
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.decisions import (
     DecisionsImage,
@@ -42,6 +43,7 @@ from litellm.types.decisions import (
     OpenAIDecisionInputText,
     OpenAIDecisionInputTokensDetails,
     OpenAIDecisionOutputTokensDetails,
+    OpenAIDecisionPromptCacheOptions,
     OpenAIDecisionQuestion,
     OpenAIDecisionRequestBody,
     OpenAIDecisionResponse,
@@ -62,7 +64,7 @@ _SINGLE_OPTION: Final = UnsupportedDecisionsRequest(
 )
 
 
-def _ir_input(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
+def openai_input_to_ir(decision_input: OpenAIDecisionInput) -> DecisionsIRState | DecisionsIRMessages:
     if isinstance(decision_input, str):
         return DecisionsIRState(state=decision_input)
     return DecisionsIRMessages(messages=tuple(decision_input))
@@ -95,13 +97,21 @@ def _ir_question(question: OpenAIDecisionQuestion) -> DecisionsIRQuestion:
             assert_never(question)
 
 
+def _nonempty_prompt_cache_options(
+    options: OpenAIDecisionPromptCacheOptions | None,
+) -> OpenAIDecisionPromptCacheOptions | None:
+    return options if options is not None and options.model_dump(exclude_none=True) else None
+
+
 def openai_request_to_ir(request: OpenAIDecisionRequestBody) -> DecisionsIRRequest:
     return DecisionsIRRequest(
-        input=_ir_input(request.input),
+        input=openai_input_to_ir(request.input),
         audio=request.audio,
         videos=request.videos,
         questions=tuple(_ir_question(question) for question in request.questions),
         safety_identifier=request.safety_identifier,
+        prompt_cache_key=request.prompt_cache_key,
+        prompt_cache_options=_nonempty_prompt_cache_options(request.prompt_cache_options),
     )
 
 
@@ -196,6 +206,10 @@ def _has_one_option(question: DecisionsIRQuestion) -> bool:
             return False
 
 
+def _prompt_cache_options_field(options: OpenAIDecisionPromptCacheOptions | None) -> Mapping[str, object]:
+    return {} if options is None else {"prompt_cache_options": options.model_dump(mode="json", exclude_none=True)}
+
+
 def ir_to_openai_request(model: str, request: DecisionsIRRequest) -> Mapping[str, object] | UnsupportedDecisionsRequest:
     if request.audio or request.videos:
         return UnsupportedDecisionsRequest(reason="audio/video input is not supported by this Decisions provider")
@@ -206,6 +220,8 @@ def ir_to_openai_request(model: str, request: DecisionsIRRequest) -> Mapping[str
         "input": _openai_input(request.input),
         "questions": [_openai_question(question) for question in request.questions],
         **_text_field("safety_identifier", request.safety_identifier),
+        **_text_field("prompt_cache_key", request.prompt_cache_key),
+        **_prompt_cache_options_field(request.prompt_cache_options),
     }
 
 
@@ -239,6 +255,8 @@ def _ir_answer(question: DecisionsIRQuestion, answer: OpenAIDecisionAnswer | Non
                     for item in answer.probabilities
                 ),
             )
+        case DecisionsIRBoxQuestion(), OpenAIBoxAnswer():
+            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence)
         case _:
             return DecisionsIRRefusal()
 
@@ -256,6 +274,7 @@ def openai_response_to_ir(response: OpenAIDecisionResponse, request: DecisionsIR
             output_tokens=response.usage.output_tokens,
             cached_tokens=response.usage.input_tokens_details.cached_tokens,
             cache_write_tokens=response.usage.input_tokens_details.cache_write_tokens,
+            cache_write_tokens_details=response.usage.input_tokens_details.cache_write_tokens_details,
             reasoning_tokens=response.usage.output_tokens_details.reasoning_tokens,
         ),
     )
@@ -308,6 +327,7 @@ def _openai_answer(question: DecisionsIRQuestion, answer: DecisionsIRAnswer) -> 
 def ir_to_openai_response(
     response: DecisionsIRResponse, request: DecisionsIRRequest, requested_model: str
 ) -> OpenAIDecisionResponse:
+    usage: Final = response.usage or DecisionsIRUsage()
     return OpenAIDecisionResponse(
         model=response.model or requested_model,
         answers=tuple(
@@ -315,14 +335,15 @@ def ir_to_openai_response(
             for question, answer in zip(request.questions, response.answers, strict=True)
         ),
         usage=OpenAIDecisionUsage(
-            input_tokens=response.usage.input_tokens,
+            input_tokens=usage.input_tokens,
             input_tokens_details=OpenAIDecisionInputTokensDetails(
-                cached_tokens=response.usage.cached_tokens,
-                cache_write_tokens=response.usage.cache_write_tokens,
+                cached_tokens=usage.cached_tokens,
+                cache_write_tokens=usage.cache_write_tokens,
+                cache_write_tokens_details=usage.cache_write_tokens_details,
             ),
-            output_tokens=response.usage.output_tokens,
-            output_tokens_details=OpenAIDecisionOutputTokensDetails(reasoning_tokens=response.usage.reasoning_tokens),
-            total_tokens=response.usage.input_tokens + response.usage.output_tokens,
+            output_tokens=usage.output_tokens,
+            output_tokens_details=OpenAIDecisionOutputTokensDetails(reasoning_tokens=usage.reasoning_tokens),
+            total_tokens=usage.input_tokens + usage.output_tokens,
         ),
     )
 
@@ -330,7 +351,10 @@ def ir_to_openai_response(
 class OpenAIDecisionsConfig(BaseDecisionsConfig):
     path = "/v1/decisions"
     supports_safety_identifier = True
+    supports_prompt_cache = True
+    supports_developer_and_system_messages = True
     supports_images = True
+    supports_json_input = True
 
     def get_default_api_base(self) -> str | None:
         return "https://api.openai.com"
@@ -346,6 +370,11 @@ class OpenAIDecisionsConfig(BaseDecisionsConfig):
 
     def resolve_api_key(self, api_key: str | None) -> str | None:
         return api_key or litellm.api_key or litellm.openai_key or get_secret_str("OPENAI_API_KEY")
+
+    def resolve_credential(
+        self, api_key: str | None, api_base: str, litellm_params: Mapping[str, object]
+    ) -> str | None:
+        return resolve_openai_bearer_token(api_key=api_key, api_base=api_base, litellm_params=litellm_params)
 
     def supports_audio_input(self, model: str, custom_llm_provider: str) -> bool:
         return False

@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import datetime
@@ -11,20 +12,28 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
+from typing_extensions import ReadOnly, TypedDict
 
 import litellm
 from litellm import AmazonInvokeConfig
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.llms.bedrock.chat.invoke_handler import (
+    AmazonAnthropicClaudeStreamDecoder,
     AmazonOpenAICompatibleStreamDecoder,
     AWSEventStreamDecoder,
+    _stream_decoder,
     make_call,
     make_sync_call,
+    response_format_schema_from_request,
 )
 from litellm.llms.bedrock.common_utils import BedrockError, get_bedrock_stream_event_statuses
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported
 from litellm.types.llms.bedrock import BedrockInvokeNovaRequest
 from litellm.types.utils import ModelResponseStream
 from tests.unit.llms.bedrock.slow_upstream import (
@@ -39,13 +48,43 @@ def bedrock_transformer() -> AmazonInvokeConfig:
     return AmazonInvokeConfig()
 
 
-def test_transform_thinking_blocks_with_redacted_content():
-    thinking_block = {"redactedContent": "This is a redacted content"}
-    decoder = AWSEventStreamDecoder(model="test")
-    transformed_thinking_blocks = decoder.translate_thinking_blocks(thinking_block)
-    assert len(transformed_thinking_blocks) == 1
-    assert transformed_thinking_blocks[0]["type"] == "redacted_thinking"
-    assert transformed_thinking_blocks[0]["data"] == "This is a redacted content"
+def test_transform_thinking_blocks_unwraps_converse_redacted_content_to_claude_native_data():
+    """Converse streams Claude's redacted data base64-wrapped. Handing it out as is made the Anthropic API and
+    Bedrock Invoke 400 with "Invalid `data` in `redacted_thinking` block" when the history was replayed there."""
+    native_data: Final = "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIwxtE3rAFBa8cr3qpP"
+    decoder: Final = AWSEventStreamDecoder(model="test")
+
+    thinking_blocks: Final = decoder.translate_thinking_blocks(
+        {"redactedContent": base64.b64encode(native_data.encode()).decode()}
+    )
+
+    assert thinking_blocks == [{"type": "redacted_thinking", "data": native_data, "index": 0}]
+
+
+def test_converse_reasoning_deltas_index_thinking_blocks_by_reasoning_block_for_the_openai_sdk():
+    """The OpenAI SDK's `.stream()` accumulator needs a list-position `index` on every streamed `thinking_blocks`
+    entry, stable across one reasoning block's fragments and sequential across blocks even when a text block sits
+    between them (Converse `contentBlockIndex` 0 and 2 become thinking indexes 0 and 1)"""
+    decoder: Final = AWSEventStreamDecoder(model="test")
+    chunks: Final = (
+        {"delta": {"reasoningContent": {"text": "Step 1. "}}, "contentBlockIndex": 0},
+        {"delta": {"reasoningContent": {"text": "Step 2."}}, "contentBlockIndex": 0},
+        {"delta": {"reasoningContent": {"signature": "sig-a"}}, "contentBlockIndex": 0},
+        {"delta": {"text": "Paris"}, "contentBlockIndex": 1},
+        {"delta": {"reasoningContent": {"text": "Step 3."}}, "contentBlockIndex": 2},
+        {"delta": {"reasoningContent": {"signature": "sig-b"}}, "contentBlockIndex": 2},
+    )
+
+    deltas: Final = tuple(decoder.chunk_parser(chunk).choices[0].delta for chunk in chunks)
+    streamed: Final = tuple(block for delta in deltas for block in (getattr(delta, "thinking_blocks", None) or []))
+
+    assert streamed == (
+        {"type": "thinking", "thinking": "Step 1. ", "index": 0},
+        {"type": "thinking", "thinking": "Step 2.", "index": 0},
+        {"type": "thinking", "thinking": "", "signature": "sig-a", "index": 0},
+        {"type": "thinking", "thinking": "Step 3.", "index": 1},
+        {"type": "thinking", "thinking": "", "signature": "sig-b", "index": 1},
+    )
 
 
 def test_transform_tool_calls_index():
@@ -832,14 +871,16 @@ async def test_async_invoke_streaming_non_200_forwards_bedrock_response_headers(
 
 
 def _event_stream_frame(event_type: str, payload: bytes) -> bytes:
+    return _typed_event_stream_frame(
+        {":event-type": event_type, ":content-type": "application/json", ":message-type": "event"}, payload
+    )
+
+
+def _typed_event_stream_frame(frame_headers: Mapping[str, str], payload: bytes) -> bytes:
     def header(name: str, value: str) -> bytes:
         return bytes([len(name)]) + name.encode() + bytes([7]) + struct.pack(">H", len(value)) + value.encode()
 
-    headers: Final = (
-        header(":event-type", event_type)
-        + header(":content-type", "application/json")
-        + header(":message-type", "event")
-    )
+    headers: Final = b"".join(header(name, value) for name, value in frame_headers.items())
     prelude: Final = struct.pack(">II", 12 + len(headers) + len(payload) + 4, len(headers))
     body: Final = prelude + struct.pack(">I", binascii.crc32(prelude)) + headers + payload
     return body + struct.pack(">I", binascii.crc32(body))
@@ -916,6 +957,7 @@ async def test_moonshot_invoke_async_stream_yields_openai_shaped_chunks(_aws_tes
 
     response: Final = MagicMock(status_code=200, headers={})
     response.aiter_bytes = _aiter_bytes
+    response.aclose = AsyncMock()
     client: Final = AsyncHTTPHandler()
     client.post = AsyncMock(return_value=response)
 
@@ -928,6 +970,123 @@ async def test_moonshot_invoke_async_stream_yields_openai_shaped_chunks(_aws_tes
     )
 
     _assert_moonshot_stream_content([chunk async for chunk in stream])
+    response.aclose.assert_awaited_once()
+
+
+def _openai_chat_chunk(
+    model_id: str, choices: Sequence[Mapping[str, object]], usage: Mapping[str, int] | None
+) -> Mapping[str, object]:
+    return {
+        "id": "chatcmpl-2",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": model_id,
+        "choices": list(choices),
+        **({"usage": usage} if usage else {}),
+    }
+
+
+def _openai_tool_call_stream(model_id: str) -> bytes:
+    tool_call_start: Final = {
+        "role": "assistant",
+        "tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+        ],
+    }
+    tool_call_arguments: Final = {"tool_calls": [{"index": 0, "function": {"arguments": '{"city": "Paris"}'}}]}
+    return b"".join(
+        _bedrock_event_stream_frame(_openai_chat_chunk(model_id, choices, usage))
+        for choices, usage in (
+            ([{"index": 0, "delta": tool_call_start, "finish_reason": None}], None),
+            ([{"index": 0, "delta": tool_call_arguments, "finish_reason": None}], None),
+            ([{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], None),
+            ((), {"prompt_tokens": 21, "completion_tokens": 9, "total_tokens": 30}),
+        )
+    )
+
+
+@pytest.mark.parametrize("model_id", ["qwen.qwen3-32b-v1:0", "mistral.mistral-large-3-675b-instruct"])
+def test_openai_chat_body_invoke_stream_rebuilds_the_tool_call_and_usage(
+    _aws_test_credentials: None, model_id: str
+) -> None:
+    requests: Final[list[httpx.Request]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=_openai_tool_call_stream(model_id))
+
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(handle)))
+    stream: Final = litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        stream=True,
+        stream_options={"include_usage": True},
+        client=client,
+    )
+    response: Final = litellm.stream_chunk_builder(list(stream))
+
+    body: Final = json.loads(requests[0].content)
+    assert requests[0].url.raw_path.endswith(b"/invoke-with-response-stream")
+    assert body["messages"] == [{"role": "user", "content": "weather in Paris"}]
+    assert "prompt" not in body
+    tool_call: Final = response.choices[0].message.tool_calls[0]
+    assert (tool_call.function.name, tool_call.function.arguments) == ("get_weather", '{"city": "Paris"}')
+    assert response.choices[0].finish_reason == "tool_calls"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (21, 9)
+
+
+def _positional_tool_call_stream(model_id: str) -> bytes:
+    tool_call_start: Final = {
+        "role": "assistant",
+        "tool_calls": [
+            {"index": 0, "id": "call_0", "type": "function", "function": {"name": "get_weather", "arguments": ""}}
+        ],
+    }
+    tool_call_arguments: Final = {
+        "tool_calls": [{"index": 0, "id": "call_0", "function": {"arguments": '{"city": "Paris"}'}}]
+    }
+    return b"".join(
+        _bedrock_event_stream_frame(_openai_chat_chunk(model_id, choices, None))
+        for choices in (
+            [{"index": 0, "delta": tool_call_start, "finish_reason": None}],
+            [{"index": 0, "delta": tool_call_arguments, "finish_reason": None}],
+            [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        )
+    )
+
+
+def _streamed_tool_call_ids(client: HTTPHandler, model_id: str) -> tuple[str | None, ...]:
+    stream: Final = litellm.completion(
+        model=f"bedrock/invoke/{model_id}",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        stream=True,
+        client=client,
+    )
+    tool_calls: Final = (chunk.choices[0].delta.tool_calls or () for chunk in stream if chunk.choices)
+    return tuple(tool_call.id for tool_call in itertools.chain.from_iterable(tool_calls))
+
+
+@pytest.mark.parametrize("model_id", ["qwen.qwen3-32b-v1:0", "mistral.mistral-large-3-675b-instruct"])
+def test_openai_chat_body_invoke_stream_gives_each_call_its_own_tool_call_id(
+    _aws_test_credentials: None, model_id: str
+) -> None:
+    client: Final = HTTPHandler(
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, content=_positional_tool_call_stream(model_id))
+            )
+        )
+    )
+
+    first: Final = _streamed_tool_call_ids(client, model_id)
+    second: Final = _streamed_tool_call_ids(client, model_id)
+
+    assert len(first) == 2
+    assert len(set(first)) == 1
+    assert "call_0" not in first
+    assert set(first).isdisjoint(second)
 
 
 def _truncated_frame() -> bytes:
@@ -952,7 +1111,6 @@ def _assert_no_events_error(error: BedrockError, body: bytes) -> None:
     assert f"{len(body)} bytes received" in error.message
     assert "application/vnd.amazon.eventstream" in error.message
     assert "req-empty-1" in error.message
-    assert f"first bytes={body[:200]!r}" in error.message
 
 
 @pytest.mark.parametrize("body", _UNDECODABLE_STREAM_BODIES)
@@ -979,6 +1137,50 @@ async def test_aiter_bytes_raises_when_a_200_body_decodes_to_no_events(body: byt
     _assert_no_events_error(exc_info.value, body)
 
 
+_NOT_AN_EVENT_STREAM_BODIES: Final = (
+    pytest.param(b"<html><body>Service Unavailable</body></html>", "text/html", id="html-page"),
+    pytest.param(b'{"message":"Service Unavailable"}', "application/json", id="json-body"),
+    pytest.param(b"\x00" * 16, "application/vnd.amazon.eventstream", id="zero-bytes"),
+)
+
+
+def _assert_not_an_event_stream_error(error: BedrockError, body: bytes, content_type: str) -> None:
+    assert error.status_code == 502
+    assert "stopped decoding as an AWS event stream after 0 events" in error.message
+    assert f"content-type='{content_type}'" in error.message
+    assert f"{len(body)} bytes received" in error.message
+    assert "req-empty-1" in error.message
+    assert "Service Unavailable" not in error.message
+
+
+@pytest.mark.parametrize(("body", "content_type"), _NOT_AN_EVENT_STREAM_BODIES)
+def test_iter_bytes_raises_bad_gateway_when_a_200_body_is_not_an_event_stream(body: bytes, content_type: str) -> None:
+    decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
+    response_headers: Final = httpx.Headers({"content-type": content_type, "x-amzn-RequestId": "req-empty-1"})
+
+    with pytest.raises(BedrockError) as exc_info:
+        list(decoder.iter_bytes(iter([body]), response_headers=response_headers))
+
+    _assert_not_an_event_stream_error(exc_info.value, body, content_type)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "content_type"), _NOT_AN_EVENT_STREAM_BODIES)
+async def test_aiter_bytes_raises_bad_gateway_when_a_200_body_is_not_an_event_stream(
+    body: bytes, content_type: str
+) -> None:
+    async def _chunks() -> AsyncIterator[bytes]:
+        yield body
+
+    decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
+    response_headers: Final = httpx.Headers({"content-type": content_type, "x-amzn-RequestId": "req-empty-1"})
+
+    with pytest.raises(BedrockError) as exc_info:
+        _ = [chunk async for chunk in decoder.aiter_bytes(_chunks(), response_headers=response_headers)]
+
+    _assert_not_an_event_stream_error(exc_info.value, body, content_type)
+
+
 def test_iter_bytes_raises_when_the_stream_ends_mid_message() -> None:
     decoder: Final = AmazonOpenAICompatibleStreamDecoder(model="moonshot.kimi-k2-thinking", sync_stream=True)
     stream: Final = decoder.iter_bytes(iter([_MOONSHOT_RAW_STREAM, _truncated_frame()]))
@@ -990,7 +1192,6 @@ def test_iter_bytes_raises_when_the_stream_ends_mid_message() -> None:
     _assert_moonshot_stream_content(chunks)
     assert exc_info.value.status_code == 502
     assert f"{len(_truncated_frame())} undecoded bytes after 4 events" in exc_info.value.message
-    assert "first bytes=" not in exc_info.value.message
 
 
 def test_iter_bytes_yields_a_complete_stream_without_raising() -> None:
@@ -1037,6 +1238,7 @@ async def test_async_converse_stream_with_an_empty_200_body_raises_instead_of_an
 
     response: Final = MagicMock(status_code=200, headers=_event_stream_headers())
     response.aiter_bytes = _aiter_bytes
+    response.aclose = AsyncMock()
     client: Final = AsyncHTTPHandler()
     client.post = AsyncMock(return_value=response)
 
@@ -1050,6 +1252,456 @@ async def test_async_converse_stream_with_an_empty_200_body_raises_instead_of_an
         _ = [chunk async for chunk in stream]
 
     _assert_empty_stream_surfaced_as_bad_gateway(exc_info.value)
+
+
+def _assert_converse_stream_text_and_finish_reason(chunks: Sequence[ModelResponseStream]) -> None:
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Streamed reply"
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["stop"]
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.asyncio
+async def test_converse_streaming_completion_yields_text_and_finish_reason(
+    _aws_test_credentials: None,
+    async_mode: bool,
+) -> None:
+    event_stream_body: Final = b"".join(
+        (
+            _converse_event_frame("messageStart", {"role": "assistant"}),
+            _converse_event_frame(
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"text": "Streamed "}},
+            ),
+            _converse_event_frame(
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"text": "reply"}},
+            ),
+            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            _converse_event_frame(
+                "metadata",
+                {
+                    "usage": {"inputTokens": 3, "outputTokens": 2, "totalTokens": 5},
+                    "metrics": {"latencyMs": 1},
+                },
+            ),
+        )
+    )
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/converse-stream")
+        return httpx.Response(200, content=event_stream_body, headers=_event_stream_headers())
+
+    transport: Final = httpx.MockTransport(handle_request)
+    if async_mode:
+        async_client: Final = AsyncHTTPHandler(transport=transport)
+        async_stream: Final = await litellm.acompletion(
+            model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            messages=[{"role": "user", "content": "Say hello"}],
+            stream=True,
+            client=async_client,
+        )
+        async_chunks: Final = tuple([chunk async for chunk in async_stream])
+        _assert_converse_stream_text_and_finish_reason(async_chunks)
+    else:
+        sync_client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+        sync_stream: Final = litellm.completion(
+            model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            messages=[{"role": "user", "content": "Say hello"}],
+            stream=True,
+            client=sync_client,
+        )
+        sync_chunks: Final = tuple(sync_stream)
+        _assert_converse_stream_text_and_finish_reason(sync_chunks)
+
+
+def test_mistral_invoke_stream_yields_text_and_finish_reason(
+    _aws_test_credentials: None,
+) -> None:
+    event_stream_body: Final = b"".join(
+        _bedrock_event_stream_frame(chunk)
+        for chunk in (
+            {"outputs": [{"text": "A court case moves ", "stop_reason": None}]},
+            {"outputs": [{"text": "through the courts.", "stop_reason": "stop"}]},
+        )
+    )
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/invoke-with-response-stream")
+        return httpx.Response(
+            200,
+            content=event_stream_body,
+            headers=_event_stream_headers(),
+        )
+
+    transport: Final = httpx.MockTransport(handle_request)
+    client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+    stream: Final = litellm.completion(
+        model="bedrock/mistral.mixtral-8x7b-instruct-v0:1",
+        messages=[{"role": "user", "content": "Where does a court case go?"}],
+        stream=True,
+        client=client,
+    )
+    chunks: Final = tuple(stream)
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == (
+        "A court case moves through the courts."
+    )
+    assert [chunk.choices[0].finish_reason for chunk in chunks if chunk.choices[0].finish_reason] == ["stop"]
+
+
+def _pixtral_stream_chunk(
+    content: str, stop_reason: str | None = None, usage: Mapping[str, int] | None = None
+) -> Mapping[str, object]:
+    return {
+        "object": "chat.completion.chunk",
+        "model": "pixtral-large-2502",
+        "choices": [
+            {
+                "index": 0,
+                "logprobs": None,
+                "message": {"role": None, "tool_calls": None, "content": content},
+                "stop_reason": stop_reason,
+            }
+        ],
+        "usage": usage,
+        "p": None,
+    }
+
+
+def _stream_mistral_invoke_events(
+    model: str, events: tuple[Mapping[str, object], ...]
+) -> tuple[ModelResponseStream, ...]:
+    event_stream_body: Final = b"".join(_bedrock_event_stream_frame(event) for event in events)
+    transport: Final = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=event_stream_body, headers=_event_stream_headers())
+    )
+    stream: Final = litellm.completion(
+        model=model,
+        messages=[{"role": "user", "content": "Say hi in one word."}],
+        stream=True,
+        stream_options={"include_usage": True},
+        client=HTTPHandler(client=httpx.Client(transport=transport)),
+    )
+    return tuple(stream)
+
+
+_COST_MAP_ONLY_MISTRAL_MODEL: Final = "mistral.mistral-from-the-cost-map-v1:0"
+
+
+@pytest.mark.parametrize(
+    ("model", "events", "expected_text", "expected_finish_reason", "expected_usage"),
+    [
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            (
+                {
+                    "object": "chat.completion",
+                    "model": "mistral-large-2407",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Hi.", "tool_calls": None},
+                            "finish_reason": "stop",
+                            "logprobs": None,
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 19, "completion_tokens": 2},
+                    "amazon-bedrock-invocationMetrics": {"inputTokenCount": 17, "outputTokenCount": 2},
+                },
+            ),
+            "Hi.",
+            "stop",
+            (17, 2, 19),
+            id="large-2407-single-chat-completion-event",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.mistral.pixtral-large-2502-v1:0",
+            (
+                _pixtral_stream_chunk("Bon"),
+                _pixtral_stream_chunk("jour"),
+                _pixtral_stream_chunk(
+                    " !", stop_reason="length", usage={"prompt_tokens": 17, "total_tokens": 81, "completion_tokens": 64}
+                ),
+            ),
+            "Bonjour !",
+            "length",
+            (17, 64, 81),
+            id="pixtral-large-chat-completion-chunks",
+        ),
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "Hi."},
+                            "finish_reason": "length",
+                            "stop_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 81, "completion_tokens": 64},
+                },
+            ),
+            "Hi.",
+            "length",
+            (17, 64, 81),
+            id="finish-reason-wins-over-stop-reason",
+        ),
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": [{"type": "text", "text": "Hi."}]},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 17, "total_tokens": 19, "completion_tokens": 2},
+                },
+            ),
+            "",
+            "stop",
+            (17, 2, 19),
+            id="list-content-keeps-finish-reason-and-usage",
+        ),
+        pytest.param(
+            f"bedrock/invoke/{_COST_MAP_ONLY_MISTRAL_MODEL}",
+            (
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+                },
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"content": "Hey"}, "finish_reason": None}],
+                },
+                {
+                    "object": "chat.completion.chunk",
+                    "id": "chatcmpl-b8f67f24",
+                    "choices": [{"index": 0, "delta": {"content": "!"}, "finish_reason": "stop"}],
+                    "amazon-bedrock-invocationMetrics": {
+                        "inputTokenCount": 9,
+                        "outputTokenCount": 3,
+                        "invocationLatency": 680,
+                        "firstByteLatency": 451,
+                    },
+                },
+            ),
+            "Hey!",
+            "stop",
+            (9, 3, 12),
+            id="delta-chunks-with-invocation-metrics-usage",
+        ),
+    ],
+)
+def test_mistral_chat_completion_invoke_stream_yields_text_finish_reason_and_usage(
+    _aws_test_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    events: tuple[Mapping[str, object], ...],
+    expected_text: str,
+    expected_finish_reason: str,
+    expected_usage: tuple[int, int, int],
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        _COST_MAP_ONLY_MISTRAL_MODEL,
+        {"litellm_provider": "bedrock", "mode": "chat", "bedrock_invoke_takes_openai_chat_body": False},
+    )
+    chunks: Final = _stream_mistral_invoke_events(model, events)
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert "".join(choice.delta.content or "" for choice in choices) == expected_text
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == [expected_finish_reason]
+    usages: Final = tuple(chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None)
+    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [
+        expected_usage
+    ]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(
+            (
+                {
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hi."}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 17, "completion_tokens": 2},
+                },
+            ),
+            id="usage-without-total-tokens",
+        ),
+        pytest.param(
+            (
+                _pixtral_stream_chunk("Hi.", stop_reason="stop"),
+                {"object": "chat.completion.chunk", "choices": []},
+            ),
+            id="trailing-chunk-with-empty-choices",
+        ),
+    ],
+)
+def test_mistral_chat_completion_invoke_stream_keeps_text_when_usage_or_choices_are_malformed(
+    _aws_test_credentials: None, events: tuple[Mapping[str, object], ...]
+) -> None:
+    chunks: Final = _stream_mistral_invoke_events("bedrock/invoke/mistral.mistral-large-2407-v1:0", events)
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+
+    assert "".join(choice.delta.content or "" for choice in choices) == "Hi."
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["stop"]
+
+
+def _mistral_tool_call(call_id: str, city: str, index: int | None) -> Mapping[str, object]:
+    call: Final = {
+        "id": call_id,
+        "type": "function",
+        "function": {"name": "get_weather", "arguments": json.dumps({"city": city})},
+    }
+    return call if index is None else {**call, "index": index}
+
+
+def _mistral_parallel_tool_call_event(
+    model: str, call_ids: tuple[str, str], indexed: bool, usage: tuple[int, int, int]
+) -> Mapping[str, object]:
+    return {
+        "object": "chat.completion.chunk",
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "logprobs": None,
+                "message": {
+                    "role": None,
+                    "content": None,
+                    "tool_calls": [
+                        _mistral_tool_call(call_ids[0], "Paris", 0 if indexed else None),
+                        _mistral_tool_call(call_ids[1], "Tokyo", 1 if indexed else None),
+                    ],
+                    "index": None,
+                    "tool_call_id": None,
+                },
+                "stop_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": usage[2]},
+        "amazon-bedrock-invocationMetrics": {"inputTokenCount": usage[0], "outputTokenCount": usage[1]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "event"),
+    [
+        pytest.param(
+            "bedrock/invoke/mistral.mistral-large-2407-v1:0",
+            _mistral_parallel_tool_call_event("mistral-large-2407", ("MAlCgoJKt", "Kurgp2bVc"), False, (79, 43, 122)),
+            id="large-2407-calls-without-index",
+        ),
+        pytest.param(
+            "bedrock/invoke/us.mistral.pixtral-large-2502-v1:0",
+            _mistral_parallel_tool_call_event("pixtral-large-2502", ("MAlCgoJKt", "Kurgp2bVc"), True, (79, 43, 122)),
+            id="pixtral-large-calls-with-index",
+        ),
+    ],
+)
+def test_mistral_chat_completion_invoke_stream_yields_parallel_tool_calls(
+    _aws_test_credentials: None, model: str, event: Mapping[str, object]
+) -> None:
+    chunks: Final = _stream_mistral_invoke_events(model, (event,))
+    choices: Final = tuple(itertools.chain.from_iterable(chunk.choices for chunk in chunks))
+    tool_calls: Final = tuple(itertools.chain.from_iterable(choice.delta.tool_calls or () for choice in choices))
+
+    assert [(call.index, call.id, call.function.name, json.loads(call.function.arguments)) for call in tool_calls] == [
+        (0, "MAlCgoJKt", "get_weather", {"city": "Paris"}),
+        (1, "Kurgp2bVc", "get_weather", {"city": "Tokyo"}),
+    ]
+    assert [choice.finish_reason for choice in choices if choice.finish_reason] == ["tool_calls"]
+    usages: Final = tuple(chunk.usage for chunk in chunks if getattr(chunk, "usage", None) is not None)
+    assert [(usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) for usage in usages] == [(79, 43, 122)]
+
+
+def test_converse_streaming_tool_call_arguments_are_valid_json(
+    _aws_test_credentials: None,
+) -> None:
+    event_stream_body: Final = b"".join(
+        _converse_event_frame(event_type, body)
+        for event_type, body in (
+            ("messageStart", {"role": "assistant"}),
+            (
+                "contentBlockStart",
+                {
+                    "contentBlockIndex": 0,
+                    "start": {
+                        "toolUse": {
+                            "toolUseId": "toolu_weather",
+                            "name": "get_current_weather",
+                        }
+                    },
+                },
+            ),
+            (
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"toolUse": {"input": '{"location":"Bos'}}},
+            ),
+            (
+                "contentBlockDelta",
+                {"contentBlockIndex": 0, "delta": {"toolUse": {"input": 'ton","unit":"fahrenheit"}'}}},
+            ),
+            ("contentBlockStop", {"contentBlockIndex": 0}),
+            ("messageStop", {"stopReason": "tool_use"}),
+            ("metadata", {"usage": {"inputTokens": 4, "outputTokens": 7}}),
+        )
+    )
+
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/converse-stream")
+        return httpx.Response(
+            200,
+            content=event_stream_body,
+            headers=_event_stream_headers(),
+        )
+
+    transport: Final = httpx.MockTransport(handle_request)
+    client: Final = HTTPHandler(client=httpx.Client(transport=transport))
+    messages: Final = [{"role": "user", "content": "What is the weather in Boston?"}]
+    stream: Final = litellm.completion(
+        model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=messages,
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_current_weather",
+                    "description": "Get the weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "location": {"type": "string"},
+                            "unit": {"type": "string"},
+                        },
+                        "required": ["location", "unit"],
+                    },
+                },
+            }
+        ],
+        stream=True,
+        client=client,
+    )
+    chunks: Final = tuple(stream)
+    assembled: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=messages)
+    assert assembled.choices[0].message.tool_calls[0].function.name == "get_current_weather"
+    assert json.loads(assembled.choices[0].message.tool_calls[0].function.arguments) == {
+        "location": "Boston",
+        "unit": "fahrenheit",
+    }
+    assert assembled.choices[0].finish_reason == "tool_calls"
 
 
 _UPSTREAM_REJECTION: Final = "structured output schema uses unsupported regex negative look-ahead"
@@ -1161,6 +1813,94 @@ def test_iter_bytes_keeps_a_stream_whose_unknown_event_sits_beside_known_frames(
     assert "stop" in finish_reasons
 
 
+_STREAM_FAILURE_BODIES: Final = (
+    pytest.param(
+        _converse_event_frame("internalServerException", {"message": _UPSTREAM_REJECTION}), 500, id="exception-event"
+    ),
+    pytest.param(
+        _typed_event_stream_frame(
+            {
+                ":exception-type": "throttlingException",
+                ":content-type": "application/json",
+                ":message-type": "exception",
+            },
+            json.dumps({"message": _UPSTREAM_REJECTION}).encode(),
+        ),
+        429,
+        id="exception-message",
+    ),
+    pytest.param(_unknown_event_frame(), 502, id="no-known-event"),
+    pytest.param(b"", 502, id="no-events"),
+    pytest.param(_CONVERSE_CONTENT_FRAMES[0] + _truncated_frame(), 502, id="undecoded-tail"),
+)
+
+
+def _stream_headers(request_id: str | None) -> httpx.Headers:
+    request_id_header: Final = {} if request_id is None else {"x-amzn-RequestId": request_id}
+    return httpx.Headers(
+        {"content-type": "application/vnd.amazon.eventstream", "retry-after": "7", **request_id_header}
+    )
+
+
+def _assert_carries_only_the_request_id(error: BedrockError, status: int, request_id: str | None) -> None:
+    assert error.status_code == status
+    assert _get_provider_request_id(error) == request_id
+    if request_id is None:
+        assert error.headers is None
+        return
+    assert dict(error.headers or {}) == {"x-amzn-requestid": request_id}
+    assert dict(error.response.headers) == {"x-amzn-requestid": request_id}
+
+
+@pytest.mark.parametrize("request_id", ("req-stream-1", None))
+@pytest.mark.parametrize(("body", "status"), _STREAM_FAILURE_BODIES)
+def test_iter_bytes_stream_error_carries_only_the_provider_request_id_header(
+    body: bytes, status: int, request_id: str | None
+) -> None:
+    decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
+
+    with pytest.raises(BedrockError) as exc_info:
+        list(decoder.iter_bytes(iter([body]), response_headers=_stream_headers(request_id)))
+
+    _assert_carries_only_the_request_id(exc_info.value, status, request_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "status"), _STREAM_FAILURE_BODIES)
+async def test_aiter_bytes_stream_error_carries_only_the_provider_request_id_header(body: bytes, status: int) -> None:
+    async def _chunks() -> AsyncIterator[bytes]:
+        yield body
+
+    decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
+
+    with pytest.raises(BedrockError) as exc_info:
+        _ = [chunk async for chunk in decoder.aiter_bytes(_chunks(), response_headers=_stream_headers("req-stream-2"))]
+
+    _assert_carries_only_the_request_id(exc_info.value, status, "req-stream-2")
+
+
+@pytest.mark.parametrize("request_id", ("req-\u00fc-1", "req-\udcfc-1"), ids=("latin-1", "surrogate-escaped"))
+def test_iter_bytes_streams_the_served_tier_and_fails_normally_with_a_non_ascii_provider_request_id(
+    request_id: str,
+) -> None:
+    decoder: Final = AWSEventStreamDecoder(model="us.moonshotai.kimi-k3")
+    headers: Final = {
+        "content-type": "application/vnd.amazon.eventstream",
+        "x-amzn-RequestId": request_id,
+        "X-AMZN-BEDROCK-SERVICE-TIER": "flex",
+    }
+
+    chunks: Final = list(decoder.iter_bytes(iter(_CONVERSE_CONTENT_FRAMES), response_headers=headers))
+    with pytest.raises(BedrockError) as exc_info:
+        list(decoder.iter_bytes(iter([_unknown_event_frame()]), response_headers=headers))
+
+    stream_chunks: Final = [chunk for chunk in chunks if isinstance(chunk, ModelResponseStream)]
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in stream_chunks) == "hi"
+    assert {chunk.service_tier for chunk in stream_chunks} == {"flex"}
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.headers is None
+
+
 def _assert_exception_event_surfaced_with_its_modeled_status(error: BaseException, event_type: str) -> None:
     assert not isinstance(error, litellm.BadGatewayError)
     assert getattr(error, "status_code", None) == _modeled_status(event_type)
@@ -1202,6 +1942,7 @@ async def test_async_converse_stream_with_an_exception_event_frame_raises_instea
 
     response: Final = MagicMock(status_code=200, headers=_event_stream_headers())
     response.aiter_bytes = _aiter_bytes
+    response.aclose = AsyncMock()
     client: Final = AsyncHTTPHandler()
     client.post = AsyncMock(return_value=response)
 
@@ -1215,6 +1956,7 @@ async def test_async_converse_stream_with_an_exception_event_frame_raises_instea
         _ = [chunk async for chunk in stream]
 
     _assert_exception_event_surfaced_with_its_modeled_status(exc_info.value, event_type)
+    response.aclose.assert_awaited_once()
 
 
 def test_converse_stream_made_only_of_unknown_events_raises_instead_of_an_empty_turn(
@@ -1359,7 +2101,7 @@ def test_transform_request_mistral(bedrock_transformer):
     """Test request transformation for Mistral"""
     messages = [{"role": "user", "content": "Hello"}]
     result = bedrock_transformer.transform_request(
-        model="mistral.mistral-7b",
+        model="mistral.mistral-7b-instruct-v0:2",
         messages=messages,
         optional_params={"max_tokens": 2048},
         litellm_params={},
@@ -1431,6 +2173,7 @@ def test_filter_headers_for_aws_signature():
 @pytest.mark.parametrize("missing", ["botocore", "unrelated_dependency"])
 def test_invoke_decoder_reports_only_missing_aws_dependency(missing):
     from unittest.mock import patch
+
     from litellm.llms.bedrock.chat.invoke_handler import AWSEventStreamDecoder
 
     failure = ModuleNotFoundError("missing dependency", name=missing)
@@ -1442,3 +2185,479 @@ def test_invoke_decoder_reports_only_missing_aws_dependency(missing):
         assert error.value.__cause__ is failure
     else:
         assert error.value is failure
+
+
+_INVOKE_RISK_SCHEMA: Final = {
+    "type": "object",
+    "properties": {"tier": {"type": "integer"}, "summary": {"type": "string"}},
+    "required": ["tier", "summary"],
+}
+_INVOKE_RISK_OBJECT: Final = {"tier": 2, "summary": "Weekend database migration with a tested rollback"}
+
+
+def _invoke_json_mode_request(tools: Sequence[Mapping[str, object]]) -> str:
+    return json.dumps(
+        {
+            "anthropic_version": "bedrock-2023-05-31",
+            "messages": [{"role": "user", "content": "Assess this change request"}],
+            "tools": list(tools),
+            "tool_choice": {"type": "tool", "name": "json_tool_call"},
+        }
+    )
+
+
+def _invoke_json_tool_events(fragments: Sequence[str]) -> tuple[dict[str, object], ...]:
+    deltas = tuple(
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": fragment}}
+        for fragment in fragments
+    )
+    return (
+        {"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 1, "output_tokens": 0}}},
+        {
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "t1", "name": "json_tool_call", "input": {}},
+        },
+        *deltas,
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 9}},
+    )
+
+
+def _invoke_streamed_json_mode_contents(data: str, fragments: Sequence[str], json_mode: bool = True) -> tuple[str, ...]:
+    decoder = _stream_decoder(
+        "anthropic",
+        model="anthropic.claude-sonnet-4",
+        json_mode=True,
+        sync_stream=True,
+        response_format_schema=response_format_schema_from_request(data, json_mode),
+    )
+    chunks = tuple(decoder._chunk_parser(event) for event in _invoke_json_tool_events(fragments))
+    assert all(not chunk.choices[0].delta.tool_calls for chunk in chunks)
+    return tuple(chunk.choices[0].delta.content or "" for chunk in chunks)
+
+
+def test_invoke_streamed_json_mode_envelope_is_unwrapped_with_the_schema_from_the_request_body():
+    envelope: Final = json.dumps({"tool_name": "json_tool_call", "parameters": _INVOKE_RISK_OBJECT})
+    data: Final = _invoke_json_mode_request([{"name": "json_tool_call", "input_schema": _INVOKE_RISK_SCHEMA}])
+
+    contents = _invoke_streamed_json_mode_contents(data, (envelope[:17], envelope[17:48], envelope[48:]))
+
+    assert json.loads("".join(contents)) == _INVOKE_RISK_OBJECT
+
+
+@pytest.mark.parametrize(
+    ("data", "json_mode"),
+    [
+        pytest.param("not json", True, id="unparseable_body"),
+        pytest.param(json.dumps([1, 2]), True, id="body_is_not_an_object"),
+        pytest.param(
+            _invoke_json_mode_request([{"name": "other_tool", "input_schema": _INVOKE_RISK_SCHEMA}]),
+            True,
+            id="no_json_tool",
+        ),
+        pytest.param(
+            _invoke_json_mode_request([{"name": "json_tool_call", "input_schema": _INVOKE_RISK_SCHEMA}]),
+            False,
+            id="json_mode_off",
+        ),
+    ],
+)
+def test_invoke_stream_keeps_the_wrapper_when_the_request_body_carries_no_json_tool_schema(data: str, json_mode: bool):
+    envelope: Final = json.dumps({"tool_name": "json_tool_call", "parameters": _INVOKE_RISK_OBJECT})
+
+    assert response_format_schema_from_request(data, json_mode) is None
+    contents = _invoke_streamed_json_mode_contents(data, (envelope[:17], envelope[17:]), json_mode)
+
+    assert json.loads("".join(contents)) == {"tool_name": "json_tool_call", "parameters": _INVOKE_RISK_OBJECT}
+
+
+@pytest.mark.asyncio
+async def test_converse_stream_thinking_merges_into_content_with_think_tags() -> None:
+    frames: Final = (
+        _converse_event_frame("messageStart", {"role": "assistant"}),
+        _converse_event_frame(
+            "contentBlockDelta",
+            {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "I am a helpful assistant, "}}},
+        ),
+        _converse_event_frame(
+            "contentBlockDelta",
+            {"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "the user wants to know who I am"}}},
+        ),
+        _converse_event_frame(
+            "contentBlockDelta", {"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "c2lnbmF0dXJl"}}}
+        ),
+        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "Hi I am Anthropic, "}}),
+        _converse_event_frame(
+            "contentBlockDelta", {"contentBlockIndex": 1, "delta": {"text": "I am a helpful assistant"}}
+        ),
+        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 1}),
+        _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+        _converse_event_frame(
+            "metadata",
+            {"usage": {"inputTokens": 12, "outputTokens": 30, "totalTokens": 42}, "metrics": {"latencyMs": 100}},
+        ),
+    )
+    requests: Final[list[httpx.Request]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            content=b"".join(frames),
+            headers={"content-type": "application/vnd.amazon.eventstream"},
+            request=request,
+        )
+
+    response: Final = await litellm.acompletion(
+        model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        messages=[{"role": "user", "content": "Hello who is this?"}],
+        stream=True,
+        max_tokens=1080,
+        thinking={"type": "enabled", "budget_tokens": 1024},
+        merge_reasoning_content_in_choices=True,
+        aws_access_key_id="AKIATHINKINGKEY",
+        aws_secret_access_key="thinking-secret",
+        aws_region_name="us-west-2",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(respond)),
+    )
+    chunks: Final = [chunk async for chunk in response]
+
+    assert requests[0].url.raw_path == b"/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse-stream"
+
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == (
+        "<think>I am a helpful assistant, the user wants to know who I am</think>"
+        "Hi I am Anthropic, I am a helpful assistant"
+    )
+    assert [getattr(chunk.choices[0].delta, "reasoning_content", None) for chunk in chunks] == [None] * len(chunks)
+
+
+NOVA_INVOKE_STREAM_EVENTS: Final = (
+    {"messageStart": {"role": "assistant"}},
+    {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "hi"}}},
+    {"contentBlockStop": {"contentBlockIndex": 0}},
+    {"messageStop": {"stopReason": "end_turn"}},
+    {"metadata": {"usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}, "metrics": {}}},
+)
+
+
+def _nova_invoke(served_tier: str | None) -> httpx.MockTransport:
+    tier_header: Final = {} if served_tier is None else {"X-Amzn-Bedrock-Service-Tier": served_tier}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/invoke-with-response-stream"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/vnd.amazon.eventstream", **tier_header},
+                content=b"".join(_bedrock_event_stream_frame(event) for event in NOVA_INVOKE_STREAM_EVENTS),
+            )
+        return httpx.Response(
+            200,
+            headers=tier_header,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "stopReason": "end_turn",
+                "usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000},
+            },
+        )
+
+    return httpx.MockTransport(reply)
+
+
+async def _nova_invoke_calls(
+    requested_tier: Mapping[str, object], served_tier: str | None
+) -> tuple[litellm.ModelResponse, Sequence[ModelResponseStream], Sequence[ModelResponseStream]]:
+    def completion(stream: bool) -> object:
+        return litellm.completion(
+            model="bedrock/invoke/us.amazon.nova-pro-v1:0",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=stream,
+            client=HTTPHandler(client=httpx.Client(transport=_nova_invoke(served_tier))),
+            aws_access_key_id="fake",
+            aws_secret_access_key="fake",
+            aws_region_name="us-east-1",
+            **requested_tier,
+        )
+
+    async_stream: Final = await litellm.acompletion(
+        model="bedrock/invoke/us.amazon.nova-pro-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=AsyncHTTPHandler(transport=_nova_invoke(served_tier)),
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        **requested_tier,
+    )
+    non_streaming: Final = completion(stream=False)
+    assert isinstance(non_streaming, litellm.ModelResponse)
+    return non_streaming, tuple(completion(stream=True)), tuple([chunk async for chunk in async_stream])
+
+
+@pytest.mark.parametrize(
+    ("requested_tier", "served_tier"),
+    [
+        pytest.param({"serviceTier": {"type": "priority"}}, "flex", id="native"),
+        pytest.param({"service_tier": "priority"}, "flex", id="openai"),
+        pytest.param({"service_tier": "flex"}, "priority", id="openai-served-priority"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_nova_invoke_stream_reports_and_bills_the_tier_bedrock_served_like_a_non_streaming_call(
+    requested_tier: Mapping[str, object], served_tier: str
+) -> None:
+    non_streaming, sync_chunks, async_chunks = await _nova_invoke_calls(requested_tier, served_tier)
+    sync_streamed: Final = litellm.stream_chunk_builder(list(sync_chunks))
+    async_streamed: Final = litellm.stream_chunk_builder(list(async_chunks))
+
+    assert {getattr(chunk, "service_tier", None) for chunk in (*sync_chunks, *async_chunks)} == {served_tier}
+    assert sync_streamed.service_tier == async_streamed.service_tier == non_streaming.service_tier == served_tier
+    assert (
+        litellm.completion_cost(sync_streamed)
+        == litellm.completion_cost(async_streamed)
+        == non_streaming._hidden_params["response_cost"]
+    )
+
+
+@pytest.mark.parametrize(
+    "requested_tier",
+    [
+        pytest.param({"serviceTier": {"type": "priority"}}, id="native"),
+        pytest.param({"service_tier": "priority"}, id="openai"),
+    ],
+)
+@pytest.mark.parametrize("served_tier", [pytest.param(None, id="no-header"), pytest.param("", id="empty-header")])
+@pytest.mark.asyncio
+async def test_a_nova_invoke_stream_without_a_served_tier_reports_no_tier(
+    requested_tier: Mapping[str, object], served_tier: str | None
+) -> None:
+    non_streaming, sync_chunks, async_chunks = await _nova_invoke_calls(requested_tier, served_tier)
+
+    assert {getattr(chunk, "service_tier", None) for chunk in (*sync_chunks, *async_chunks)} == {None}
+    assert getattr(litellm.stream_chunk_builder(list(sync_chunks)), "service_tier", None) is None
+    assert getattr(litellm.stream_chunk_builder(list(async_chunks)), "service_tier", None) is None
+    assert getattr(non_streaming, "service_tier", None) is None
+
+
+def _converse_serving(served_tier: str) -> httpx.MockTransport:
+    usage: Final = {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/converse-stream"):
+            return httpx.Response(
+                200,
+                headers=_event_stream_headers(),
+                content=b"".join(
+                    (
+                        _converse_event_frame("messageStart", {"role": "assistant"}),
+                        _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+                        _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+                        _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+                        _converse_event_frame(
+                            "metadata",
+                            {"usage": usage, "metrics": {"latencyMs": 1}, "serviceTier": {"type": served_tier}},
+                        ),
+                    )
+                ),
+            )
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "stopReason": "end_turn",
+                "usage": usage,
+                "metrics": {"latencyMs": 1},
+                "serviceTier": {"type": served_tier},
+            },
+        )
+
+    return httpx.MockTransport(reply)
+
+
+class _LoggedCost(TypedDict):
+    call_type: ReadOnly[str]
+    response_cost: ReadOnly[float]
+
+
+class _AsyncStreamCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged_cost: Final = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        logged: Final = TypeAdapter(_LoggedCost).validate_python(kwargs["standard_logging_object"])
+        if logged["call_type"] == "acompletion" and not self.logged_cost.done():
+            self.logged_cost.set_result(logged["response_cost"])
+
+
+def _tiers_after_the_finish_chunk(chunks: Sequence[ModelResponseStream]) -> tuple[object, ...]:
+    finish_index: Final = next(
+        index for index, chunk in enumerate(chunks) if chunk.choices and chunk.choices[0].finish_reason
+    )
+    return tuple(getattr(chunk, "service_tier", None) for chunk in chunks[finish_index + 1 :])
+
+
+@pytest.mark.parametrize(
+    ("usage_option", "usage_chunks"),
+    [
+        pytest.param({}, 0, id="no-stream-usage"),
+        pytest.param({"stream_options": {"include_usage": True}}, 1, id="include-usage"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("requested_tier", "served_tier"),
+    [
+        pytest.param({"extra_body": {"serviceTier": {"type": "priority"}}}, "priority", id="extra-body"),
+        pytest.param({"service_tier": "flex"}, "priority", id="openai-served-priority"),
+        pytest.param({"serviceTier": {"type": "priority"}}, "default", id="native-served-default"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_converse_stream_bills_the_tier_its_metadata_event_names_without_sending_an_extra_chunk(
+    _aws_test_credentials: None,
+    monkeypatch: pytest.MonkeyPatch,
+    requested_tier: Mapping[str, object],
+    served_tier: str,
+    usage_option: Mapping[str, object],
+    usage_chunks: int,
+) -> None:
+    model: Final = "bedrock/converse/mistral.mistral-large-3-675b-instruct"
+    messages: Final = [{"role": "user", "content": "hi"}]
+    non_streaming: Final = litellm.completion(
+        model=model,
+        messages=messages,
+        client=HTTPHandler(client=httpx.Client(transport=_converse_serving(served_tier))),
+        **requested_tier,
+    )
+    sync_chunks: Final = tuple(
+        litellm.completion(
+            model=model,
+            messages=messages,
+            stream=True,
+            client=HTTPHandler(client=httpx.Client(transport=_converse_serving(served_tier))),
+            **requested_tier,
+            **usage_option,
+        )
+    )
+    recorder: Final = _AsyncStreamCostRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    async_stream: Final = await litellm.acompletion(
+        model=model,
+        messages=messages,
+        stream=True,
+        client=AsyncHTTPHandler(transport=_converse_serving(served_tier)),
+        **requested_tier,
+        **usage_option,
+    )
+    async_chunks: Final = tuple([chunk async for chunk in async_stream])
+    logged_cost: Final = await asyncio.wait_for(recorder.logged_cost, timeout=10)
+
+    assert isinstance(non_streaming, litellm.ModelResponse)
+    assert non_streaming.service_tier == served_tier
+    assert logged_cost == non_streaming._hidden_params["response_cost"]
+    assert (
+        _tiers_after_the_finish_chunk(sync_chunks)
+        == _tiers_after_the_finish_chunk(async_chunks)
+        == (served_tier,) * usage_chunks
+    )
+
+
+@pytest.mark.asyncio
+async def test_aws_event_stream_decoder_aiter_bytes_closes_its_source_on_aclose() -> None:
+    source_closed: Final = asyncio.Event()
+
+    async def _byte_source() -> AsyncIterator[bytes]:
+        try:
+            yield _bedrock_event_stream_frame({"type": "message_start", "message": {"id": "msg_1"}})
+            for _ in range(20):
+                yield _bedrock_event_stream_frame({"type": "ping"})
+        finally:
+            source_closed.set()
+
+    source: Final = _byte_source()
+    stream: Final = AWSEventStreamDecoder(model="us.anthropic.claude-sonnet-4-6").aiter_bytes(source)
+    await anext(stream)
+    await aclose_if_supported(stream)
+    assert source_closed.is_set()
+
+
+class _LoggedCall(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Future[Mapping[str, object]]] = asyncio.get_running_loop().create_future()
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        if not self.logged.done():
+            self.logged.set_result(kwargs)
+
+
+@pytest.mark.parametrize(
+    ("deployment", "served_url"),
+    [
+        pytest.param(
+            {
+                "model": "bedrock/minimax.minimax-m2.5",
+                "api_base": "https://bedrock-runtime.eu-west-2.amazonaws.com",
+                "aws_region_name": "us-east-1",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/minimax\.minimax-m2\.5/converse-stream",
+            id="aws-host-over-aws-region-name",
+        ),
+        pytest.param(
+            {
+                "model": "bedrock/converse/us-east-1/minimax.minimax-m2.5",
+                "model_id": "arn:aws:bedrock:eu-west-2:123456789012:application-inference-profile/abc123",
+            },
+            r"https://bedrock-runtime\.eu-west-2\.amazonaws\.com/model/arn[^/]+/converse-stream",
+            id="model-id-arn-region-over-the-model-path-region",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_streamed_converse_call_is_priced_for_the_region_that_served_it(
+    deployment: Mapping[str, str], served_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("AWS_BEDROCK_RUNTIME_ENDPOINT", raising=False)
+    monkeypatch.delenv("AWS_REGION_NAME", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    callback: Final = _LoggedCall()
+    monkeypatch.setattr(litellm, "callbacks", [callback])
+    served: Final[list[str]] = []
+    events: Final = b"".join(
+        (
+            _converse_event_frame("messageStart", {"role": "assistant"}),
+            _converse_event_frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": "hi"}}),
+            _converse_event_frame("contentBlockStop", {"contentBlockIndex": 0}),
+            _converse_event_frame("messageStop", {"stopReason": "end_turn"}),
+            _converse_event_frame(
+                "metadata", {"usage": {"inputTokens": 1000, "outputTokens": 1000, "totalTokens": 2000}, "metrics": {}}
+            ),
+        )
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        served.append(str(request.url))
+        return httpx.Response(200, content=events, headers=_event_stream_headers())
+
+    stream: Final = await litellm.acompletion(
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        **deployment,
+    )
+    text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+    logged: Final = await asyncio.wait_for(callback.logged, timeout=10)
+    price: Final = litellm.model_cost["bedrock/eu-west-2/minimax.minimax-m2.5"]
+
+    assert text == "hi"
+    assert [url for url in served if re.fullmatch(served_url, url)] == served
+    assert logged["response_cost"] == pytest.approx(
+        1000 * (price["input_cost_per_token"] + price["output_cost_per_token"])
+    )

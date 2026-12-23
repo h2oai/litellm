@@ -10,13 +10,15 @@ becomes an outcome, never a second failure.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator
 from typing import Final, Literal, NamedTuple, NoReturn, TypeAlias
+from urllib.request import parse_http_list, parse_keqv_list
 
 import httpx
 import httpx2
 from mcp.types import Tool as MCPTool
-from pydantic import ConfigDict
+from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import assert_never
 
 from litellm.proxy._experimental.mcp_server.exceptions import (
@@ -24,6 +26,8 @@ from litellm.proxy._experimental.mcp_server.exceptions import (
     MCPUpstreamAuthError,
 )
 from litellm.proxy._experimental.mcp_server.faults.traversal import iter_exception_tree
+from litellm.proxy._experimental.mcp_server.outbound_credentials.httpx_auth import PER_USER_OAUTH_RECOVERY_EXTENSION
+from litellm.proxy._experimental.mcp_server.outbound_credentials.types import CredError
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -86,6 +90,16 @@ def _find_upstream_response(exc: BaseException) -> httpx.Response | httpx2.Respo
     return next(_iter_upstream_responses(exc), None)
 
 
+def _per_user_oauth_recovery_error(exc: BaseException) -> CredError | None:
+    for current in iter_exception_tree(exc):
+        response = getattr(current, "response", None)
+        if isinstance(response, (httpx.Response, httpx2.Response)):
+            recovery_error = response.extensions.get(PER_USER_OAUTH_RECOVERY_EXTENSION)
+            if isinstance(recovery_error, CredError):
+                return recovery_error
+    return None
+
+
 def upstream_auth_challenge(exc: BaseException) -> tuple[int, str | None] | None:
     """The first upstream 401/403 in deliberate order and its ``WWW-Authenticate`` challenge, both
     read from the SAME response, so the status that picks the carrier channel and the challenge that
@@ -96,6 +110,29 @@ def upstream_auth_challenge(exc: BaseException) -> tuple[int, str | None] | None
         if response.status_code in (401, 403):
             return response.status_code, response.headers.get("www-authenticate")
     return None
+
+
+def upstream_insufficient_scope(exc: BaseException) -> str | None:
+    auth: Final = upstream_auth_challenge(exc)
+    if auth is None or auth[0] != 403 or not auth[1]:
+        return None
+    scheme, _, parameters = auth[1].partition(" ")
+    if scheme.lower() != "bearer":
+        return None
+    fields: Final = parse_http_list(parameters)
+    if any("=" not in field or not field.split("=", 1)[1] for field in fields):
+        return None
+    keys: Final = tuple(field.split("=", 1)[0].strip().lower() for field in fields)
+    if len(set(keys)) != len(keys) or any(re.fullmatch(r"[!#$%&'*+.^_`|~0-9a-z-]+", key) is None for key in keys):
+        return None
+    parsed: Final = TypeAdapter(dict[str, str]).validate_python(parse_keqv_list(fields))
+    values: Final = {key: value for key, value in zip(keys, parsed.values())}
+    if values.get("error") != "insufficient_scope":
+        return None
+    scope: Final = values.get("scope", "")
+    if scope and re.fullmatch(r"[!#-\[\]-~]+(?: [!#-\[\]-~]+)*", scope) is None:
+        return None
+    return scope
 
 
 def raise_classified_list_failure(
@@ -109,13 +146,19 @@ def raise_classified_list_failure(
     a classified fault. Every fetch site delegates here so the two channels cannot drift apart per
     call site. ``suppress_challenge`` is for dcr_bridge servers, whose upstream challenge points
     clients at the wrong protected-resource metadata and must never relay."""
+    recovery_error: Final = _per_user_oauth_recovery_error(exc)
     auth: Final = upstream_auth_challenge(exc)
+    if recovery_error is not None and recovery_error.tag != "unauthorized":
+        fault: Final = "unreachable" if recovery_error.tag == "upstream_unavailable" else "internal"
+        raise MCPServerListError(ServerListFault(tag=fault), server_name) from exc
     if auth is not None:
         status_code, challenge = auth
+        is_managed_reauth: Final = recovery_error is not None and recovery_error.tag == "unauthorized"
         raise MCPUpstreamAuthError(
             status_code=status_code,
-            www_authenticate=None if suppress_challenge else challenge,
+            www_authenticate=None if (suppress_challenge or is_managed_reauth) else challenge,
             server_name=server_name,
+            managed_reauth=is_managed_reauth,
         ) from exc
     raise MCPServerListError(classify_list_exception(exc), server_name) from exc
 

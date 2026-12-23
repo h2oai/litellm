@@ -1,19 +1,20 @@
-"""
-Integration tests for Volcengine embedding following LiteLLM testing patterns
-Based on the BaseLLMEmbeddingTest framework
-"""
+"""Tests for Volcengine embedding."""
 
+from typing import Final
 from unittest.mock import MagicMock, patch
+
+import httpx
 import pytest
+import respx
 
 # Add parent directory to path for imports
 
-from tests.llm_translation.base_embedding_unit_tests import BaseLLMEmbeddingTest
 import litellm
 from litellm.types.utils import EmbeddingResponse
+from litellm.llms.volcengine.embedding.transformation import VolcEngineEmbeddingConfig
 
 
-class TestVolcEngineEmbedding(BaseLLMEmbeddingTest):
+class TestVolcEngineEmbedding:
     """Test Volcengine embedding integration following LiteLLM patterns"""
 
     def get_custom_llm_provider(self) -> litellm.LlmProviders:
@@ -261,3 +262,48 @@ def test_volcengine_embedding_with_multiple_inputs():
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.parametrize(
+    "api_base",
+    [
+        "https://gateway.example.com/ark",
+        "https://gateway.example.com/ark/",
+        "https://gateway.example.com/ark/api/v3",
+        "https://gateway.example.com/ark/api/v3/",
+    ],
+)
+def test_get_complete_url_ignores_a_trailing_slash_on_api_base(api_base: str) -> None:
+    assert (
+        VolcEngineEmbeddingConfig().get_complete_url(
+            api_base=api_base, api_key=None, model="doubao-embedding", optional_params={}, litellm_params={}
+        )
+        == "https://gateway.example.com/ark/api/v3/embeddings"
+    )
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_volcengine_embedding_returns_the_provider_vectors_model_and_usage(respx_mock: respx.MockRouter) -> None:
+    respx_mock.post("https://gateway.example.com/ark/api/v3/embeddings").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "emb-1",
+                "object": "list",
+                "model": "doubao-embedding-text-240715",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 4, "total_tokens": 4},
+            },
+        )
+    )
+
+    response: Final = litellm.embedding(
+        model="volcengine/doubao-embedding-text",
+        input=["hello"],
+        api_base="https://gateway.example.com/ark",
+        api_key="volcengine-test-key",
+    )
+
+    assert response.model == "doubao-embedding-text-240715"
+    assert response.data[0]["embedding"] == [0.1, 0.2]
+    assert response.usage.prompt_tokens == 4

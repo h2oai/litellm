@@ -1,14 +1,27 @@
 import base64
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from functools import reduce
-from typing import Any, Final, Optional, TypeVar, Union, cast, get_type_hints, overload
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import cache, reduce
+from typing import (
+    Any,
+    Final,
+    Optional,
+    Protocol,
+    TypeVar,
+    Union,
+    cast,
+    get_type_hints,
+    overload,
+    runtime_checkable,
+)
 
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from typing_extensions import TypeIs  # noqa: TID251  # narrows untyped wire payloads without a runtime conversion
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.core_helpers import allowed_openai_param_names, as_str_mapping
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value, is_nested_path
 from litellm.llms.base_llm.responses.transformation import BaseResponsesAPIConfig
 from litellm.types.llms.openai import (
@@ -41,6 +54,143 @@ def _output_token_detail(details: object, field: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+_TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS: Final = (
+    ("input_tokens_details", "input_token_details"),
+    ("output_tokens_details", "output_token_details"),
+)
+_TOKEN_COUNT: Final = TypeAdapter(int)
+
+
+def _without_null_counts(details: object) -> object:
+    fields: Final = as_str_mapping(details)
+    return details if fields is None else {key: value for key, value in fields.items() if value is not None}
+
+
+def _token_details(usage: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        field: _without_null_counts(usage.get(alias) if usage.get(field) is None and alias in usage else usage[field])
+        for field, alias in _TOKEN_DETAILS_FIELDS_BY_REALTIME_ALIAS
+        if field in usage or alias in usage
+    }
+
+
+def _token_count(value: object) -> int | None:
+    try:
+        return _TOKEN_COUNT.validate_python(value)
+    except ValidationError:
+        return None
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownCounts:
+    input_tokens: int | None
+    output_tokens: int | None
+    total_tokens: int | None
+
+    @property
+    def need_estimate(self) -> bool:
+        return self.input_tokens is None or self.output_tokens is None
+
+
+def _valid_total(total: int | None, reported_input: int | None, reported_output: int | None) -> int | None:
+    if total is None or any(count is not None and count > total for count in (reported_input, reported_output)):
+        return None
+    return total
+
+
+def _reported_or_derived(reported: int | None, total: int | None, other: int | None) -> int | None:
+    if reported is not None:
+        return reported
+    if total is None or other is None:
+        return None
+    return total - other
+
+
+def _known_counts(usage: Mapping[str, object]) -> _KnownCounts:
+    reported_input: Final = _token_count(usage.get("input_tokens"))
+    reported_output: Final = _token_count(usage.get("output_tokens"))
+    total: Final = _valid_total(_token_count(usage.get("total_tokens")), reported_input, reported_output)
+    return _KnownCounts(
+        _reported_or_derived(reported_input, total, reported_output),
+        _reported_or_derived(reported_output, total, reported_input),
+        total,
+    )
+
+
+def _reasoning_tokens(usage: Mapping[str, object]) -> int:
+    details: Final = as_str_mapping(_token_details(usage).get("output_tokens_details"))
+    reasoning: Final = None if details is None else _token_count(details.get("reasoning_tokens"))
+    return reasoning or 0
+
+
+def _split_total(total: int, estimated_input: int, estimated_output: int) -> Mapping[str, int]:
+    estimated_total: Final = estimated_input + estimated_output
+    input_tokens: Final = 0 if estimated_total == 0 else round(total * estimated_input / estimated_total)
+    return {"input_tokens": input_tokens, "output_tokens": total - input_tokens, "total_tokens": total}
+
+
+def _filled_counts(
+    known: _KnownCounts, estimated: Callable[[], ResponseAPIUsage], reasoning_tokens: int
+) -> Mapping[str, int]:
+    if known.input_tokens is None and known.output_tokens is None and known.total_tokens is not None:
+        return _split_total(known.total_tokens, estimated().input_tokens, estimated().output_tokens + reasoning_tokens)
+    input_tokens: Final = estimated().input_tokens if known.input_tokens is None else known.input_tokens
+    output_tokens: Final = (
+        estimated().output_tokens + reasoning_tokens if known.output_tokens is None else known.output_tokens
+    )
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": input_tokens + output_tokens if known.total_tokens is None else known.total_tokens,
+    }
+
+
+def _usage_or_error(usage: Mapping[str, object]) -> ResponseAPIUsage | ValidationError:
+    try:
+        return ResponseAPIUsage.model_validate(usage)
+    except ValidationError as error:
+        return error
+
+
+def _without_path(fields: Mapping[str, object], path: tuple[int | str, ...]) -> Mapping[str, object]:
+    match path:
+        case (str() as key, str() as inner, *rest) if inner in (nested := as_str_mapping(fields.get(key)) or {}):
+            return {**fields, key: _without_path(nested, (inner, *rest))}
+        case _:
+            return {name: value for name, value in fields.items() if (name,) != path[:1]}
+
+
+def _usage_keeping_valid_fields(usage: Mapping[str, object], counts: Mapping[str, int]) -> ResponseAPIUsage:
+    validated: Final = _usage_or_error(usage)
+    if isinstance(validated, ResponseAPIUsage):
+        return validated
+    kept: Final = _usage_or_error(reduce(_without_path, (error["loc"] for error in validated.errors()), usage))
+    return kept if isinstance(kept, ResponseAPIUsage) else ResponseAPIUsage.model_validate(counts)
+
+
+def responses_api_response_keeping_valid_fields(fields: Mapping[str, object]) -> ResponsesAPIResponse:
+    try:
+        return ResponsesAPIResponse.model_validate(fields)
+    except ValidationError as error:
+        invalid: Final = frozenset(str(detail["loc"][0]) for detail in error.errors())
+    try:
+        valid_part: Final = ResponsesAPIResponse.model_validate(
+            {key: value for key, value in fields.items() if key not in invalid}
+        )
+    except ValidationError:
+        return ResponsesAPIResponse.model_construct(None, **fields)
+    return valid_part.model_copy(update={key: value for key, value in fields.items() if key in invalid})
+
+
+def responses_api_response_typed_where_valid(response: ResponsesAPIResponse) -> ResponsesAPIResponse:
+    return response.model_copy(update=dict(responses_api_response_keeping_valid_fields(dict(response))))
+
+
+@runtime_checkable
+class FillsMissingUsageCounts(Protocol):
+    def usage_with_missing_counts_filled(self, usage: object) -> ResponseAPIUsage | None: ...
+
+
 def _is_object_sequence(value: object) -> TypeIs[Sequence[object]]:  # guard-ok: a list is a Sequence of anything
     return isinstance(value, list)
 
@@ -60,6 +210,20 @@ def normalize_responses_api_stream_options(
     if not isinstance(include_obfuscation, bool):
         return None
     return ResponsesAPIStreamOptions(include_obfuscation=include_obfuscation)
+
+
+def _provider_mapped_params(
+    config: BaseResponsesAPIConfig,
+    params: ResponsesAPIOptionalRequestParams,
+    model: str,
+    drop_params: bool,
+    allowed_openai_params: Collection[str],
+) -> Mapping[str, object]:
+    from litellm.llms.openai_like.dynamic_config import MapsAllowedResponsesParams
+
+    if isinstance(config, MapsAllowedResponsesParams):
+        return config.map_openai_params_allowing(params, model, drop_params, allowed_openai_params)
+    return config.map_openai_params(response_api_optional_params=params, model=model, drop_params=drop_params)
 
 
 def _is_chat_text_part(part: object) -> bool:
@@ -200,7 +364,7 @@ class ResponsesAPIRequestUtils:
         model: str,
         responses_api_provider_config: BaseResponsesAPIConfig,
         response_api_optional_params: ResponsesAPIOptionalRequestParams,
-        allowed_openai_params: list[str] | None = None,
+        allowed_openai_params: Sequence[str] | None = None,
         drop_params: bool | None = None,
     ) -> dict:
         """
@@ -225,7 +389,7 @@ class ResponsesAPIRequestUtils:
         non_default_params: Final = cast(dict, response_api_optional_params)
         # Check for unsupported parameters
         ResponsesAPIRequestUtils._check_valid_arg(
-            supported_params=supported_params + (allowed_openai_params or []),
+            supported_params=[*supported_params, *allowed_openai_param_names(allowed_openai_params)],
             non_default_params=non_default_params,
             drop_params=should_drop_params,
             custom_llm_provider=responses_api_provider_config.custom_llm_provider,
@@ -234,10 +398,12 @@ class ResponsesAPIRequestUtils:
 
         # Map parameters to provider-specific format
         mapped_params: Final[dict[str, object]] = TypeAdapter(dict[str, object]).validate_python(
-            responses_api_provider_config.map_openai_params(
-                response_api_optional_params=response_api_optional_params,
-                model=model,
-                drop_params=should_drop_params,
+            _provider_mapped_params(
+                responses_api_provider_config,
+                response_api_optional_params,
+                model,
+                should_drop_params,
+                allowed_openai_param_names(allowed_openai_params),
             ),
             strict=True,
         )
@@ -252,7 +418,7 @@ class ResponsesAPIRequestUtils:
         return apply_openai_param_overrides(
             optional_params=params_with_normalized_stream_options,
             non_default_params=non_default_params,
-            allowed_openai_params=allowed_openai_params or [],
+            allowed_openai_params=allowed_openai_params,
         )
 
     @staticmethod
@@ -315,7 +481,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: ResponsesAPIResponse,
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
     ) -> ResponsesAPIResponse: 
         ...
 
@@ -324,7 +490,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: dict[str, object],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, object] | None = None,
+        litellm_metadata: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         ...
 
@@ -334,7 +500,7 @@ class ResponsesAPIRequestUtils:
     def update_responses_api_response_id_with_model_id(
         responses_api_response: ResponsesAPIResponse | dict[str, Any],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, Any] | None = None,
+        litellm_metadata: Mapping[str, Any] | None = None,
     ) -> ResponsesAPIResponse | dict[str, object]:
         """Update the responses_api_response_id with model_id and custom_llm_provider.
 
@@ -1026,7 +1192,7 @@ class ResponsesAPIRequestUtils:
     def _update_container_ids_in_response(
         responses_api_response: ResponsesAPIResponse | dict[str, Any],
         custom_llm_provider: str | None,
-        litellm_metadata: dict[str, Any] | None = None,
+        litellm_metadata: Mapping[str, Any] | None = None,
     ) -> ResponsesAPIResponse | dict[str, object]:
         """Encode container IDs in the response output with provider/model info.
 
@@ -1166,6 +1332,33 @@ class ResponsesAPIRequestUtils:
         )
 
 
+_CHAT_COMPLETION_ID_PREFIX: Final = "chatcmpl-"
+
+
+def answered_by_the_chat_bridge(response_id: object) -> bool:
+    return isinstance(
+        response_id, str
+    ) and ResponsesAPIRequestUtils.decode_previous_response_id_to_original_previous_response_id(response_id).startswith(
+        _CHAT_COMPLETION_ID_PREFIX
+    )
+
+
+_RESPONSES_API_ID_PREFIX: Final = "resp_"
+
+
+def held_by_a_provider(response_id: str) -> bool:
+    from litellm.utils import ProviderConfigManager
+
+    decoded: Final = ResponsesAPIRequestUtils.decode_responses_api_response_id(response_id)
+    original: Final = decoded.get("response_id", response_id)
+    provider: Final = decoded.get("custom_llm_provider")
+    return original.startswith(_RESPONSES_API_ID_PREFIX) or (
+        provider is not None
+        and not original.startswith(_CHAT_COMPLETION_ID_PREFIX)
+        and ProviderConfigManager.get_provider_responses_api_config(provider=provider) is not None
+    )
+
+
 class ResponseAPILoggingUtils:
     @staticmethod
     def is_response_api_usage(usage: Mapping[str, object] | ResponseAPIUsage) -> bool:
@@ -1177,6 +1370,23 @@ class ResponseAPILoggingUtils:
         return False
 
     _is_response_api_usage = is_response_api_usage
+
+    @staticmethod
+    def usage_counts_need_estimate(usage: object) -> bool:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return False
+        return _known_counts(fields).need_estimate
+
+    @staticmethod
+    def usage_with_missing_counts_filled(
+        usage: object, estimate: Callable[[], ResponseAPIUsage]
+    ) -> ResponseAPIUsage | None:
+        fields: Final = as_str_mapping(usage)
+        if fields is None or not ResponseAPILoggingUtils.is_response_api_usage(fields):
+            return None
+        counts: Final = _filled_counts(_known_counts(fields), cache(estimate), _reasoning_tokens(fields))
+        return _usage_keeping_valid_fields({**fields, **_token_details(fields), **counts}, counts)
 
     @staticmethod
     def transform_response_api_usage_to_chat_usage(
