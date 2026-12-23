@@ -17,7 +17,6 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 import { useAgents } from "@/app/(dashboard)/hooks/agents/useAgents";
-import { useCustomers } from "@/app/(dashboard)/hooks/customers/useCustomers";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
 import useIsOrgAdmin from "@/app/(dashboard)/hooks/useIsOrgAdmin";
 import { useCurrentUser } from "@/app/(dashboard)/hooks/users/useCurrentUser";
@@ -28,9 +27,17 @@ import CloudZeroExportModal from "@/components/cloudzero_export_modal";
 import UserDropdown from "@/components/common_components/UserDropdown";
 import EntityUsageExportModal from "@/components/EntityUsageExport";
 import KeyActivityPanel from "@/components/UsagePage/components/KeyActivityPanel";
+import TopUsersView from "@/components/UsagePage/components/TopUsersView";
+import UserActivityPanel from "@/components/UsagePage/components/UserActivityPanel";
 import { filterModelActivity } from "@/components/UsagePage/modelActivityFilter";
 import { Team } from "@/components/key_team_helpers/key_list";
-import { gatewayDailyActivityCall, Organization, tagListCall } from "@/components/networking";
+import {
+  gatewayDailyActivityCall,
+  Organization,
+  requestErrorActivityCall,
+  tagListCall,
+  userDailyActivityUserPageCall,
+} from "@/components/networking";
 import AdvancedDatePicker from "@/components/shared/advanced_date_picker";
 import { Tag } from "@/components/tag_management/types";
 import UserAgentActivity from "@/components/user_agent_activity";
@@ -51,6 +58,8 @@ import {
   type FetchedGatewayActivity,
   type GatewayActivity,
 } from "./gatewayActivity";
+import ErrorsTab from "./errors/ErrorsTab";
+import type { RequestErrorActivity } from "./errors/errorsData";
 import EndpointUsage from "./EndpointUsage/EndpointUsage";
 import EntityUsage, { EntityList } from "./EntityUsage/EntityUsage";
 import ModelViewToggle, { ModelViewType } from "./ModelViewToggle";
@@ -86,9 +95,6 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
   });
 
   const [fetchedTags, setFetchedTags] = useState<FetchedForRange<EntityList[]> | null>(null);
-  // No [] default: an unresolved query must stay undefined so the customer
-  // filter reads as loading rather than as a range with no customers.
-  const { data: customers } = useCustomers();
   const { data: agentsResponse } = useAgents();
   const { data: currentUser } = useCurrentUser();
   const isAdmin = all_admin_roles.includes(userRole || "");
@@ -230,6 +236,27 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
 
   const gatewayActivity = selectGatewayActivity(isAdmin, gatewayActivityData, currentGatewayRangeKey);
 
+  const [requestErrorData, setRequestErrorData] = useState<FetchedForRange<RequestErrorActivity | null> | null>(null);
+  const requestErrorFetchIdRef = useRef(0);
+  useEffect(() => {
+    if (!isAdmin || !gatewayRequest) return;
+    const fetchId = ++requestErrorFetchIdRef.current;
+    requestErrorActivityCall(gatewayRequest.accessToken, gatewayRequest.startTime, gatewayRequest.endTime)
+      .then((data) => {
+        if (requestErrorFetchIdRef.current !== fetchId) return;
+        setRequestErrorData({ rangeKey: currentGatewayRangeKey, value: data as RequestErrorActivity });
+      })
+      .catch(() => {
+        if (requestErrorFetchIdRef.current !== fetchId) return;
+        setRequestErrorData({ rangeKey: currentGatewayRangeKey, value: null });
+      });
+  }, [isAdmin, gatewayRequest, currentGatewayRangeKey]);
+  const requestErrorsForRange = isAdmin ? requestErrorData : null;
+  const requestErrorsFailed =
+    requestErrorsForRange?.rangeKey === currentGatewayRangeKey && requestErrorsForRange.value === null;
+  const requestErrorActivity =
+    requestErrorsForRange?.rangeKey === currentGatewayRangeKey ? requestErrorsForRange.value : null;
+
   const userSpendData = useMemo(
     () => ({
       results: toDailyData(aggregatedRaw),
@@ -304,6 +331,16 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
     },
     [dailyActivityRequest],
   );
+  const fetchUserPage = useCallback(
+    (offset: number, limit: number) => {
+      if (dailyActivityRequest === null) {
+        const emptyPage = { users: [], total_users: 0, offset, limit };
+        return Promise.resolve(emptyPage);
+      }
+      return userDailyActivityUserPageCall(dailyActivityRequest, offset, limit);
+    },
+    [dailyActivityRequest],
+  );
   const fetchKeyDetail = useCallback(
     (apiKey: string) =>
       dailyActivityRequest === null
@@ -358,12 +395,20 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
                     <TabsTrigger value="keys" className="flex-none px-3">
                       Key Activity
                     </TabsTrigger>
+                    <TabsTrigger value="users" className="flex-none px-3">
+                      User Activity
+                    </TabsTrigger>
                     <TabsTrigger value="mcp" className="flex-none px-3">
                       MCP Server Activity
                     </TabsTrigger>
                     <TabsTrigger value="endpoints" className="flex-none px-3">
                       Endpoint Activity
                     </TabsTrigger>
+                    {isAdmin && (
+                      <TabsTrigger value="errors" className="flex-none px-3">
+                        Errors
+                      </TabsTrigger>
+                    )}
                   </TabsList>
                   <div className="flex items-center gap-2">
                     <Button variant="outline" size="sm" onClick={() => setIsAiChatOpen(true)}>
@@ -391,6 +436,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
                         setTopKeysLimit={setTopKeysLimit}
                       />
                     }
+                    topUsers={<TopUsersView fetchUserPage={fetchUserPage} />}
                     gatewayByEndpoint={
                       gatewayActivity && gatewayActivity.by_route.length > 0 ? (
                         <Panel
@@ -481,12 +527,25 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
                     searchKeys={searchKeys}
                   />
                 </TabsContent>
+                <TabsContent value="users" keepMounted>
+                  <UserActivityPanel fetchUserPage={fetchUserPage} />
+                </TabsContent>
                 <TabsContent value="mcp" keepMounted>
                   <ActivityMetrics modelMetrics={mcpServerMetrics} />
                 </TabsContent>
                 <TabsContent value="endpoints" keepMounted>
                   <EndpointUsage userSpendData={userSpendData} />
                 </TabsContent>
+                {isAdmin && (
+                  <TabsContent value="errors">
+                    <ErrorsTab
+                      activity={requestErrorActivity}
+                      loading={requestErrorActivity === null && !requestErrorsFailed}
+                      failed={requestErrorsFailed}
+                      userScoped={effectiveUserId !== null}
+                    />
+                  </TabsContent>
+                )}
               </Tabs>
             </>
           )}
@@ -535,12 +594,7 @@ const UsagePage: React.FC<UsagePageProps> = ({ teams, organizations }) => {
               entityType="customer"
               userID={userID}
               userRole={userRole}
-              entityList={
-                customers?.map((customer) => ({
-                  label: customer.alias || customer.user_id,
-                  value: customer.user_id,
-                })) || null
-              }
+              entityList={null}
               premiumUser={premiumUser}
               dateValue={dateValue}
             />

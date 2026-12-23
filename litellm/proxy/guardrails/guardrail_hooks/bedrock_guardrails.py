@@ -18,9 +18,9 @@ import sys
 import time
 from collections.abc import AsyncGenerator, Mapping, Sequence
 from datetime import datetime, timezone
-from itertools import accumulate, groupby
+from itertools import accumulate, chain, groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, Optional, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, NamedTuple, Optional, Protocol, cast
 
 import httpx
 from fastapi import HTTPException
@@ -44,9 +44,14 @@ from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import (
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.utils import (
     effective_scan_only_tool_results_for_guardrail,
+    effective_skip_system_message_for_guardrail,
+    effective_skip_tool_message_for_guardrail,
+    scoped_structured_message_indices,
 )
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM, bedrock_bearer_token, run_aws_signing
+from litellm.llms.bedrock.guardrail_attachments import find_request_attachments
 from litellm.llms.custom_httpx.http_handler import (
+    AsyncHTTPHandler,
     get_async_httpx_client,
     httpxSpecialProvider,
 )
@@ -76,6 +81,8 @@ from litellm.types.proxy.guardrails.guardrail_hooks.bedrock_guardrails import (
     BedrockGuardrailQualifier,
     BedrockGuardrailResponse,
     BedrockGuardrailUsage,
+    BedrockImageContent,
+    BedrockImageSource,
     BedrockRequest,
     BedrockTextContent,
 )
@@ -113,6 +120,7 @@ _BEDROCK_TOO_LARGE_ERROR_SUBSTRINGS: Final = (
 _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES: Final = 3
 _BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS: Final = 0.5
 _BEDROCK_WHITESPACE: Final = re.compile(r"\s")
+_DECODED_JSON: Final = TypeAdapter(object)
 _NO_TRACING_DETAIL: Final[GuardrailTracingDetail] = {}
 # Resource-less, detect-only InvokeGuardrailChecks API (no guardrail resource required).
 _BEDROCK_INVOKE_GUARDRAIL_CHECKS_PATH: Final = "/guardrail-checks/invoke"
@@ -120,6 +128,7 @@ _BEDROCK_INVOKE_GUARDRAIL_CHECKS_PATH: Final = "/guardrail-checks/invoke"
 # more text blocks is split across multiple messages so ALL content is scanned --
 # never truncated (truncation would let a user hide content past the limit).
 _BEDROCK_CHECKS_MAX_CONTENT_BLOCKS: Final = 10
+_BEDROCK_APPLY_GUARDRAIL_MAX_IMAGES: Final = 20
 _BEDROCK_CHECKS_KNOWN_KEYS: Final = frozenset({"contentFilter", "promptAttack", "sensitiveInformation"})
 # Keys in a sensitiveInformation result that pinpoint the PII location. They are
 # stripped before the response is handed to standard logging / telemetry so the
@@ -223,11 +232,46 @@ def _redact_assessment_match_fields(assessments: list[dict]) -> list[dict]:
 _RESPONSES_API_CALL_TYPES: Final = frozenset({CallTypes.responses, CallTypes.aresponses})
 
 
+def _without_image_bytes(content: Sequence[BedrockContentItem]) -> tuple[BedrockContentItem, ...]:
+    return tuple(
+        BedrockContentItem(
+            image=BedrockImageContent(
+                format=item["image"]["format"],
+                source=BedrockImageSource(bytes=f"<{len(item['image']['source']['bytes'])} base64 chars>"),
+            )
+        )
+        if "image" in item
+        else item
+        for item in content
+    )
+
+
+def _allowed_dynamic_body_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in params.items() if key not in _BEDROCK_DYNAMIC_BODY_DENYLIST}
+
+
+def _overridden(guardrail: object, name: str) -> bool:
+    return getattr(getattr(guardrail, name, None), "__func__", None) is not getattr(BedrockGuardrail, name)
+
+
 def _is_responses_api_route(request_route: str | None) -> bool:
     if request_route is None:
         return False
     call_types: Final = get_call_types_for_route(request_route)
     return call_types is not None and any(call_type in _RESPONSES_API_CALL_TYPES for call_type in call_types)
+
+
+class _JsonResponse(Protocol):
+    def json(self) -> object: ...
+
+
+def _json_body(response: _JsonResponse) -> object:
+    return response.json()
+
+
+def bedrock_error_type(response: BedrockGuardrailResponse) -> str | None:
+    error_type: Final = str((response.get("Output") or {}).get("__type", ""))
+    return error_type if "Exception" in error_type else None
 
 
 class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
@@ -250,9 +294,12 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         streaming_sampling_rate: int | None = None,
         streaming_end_of_stream_only: bool | None = None,
         streaming_buffer_release_on_scan: bool | None = None,
+        async_handler: AsyncHTTPHandler | None = None,
         **kwargs,
     ):
-        self.async_handler = get_async_httpx_client(llm_provider=httpxSpecialProvider.GuardrailCallback)
+        self.async_handler = async_handler or get_async_httpx_client(
+            llm_provider=httpxSpecialProvider.GuardrailCallback
+        )
         self._set_streaming_params(
             BedrockGuardrailStreamingParams.from_extras(
                 MappingProxyType(
@@ -271,6 +318,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         self.chunk_budget_chars = chunk_budget_chars
         self.contextual_grounding_from_messages = contextual_grounding_from_messages
         self.experimental_use_latest_role_message_only = bool(kwargs.get("experimental_use_latest_role_message_only"))
+        self.skip_unscannable_attachments: Final = kwargs.get("skip_unscannable_attachments") is True
 
         # Resource-less, detect-only InvokeGuardrailChecks mode. Present `checks`
         # routes the guardrail to InvokeGuardrailChecks; absent => ApplyGuardrail.
@@ -487,6 +535,40 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                     blocks.append(QualifiedTextBlock(text=item, qualifier=None))
         return blocks
 
+    def _message_texts(self, messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
+        return tuple(
+            block.text
+            for block in chain.from_iterable(self.get_content_items_for_message(message) or () for message in messages)
+        )
+
+    def _anthropic_texts_missing_from_messages(
+        self, data: Mapping[str, object], messages: Sequence[AllMessageValues]
+    ) -> tuple[str, ...]:
+        """Texts pre_call scans in a ``/v1/messages`` request that its raw ``messages`` do not carry, which are the
+        top-level ``system`` prompt and the ``tool_result`` blocks"""
+        try:
+            structured: Final = AnthropicMessagesHandler().get_structured_messages(dict(data)) or ()
+        except Exception as e:  # noqa: BLE001  # a request the translation cannot read is still scanned as before
+            verbose_proxy_logger.warning(
+                "Bedrock Guardrail %s: could not read the /v1/messages request as pre_call does (%s); "
+                "scanning its message texts only",
+                self.guardrail_name,
+                e,
+            )
+            return ()
+        scoped: Final = tuple(
+            structured[index]
+            for index in scoped_structured_message_indices(
+                structured,
+                scan_only_tool_results=effective_scan_only_tool_results_for_guardrail(self),
+                skip_system=effective_skip_system_message_for_guardrail(self),
+                skip_tool=effective_skip_tool_message_for_guardrail(self),
+            )
+            if structured[index]["role"] in ("system", "tool")
+        )
+        carried: Final = frozenset(self._message_texts(messages))
+        return tuple(text for text in self._message_texts(scoped) if text not in carried)
+
     def _build_content_item(self, block: QualifiedTextBlock) -> BedrockContentItem:
         """Build a Bedrock content item, attaching qualifiers only when present."""
         text_content: Final = BedrockTextContent(text=block.text)
@@ -548,6 +630,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
     def supports_scan_only_tool_results(self) -> bool:
         return self.experimental_use_latest_role_message_only is not True
+
+    def supports_structured_messages(self) -> bool:
+        return False
 
     def _prepare_guardrail_messages_for_role(
         self,
@@ -957,10 +1042,29 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 source,
             )
             return BedrockGuardrailResponse()
+        return await self._apply_guardrail_to_content(
+            content=content,
+            bedrock_request_data=bedrock_request_data,
+            api_key=api_key,
+            request_data=request_data,
+            event_type=event_type,
+            start_time=start_time,
+            allow_chunking=not self._content_uses_contextual_grounding(content),
+        )
+
+    async def _apply_guardrail_to_content(
+        self,
+        content: Sequence[BedrockContentItem],
+        bedrock_request_data: Mapping[str, object],
+        api_key: str | None,
+        request_data: dict[str, object] | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
+        event_type: GuardrailEventHooks,
+        start_time: "datetime",
+        allow_chunking: bool,
+    ) -> BedrockGuardrailResponse:
         credentials, aws_region_name = await run_aws_signing(
             self._load_credentials, bearer_token=bedrock_bearer_token(api_key)
         )
-        allow_chunking: Final = not self._content_uses_contextual_grounding(content)
 
         completed_chunk_usages: Final[list[BedrockGuardrailUsage]] = []  # mutable-ok: billed-chunk usage accumulator
         try:
@@ -1004,7 +1108,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         credentials: "Credentials | None",
         aws_region_name: str,
         api_key: str | None,
-        request_data: dict | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
+        request_data: dict[str, object] | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         allow_chunking: bool,
@@ -1182,7 +1286,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                     or attempt >= _BEDROCK_APPLY_GUARDRAIL_MAX_THROTTLE_RETRIES
                 ):
                     raise
-                await asyncio.sleep(_BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS * (2**attempt))
+                await asyncio.sleep(_BEDROCK_APPLY_GUARDRAIL_BASE_BACKOFF_SECONDS * (1 << attempt))
         raise HTTPException(status_code=500, detail="Bedrock guardrail throttle retries exhausted")
 
     async def _post_apply_guardrail_content(
@@ -1231,7 +1335,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         headers_dict: Final = dict(prepared_request.headers)
         verbose_proxy_logger.debug(
             "Bedrock AI request body: %s, url %s, headers: %s",
-            bedrock_request_data,
+            {**bedrock_request_data, "content": _without_image_bytes(content)}
+            if any("image" in item for item in content)
+            else bedrock_request_data,
             prepared_request.url,
             get_masked_values(headers_dict),
         )
@@ -1322,7 +1428,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
     def _log_apply_guardrail_success(
         self,
         merged_response: BedrockGuardrailResponse,
-        request_data: dict | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
+        request_data: dict[str, object] | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         aws_region_name: str | None,
@@ -1356,7 +1462,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
     def _log_apply_guardrail_failure(
         self,
         detail: object,
-        request_data: dict | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
+        request_data: dict[str, object] | None,  # mutable-ok: proxy request body dict, mutated by the logging helper
         event_type: GuardrailEventHooks,
         start_time: "datetime",
         aws_region_name: str | None,
@@ -2109,11 +2215,11 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             try:
                 raw: Final = getattr(response, "content", None)
                 if isinstance(raw, (bytes, bytearray)):
-                    payload = json.loads(raw.decode("utf-8"))
+                    payload = _DECODED_JSON.validate_python(json.loads(raw.decode("utf-8")))
                 else:
                     text: Final = getattr(response, "text", None)
                     if isinstance(text, str):
-                        payload = json.loads(text)
+                        payload = _DECODED_JSON.validate_python(json.loads(text))
             except Exception:
                 # Can't parse -> assume no explicit Exception marker
                 return False
@@ -2158,7 +2264,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         status_code: Final = response.status_code
         message: Final = "Bedrock guardrail request failed"
         try:
-            body: Final = response.json()
+            body: Final = _json_body(response)
         except Exception:
             text: Final = getattr(response, "text", None) or ""
             if isinstance(text, str) and text.strip():
@@ -2486,11 +2592,125 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         # This means all actions were ANONYMIZED or NONE, so don't raise exception
         return False
 
+    async def async_scan_request_attachments(
+        self,
+        data: dict[str, object],  # mutable-ok: proxy request body dict, mutated by the logging helper
+        call_type: CallTypesLiteral,
+        event_type: GuardrailEventHooks = GuardrailEventHooks.pre_call,
+    ) -> None:
+        if _overridden(self, "apply_guardrail") or _overridden(self, "make_bedrock_api_request"):
+            return
+        attachments: Final = find_request_attachments(
+            data,
+            call_type,
+            skip_tool_messages=effective_skip_tool_message_for_guardrail(self),
+            latest_user_message_only=self.experimental_use_latest_role_message_only,
+            scan_only_tool_results=effective_scan_only_tool_results_for_guardrail(self),
+        )
+        images: Final = attachments.images if self.checks is None else ()
+        unscannable: Final = attachments.unscannable + tuple("image" for _ in attachments.images if self.checks)
+        if unscannable:
+            if not self.skip_unscannable_attachments:
+                raise self._unscannable_attachments_exception(unscannable, request_data=data, event_type=event_type)
+            verbose_proxy_logger.warning(
+                "Bedrock Guardrail %s: letting %d unscannable attachment(s) through unscanned because "
+                "skip_unscannable_attachments is enabled",
+                self.guardrail_name,
+                len(unscannable),
+            )
+        if attachments.document_texts:
+            await self._scan_document_texts(attachments.document_texts, request_data=data, event_type=event_type)
+        if not images:
+            return
+        bedrock_request_data: Final = {
+            "source": "INPUT",
+            **_allowed_dynamic_body_params(
+                self.get_guardrail_dynamic_request_body_params(request_data=data)  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # the base helper returns an untyped dict
+            ),
+        }
+        api_key: Final = data.get("api_key")
+        try:
+            for start in range(0, len(images), _BEDROCK_APPLY_GUARDRAIL_MAX_IMAGES):
+                await self._apply_guardrail_to_content(
+                    content=images[start : start + _BEDROCK_APPLY_GUARDRAIL_MAX_IMAGES],
+                    bedrock_request_data=bedrock_request_data,
+                    api_key=api_key if isinstance(api_key, str) else None,
+                    request_data=data,
+                    event_type=event_type,
+                    start_time=datetime.now(timezone.utc),
+                    allow_chunking=False,
+                )
+        except (HTTPException, ModifyResponseException):
+            raise
+        except Exception as e:
+            if event_type != GuardrailEventHooks.pre_call:
+                raise
+            verbose_proxy_logger.error("Bedrock Guardrail: Failed to scan attachments: %s", str(e))
+            raise Exception(f"Bedrock guardrail failed: {e}") from e  # noqa: TRY002  # same error the text scan raises
+
+    async def _scan_document_texts(
+        self,
+        document_texts: Sequence[str],
+        request_data: dict[str, object],  # mutable-ok: proxy request body dict, mutated by the logging helper
+        event_type: GuardrailEventHooks,
+    ) -> None:
+        response: Final = await self.make_bedrock_api_request(
+            source="INPUT",
+            messages=[{"role": "user", "content": text} for text in document_texts],
+            request_data=request_data,
+            logging_event_type=event_type,
+        )
+        if response.get("action") == "GUARDRAIL_INTERVENED":
+            raise self._unscannable_attachments_exception(
+                tuple("document (text the guardrail would mask)" for _ in document_texts),
+                request_data=request_data,
+                event_type=event_type,
+            )
+
+    def _unscannable_attachments_exception(
+        self,
+        unscannable: Sequence[str],
+        request_data: dict[str, object],  # mutable-ok: proxy request body dict, mutated by the logging helper
+        event_type: GuardrailEventHooks,
+    ) -> HTTPException | ModifyResponseException:
+        reason: Final = (
+            f"Bedrock guardrail cannot scan {len(unscannable)} attachment(s) "
+            f"({', '.join(sorted(frozenset(unscannable)))}), so the request was blocked"
+        )
+        now: Final = datetime.now(timezone.utc).timestamp()
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_provider=self.guardrail_provider,
+            guardrail_json_response={"unscannable_attachments": list(unscannable)},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened",
+            start_time=now,
+            end_time=now,
+            duration=0.0,
+            event_type=event_type,
+        )
+        if self.disable_exception_on_block is True:
+            model: Final = request_data.get("model", "bedrock-guardrail")
+            return ModifyResponseException(
+                message=reason,
+                model=model if isinstance(model, str) else "bedrock-guardrail",
+                request_data=request_data,
+                guardrail_name=self.guardrail_name,
+            )
+        detail: Final[dict[str, object]] = {  # mutable-ok: HTTPException detail
+            "error": "Violated guardrail policy",
+            "reason": reason,
+        }
+        if self.guardrailIdentifier:
+            detail["guardrailIdentifier"] = self.guardrailIdentifier
+        if self.guardrailVersion:
+            detail["guardrailVersion"] = self.guardrailVersion
+        return HTTPException(status_code=400, detail=detail)
+
     async def async_pre_call_hook(
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],  # mutable-ok: the hook writes the guarded messages back into the request
         call_type: CallTypesLiteral,
     ) -> Exception | str | dict | None:
         verbose_proxy_logger.debug("Inside Bedrock Pre-Call Hook for call_type: %s", call_type)
@@ -2502,6 +2722,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         event_type: Final[GuardrailEventHooks] = GuardrailEventHooks.pre_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
+        await self.async_scan_request_attachments(data=data, call_type=call_type, event_type=event_type)
 
         new_messages: Final = self.get_guardrails_messages_for_call_type(
             call_type=cast(CallTypes, call_type),
@@ -2555,7 +2776,7 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
 
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],  # mutable-ok: the hook writes the guarded messages back into the request
         user_api_key_dict: UserAPIKeyAuth,
         call_type: CallTypesLiteral,
     ):
@@ -2568,6 +2789,8 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             event_type = GuardrailEventHooks.during_mcp_call
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return
+
+        await self.async_scan_request_attachments(data=data, call_type=call_type, event_type=event_type)
 
         new_messages: Final = self.get_guardrails_messages_for_call_type(
             call_type=cast(CallTypes, call_type),
@@ -2584,6 +2807,33 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
             verbose_proxy_logger.debug("Bedrock AI: not running guardrail. No user-role messages")
             return
 
+        scanned_messages: Final = (
+            [
+                *filtered_messages,
+                *(
+                    ChatCompletionUserMessage(role="user", content=text)
+                    for text in self._anthropic_texts_missing_from_messages(data, filtered_messages)
+                ),
+            ]
+            if call_type == CallTypes.anthropic_messages.value
+            and self.experimental_use_latest_role_message_only is not True
+            else filtered_messages
+        )
+        session_scan: Final = await self._scanned_only_new_texts(
+            texts=self._message_texts(scanned_messages),
+            request_data=data,
+            logging_event_type=event_type,
+            log_when_nothing_new=True,
+        )
+        if session_scan is True:
+            data["messages"] = self._merge_filtered_messages(  # rebind-ok: post_call reads the request messages back
+                original_messages=filter_result.original_messages or new_messages,
+                updated_target_messages=filtered_messages,
+                target_indices=filter_result.target_indices,
+            )
+            add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
+            return data
+
         #########################################################
         ########## 1. Make the Bedrock API request ##########
         #########################################################
@@ -2594,9 +2844,9 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         # unpacked kwargs before this hook ran, and the LLM task's response was taken
         # unconditionally. Letting the exception propagate cancels the LLM task and
         # the endpoint handler returns the block response.
-        bedrock_guardrail_response: Final = await self.make_bedrock_api_request(
+        bedrock_guardrail_response: Final = session_scan or await self.make_bedrock_api_request(
             source="INPUT",
-            messages=filtered_messages,
+            messages=scanned_messages,
             request_data=data,
             logging_event_type=event_type,
         )
@@ -2605,9 +2855,15 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         #########################################################
         ########## 2. Update the messages with the guardrail response ##########
         #########################################################
-        updated_subset: Final = self._update_messages_with_updated_bedrock_guardrail_response(
-            messages=filtered_messages,
-            bedrock_guardrail_response=bedrock_guardrail_response,
+        own_texts: Final = self._message_texts(filtered_messages)
+        updated_subset: Final = (
+            filtered_messages
+            if tuple(self._extract_masked_texts_from_response(bedrock_guardrail_response)[: len(own_texts)])
+            == own_texts
+            else self._update_messages_with_updated_bedrock_guardrail_response(
+                messages=filtered_messages,
+                bedrock_guardrail_response=bedrock_guardrail_response,
+            )
         )
         data["messages"] = self._merge_filtered_messages(
             original_messages=filter_result.original_messages or new_messages,
@@ -3095,58 +3351,82 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
                 return True
         return False
 
-    async def _apply_incremental_request_scan(
+    async def _scanned_only_new_texts(
         self,
-        texts: list[str],
-        inputs: "GenericGuardrailAPIInputs",
-        request_data: dict,
-    ) -> Optional["GenericGuardrailAPIInputs"]:
+        texts: Sequence[str],
+        request_data: dict[str, object],  # mutable-ok: proxy request body dict, mutated by the logging helper
+        logging_event_type: GuardrailEventHooks,
+        log_when_nothing_new: bool = False,
+    ) -> BedrockGuardrailResponse | bool:
         """Scan only the text segments not already seen earlier in this session.
 
-        Returns ``None`` when incremental scanning is inactive (feature off, no
-        session id, masking enabled, or cache unavailable) or when the guardrail
-        turns out to mask content, telling the caller to run the normal full scan.
-        Otherwise scans only the new segments and skips the Bedrock call entirely
-        when nothing is new. Incremental mode is for blocking/detection guardrails
-        only: if the guardrail returns masked output it cannot be applied to the
-        skipped context, so the scan falls back to the full path and no session
-        state is recorded.
+        Returns ``True`` when this settles the request: nothing was new, the new
+        segments passed, or Bedrock reported the scan as failed inside a 200, which
+        lets the request through as the full scan does. Returns ``False`` when the
+        caller must run the normal full scan: incremental scanning is inactive
+        (feature off, no session id, masking enabled, or cache unavailable), or
+        Bedrock masked text while segments were skipped, since masking cannot apply
+        to skipped context. A masked scan that skipped nothing is returned itself,
+        as it already is the full scan. Only a passing scan records its segments.
+
+        ``log_when_nothing_new`` records a passing guardrail entry when nothing was
+        sent, for callers that no logging wrapper records for: ``apply_guardrail``
+        is recorded by its wrapper, ``async_moderation_hook`` is not.
         """
+        start_time: Final = datetime.now(timezone.utc)
         cache: Final = self._incremental_scan_cache()
 
         new_texts: Final = await self.filter_new_texts_for_session(
-            texts=texts,
+            texts=list(texts),
             request_data=request_data,
             cache=cache,
         )
         if new_texts is None:
-            return None
+            return False
 
         if not new_texts:
             verbose_proxy_logger.debug("Bedrock Guardrail: no new messages to scan for this session, skipping API call")
-            return inputs
+            if log_when_nothing_new:
+                self.add_standard_logging_guardrail_information_to_request_data(  # pyright: ignore[reportUnknownMemberType]  # the base helper takes an untyped request dict
+                    guardrail_provider=self.guardrail_provider,
+                    guardrail_json_response="allow",
+                    request_data=request_data,
+                    guardrail_status="success",
+                    start_time=start_time.timestamp(),
+                    end_time=datetime.now(timezone.utc).timestamp(),
+                    duration=(datetime.now(timezone.utc) - start_time).total_seconds(),
+                    event_type=logging_event_type,
+                )
+            return True
 
         bedrock_response: Final = await self.make_bedrock_api_request(
             source="INPUT",
             messages=[ChatCompletionUserMessage(role="user", content=text) for text in new_texts],
             request_data=request_data,
-            logging_event_type=GuardrailEventHooks.pre_call,
+            logging_event_type=logging_event_type,
         )
 
-        if self._bedrock_response_has_masked_output(bedrock_response):
+        if bedrock_error_type(bedrock_response) is not None:
+            return True
+
+        masked: Final = self._bedrock_response_has_masked_output(bedrock_response)
+        if masked and len(new_texts) == len(texts):
+            return bedrock_response
+
+        if masked:
             verbose_proxy_logger.warning(
                 "Bedrock Guardrail %s: guardrail returned masked/anonymized content; "
                 "only_scan_new_messages cannot apply masking to skipped context, falling back to a full-context scan",
                 self.guardrail_name,
             )
-            return None
+            return False
 
         await self.mark_texts_scanned(
-            texts=texts,
+            texts=list(texts),
             request_data=request_data,
             cache=cache,
         )
-        return inputs
+        return True
 
     async def apply_guardrail(
         self,
@@ -3179,14 +3459,14 @@ class BedrockGuardrail(CustomGuardrail, BaseAWSLLM):
         try:
             verbose_proxy_logger.debug("Bedrock Guardrail: Applying guardrail to %s text(s)", len(texts))
 
-            if input_type == "request":
-                incremental_result: Final = await self._apply_incremental_request_scan(
-                    texts=texts,
-                    inputs=inputs,
-                    request_data=request_data,
+            if (
+                input_type == "request"
+                and await self._scanned_only_new_texts(
+                    texts=texts, request_data=request_data, logging_event_type=GuardrailEventHooks.pre_call
                 )
-                if incremental_result is not None:
-                    return incremental_result
+                is True
+            ):
+                return inputs
 
             masked_texts = []
 

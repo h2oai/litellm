@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, ClassVar, Final, Literal, TypeGuard
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, Protocol, TypeGuard
 
 import httpx
 from fastapi import HTTPException
@@ -42,9 +42,10 @@ from litellm.proxy.spend_tracking.compression_savings import HEADROOM_GUARDRAIL_
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.guardrails import GuardrailEventHooks, Mode
 from litellm.types.integrations.custom_logger import (
-    HEADROOM_CONVERTED_STREAM_KEY,
+    HEADROOM_INTERCEPTION_PREFIX,
     AgenticLoopPlan,
     AgenticLoopRequestPatch,
+    as_converted_stream,
 )
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
@@ -68,6 +69,14 @@ _HASH_CACHE_TTL_SECONDS: Final = 15 * 60
 # untranslated messages can be read with concrete types (values pass through by
 # reference, so this is a shallow top-level reconstruction).
 _REQUEST_DATA_ADAPTER: Final = TypeAdapter(dict[str, object])
+
+
+class _JsonResponse(Protocol):
+    def json(self) -> object: ...
+
+
+def _json_body(response: _JsonResponse) -> object:
+    return response.json()
 
 
 def _is_str_object_dict(value: object) -> TypeGuard[dict[str, object]]:  # guard-ok: isinstance narrows correctly; predicate is trivially correct  # fmt: skip
@@ -181,6 +190,14 @@ def _anthropic_retrieve_ids_in_message(message: Mapping[str, object]) -> frozens
     return frozenset(call_id for block in content if (call_id := _anthropic_tool_use_retrieve_id(block)) is not None)
 
 
+def _responses_retrieve_call_ids(item: Mapping[str, object]) -> frozenset[str]:
+    name: Final = item.get("name")
+    call_id: Final = item.get("call_id")
+    if item.get("type") != "function_call" or not isinstance(name, str) or call_id is None:
+        return frozenset()
+    return frozenset({str(call_id)}) if _is_retrieve_tool_name(name) else frozenset()
+
+
 def _raw_retrieve_call_ids(messages: object) -> frozenset[str]:
     """Retrieve-tool call ids read from the request's own, untranslated messages.
 
@@ -188,8 +205,9 @@ def _raw_retrieve_call_ids(messages: object) -> frozenset[str]:
     over 64 chars is truncated to ``{prefix}_{hash}``, which drops the
     ``__headroom_retrieve`` suffix a long ``mcp__<server>__`` prefix pushes past
     the limit. Tool-call ids are never truncated, so pairing the tool result to
-    an id read from the original request keeps the match intact. Both wire
-    shapes are handled: OpenAI ``tool_calls`` and Anthropic ``tool_use`` blocks.
+    an id read from the original request keeps the match intact. OpenAI
+    ``tool_calls``, Anthropic ``tool_use`` blocks and Responses ``function_call``
+    items are handled.
     """
     if not _is_object_list(messages):
         return frozenset()
@@ -197,7 +215,9 @@ def _raw_retrieve_call_ids(messages: object) -> frozenset[str]:
         call_id
         for message in messages
         if _is_str_object_dict(message)
-        for call_id in _retrieve_call_ids_in_message(message) | _anthropic_retrieve_ids_in_message(message)
+        for call_id in _retrieve_call_ids_in_message(message)
+        | _anthropic_retrieve_ids_in_message(message)
+        | _responses_retrieve_call_ids(message)
     )
 
 
@@ -633,7 +653,7 @@ class HeadroomGuardrail(CustomGuardrail):
             )
 
         try:
-            body: Final[object] = response.json()
+            body: Final = _json_body(response)
         except ValueError:
             return _CompressResult(
                 self._handle_compress_failure(
@@ -753,7 +773,7 @@ class HeadroomGuardrail(CustomGuardrail):
             return f"[Headroom: retrieval error {raw_response.status_code} for hash={hash_value}]"
 
         try:
-            body: Final[object] = raw_response.json()
+            body: Final = _json_body(raw_response)
         except ValueError:
             return raw_response.text
 
@@ -802,8 +822,10 @@ class HeadroomGuardrail(CustomGuardrail):
         # user message, so it is withheld here at some cost to history ranking.
         # request_data is a bare dict on the base signature; narrow it before
         # reading the untranslated messages so long tool names can be recovered.
-        raw_messages: Final = _REQUEST_DATA_ADAPTER.validate_python(request_data).get("messages")
-        raw_retrieve_call_ids: Final = _raw_retrieve_call_ids(raw_messages)
+        raw_request: Final = _REQUEST_DATA_ADAPTER.validate_python(request_data)
+        raw_retrieve_call_ids: Final = _raw_retrieve_call_ids(raw_request.get("messages")) | _raw_retrieve_call_ids(
+            raw_request.get("input")
+        )
         protected_indices: Final = _protected_indices(messages, raw_retrieve_call_ids)
         compressible: Final = [m for i, m in enumerate(messages) if i not in protected_indices]
         if not compressible:
@@ -883,18 +905,14 @@ class HeadroomGuardrail(CustomGuardrail):
         call_type: CallTypes | None,
     ) -> dict[str, object] | None:  # mutable-ok: overrides CustomLogger hook whose contract is a plain dict
         base_result: Final = await super().async_pre_call_deployment_hook(kwargs, call_type)
-        effective: Final = base_result if base_result is not None else kwargs
         if call_type not in _STREAM_CONVERTIBLE_CALL_TYPES:
             return base_result
+        effective: Final = kwargs if base_result is None else _REQUEST_DATA_ADAPTER.validate_python(base_result)
         if not effective.get("stream") or effective.get("background"):
             return base_result
         if not has_headroom_retrieve_tool(effective.get("tools")):
             return base_result
-        return {
-            **effective,
-            "stream": False,
-            HEADROOM_CONVERTED_STREAM_KEY: True,
-        }
+        return as_converted_stream(effective, HEADROOM_INTERCEPTION_PREFIX)
 
     async def async_should_run_agentic_loop(
         self,

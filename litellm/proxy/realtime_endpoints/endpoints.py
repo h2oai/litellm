@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -11,6 +12,7 @@ from fastapi import status as http_status
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model
+from litellm.proxy.auth.auth_utils import bearer_credential
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -192,6 +194,10 @@ def _encode_realtime_token_payload(
         "session_type": session_type,
     }
     return json.dumps(payload, separators=(",", ":"))
+
+
+def _header_value(headers: Mapping[str, str], name: str, default: str) -> str:
+    return headers.get(name, default)
 
 
 def _decode_realtime_token_payload(
@@ -392,14 +398,14 @@ async def proxy_realtime_calls(
     # Auth: the Bearer token is the encrypted ephemeral key issued by
     # /realtime/client_secrets, not a standard proxy API key.
     auth_header: Final[str | None] = request.headers.get("Authorization")
-    if not auth_header or not auth_header.startswith("Bearer "):
+    encrypted_token: Final = bearer_credential(auth_header) if auth_header else None
+    if encrypted_token is None:
         return Response(
             content=json.dumps({"error": "Missing or invalid Authorization header"}),
             status_code=http_status.HTTP_401_UNAUTHORIZED,
             media_type="application/json",
         )
 
-    encrypted_token: Final = auth_header.removeprefix("Bearer ").strip()
     decrypted_token_value: Final = decrypt_value_helper(
         value=encrypted_token,
         key="realtime_calls_auth",
@@ -517,7 +523,7 @@ async def proxy_realtime_calls(
     return Response(
         content=upstream_resp.content,
         status_code=upstream_resp.status_code,
-        media_type=upstream_resp.headers.get("content-type", "application/sdp"),
+        media_type=_header_value(upstream_resp.headers, "content-type", "application/sdp"),
     )
 
 

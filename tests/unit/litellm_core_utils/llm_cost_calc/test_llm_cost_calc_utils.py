@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
     apply_off_peak_pricing,
     apply_provider_cache_read_default,
     calculate_cache_writing_cost,
+    calculate_image_response_cost_from_usage,
     generic_cost_per_token,
     get_billed_token_rates,
     get_token_type_cost_breakdown,
@@ -26,6 +27,7 @@ from litellm.litellm_core_utils.llm_cost_calc.utils import (
 from litellm.llms.gemini.image_generation.cost_calculator import (
     cost_calculator as gemini_image_generation_cost_calculator,
 )
+from litellm.llms.gemini.image_usage_transformation import transform_gemini_image_usage
 from litellm.llms.vertex_ai.image_generation.cost_calculator import (
     cost_calculator as vertex_image_generation_cost_calculator,
 )
@@ -1522,21 +1524,47 @@ def test_generic_cost_per_token_tier_without_cache_rates_bills_cache_at_the_tier
         litellm.model_cost.pop(model, None)
 
 
-def test_generic_cost_per_token_tier_without_a_1hr_cache_rate_bills_the_tier_cache_creation_rate():
-    model = "litellm-test-tiered-no-1hr-cache-rate"
-    custom_llm_provider = "openrouter"
+@pytest.mark.parametrize(
+    ("cache_rates", "expected_write_rate"),
+    [
+        pytest.param({"cache_creation_input_token_cost": 3.0}, 3.0, id="missing-hourly"),
+        pytest.param(
+            {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": None},
+            3.0,
+            id="null-hourly",
+        ),
+        pytest.param(
+            {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": 0.0},
+            0.0,
+            id="free-hourly",
+        ),
+        pytest.param(
+            {"cache_creation_input_token_cost": 3.0, "cache_creation_input_token_cost_above_1hr": 5.0},
+            5.0,
+            id="priced-hourly",
+        ),
+        pytest.param({"cache_creation_input_token_cost": 0.0}, 0.0, id="free-ordinary"),
+        pytest.param({}, 1.0, id="missing-both"),
+    ],
+)
+@pytest.mark.parametrize("one_hour_tokens", [10, 20])
+def test_generic_cost_per_token_tier_1hr_cache_rate_preserves_zero_and_fallback(
+    cache_rates: Mapping[str, float | None], expected_write_rate: float, one_hour_tokens: int
+) -> None:
+    model: Final = "litellm-test-tiered-1hr-cache-rate"
     litellm.register_model(
         {
             model: {
-                "litellm_provider": custom_llm_provider,
+                "litellm_provider": "openrouter",
                 "mode": "chat",
-                "cache_creation_input_token_cost_above_1hr": 9e-05,
+                "cache_creation_input_token_cost_above_1hr": 9.0,
                 "tiered_pricing": [
                     {
                         "range": [0, 128000],
-                        "input_cost_per_token": 7e-07,
-                        "output_cost_per_token": 3.5e-06,
-                        "cache_creation_input_token_cost": 8.75e-07,
+                        "input_cost_per_token": 1.0,
+                        "output_cost_per_token": 2.0,
+                        "cache_read_input_token_cost": 0.1,
+                        **cache_rates,
                     }
                 ],
             }
@@ -1544,27 +1572,32 @@ def test_generic_cost_per_token_tier_without_a_1hr_cache_rate_bills_the_tier_cac
     )
 
     try:
-        usage = Usage(
-            prompt_tokens=1000,
+        usage: Final = Usage(
+            prompt_tokens=100,
             completion_tokens=10,
-            total_tokens=1010,
+            total_tokens=110,
             prompt_tokens_details=PromptTokensDetailsWrapper(
-                cache_creation_tokens=800,
+                cached_tokens=40,
+                cache_creation_tokens=20,
                 cache_creation_token_details=CacheCreationTokenDetails(
-                    ephemeral_5m_input_tokens=300, ephemeral_1h_input_tokens=500
+                    ephemeral_5m_input_tokens=20 - one_hour_tokens, ephemeral_1h_input_tokens=one_hour_tokens
                 ),
             ),
         )
-        prompt_cost, completion_cost = generic_cost_per_token(
-            model=model,
-            usage=usage,
-            custom_llm_provider=custom_llm_provider,
+        costs: Final = generic_cost_per_token(model=model, usage=usage, custom_llm_provider="openrouter")
+        breakdown: Final = get_token_type_cost_breakdown(
+            model=model, usage=usage, custom_llm_provider="openrouter"
         )
 
-        tier_cache_creation_rate = 8.75e-07
-        expected_prompt = (200 * 7e-07) + (800 * tier_cache_creation_rate)
-        assert round(prompt_cost, 12) == round(expected_prompt, 12)
-        assert round(completion_cost, 12) == round(10 * 3.5e-06, 12)
+        ordinary_rate: Final = cache_rates.get("cache_creation_input_token_cost")
+        expected_write_cost: Final = (
+            (20 - one_hour_tokens) * (ordinary_rate if ordinary_rate is not None else 1.0)
+            + one_hour_tokens * expected_write_rate
+        )
+        assert costs == pytest.approx((40 * 1.0 + 40 * 0.1 + expected_write_cost, 10 * 2.0))
+        assert breakdown.cache_creation_cost == pytest.approx(expected_write_cost)
+        assert breakdown.rates is not None
+        assert breakdown.rates.cache_creation_input_token_cost_above_1hr == expected_write_rate
     finally:
         litellm.model_cost.pop(model, None)
 
@@ -3183,6 +3216,48 @@ def test_token_type_cost_breakdown_applies_anthropic_geo_multiplier(_local_model
     assert text_output_cost + geo.reasoning_cost == pytest.approx(completion_cost)
 
 
+@pytest.mark.parametrize("has_image", [False, True])
+@pytest.mark.parametrize("thoughts", [0, 40])
+@pytest.mark.parametrize("gemini_usage", [False, True])
+@pytest.mark.parametrize("explicit_breakdown", [False, True])
+def test_image_response_unitemized_output_uses_returned_images(
+    has_image: bool, thoughts: int, gemini_usage: bool, explicit_breakdown: bool
+) -> None:
+    prices: Final[ModelInfo] = {
+        "input_cost_per_token": 2e-6,
+        "output_cost_per_token": 3e-6,
+        "output_cost_per_image_token": 7e-5,
+    }
+    response: Final = ImageResponse(
+        data=[ImageObject(b64_json="x")] if has_image else [],
+        usage=transform_gemini_image_usage(
+            {
+                "promptTokenCount": 5,
+                "candidatesTokenCount": 25,
+                "thoughtsTokenCount": thoughts,
+                "totalTokenCount": 30 + thoughts,
+                **({"candidatesTokensDetails": [{"modality": "TEXT", "tokenCount": 25}]} if explicit_breakdown else {}),
+            }
+        )
+        if gemini_usage
+        else ImageUsage(
+            input_tokens=5,
+            input_tokens_details=ImageUsageInputTokensDetails(text_tokens=5, image_tokens=0),
+            output_tokens=25 + thoughts,
+            total_tokens=30 + thoughts,
+            **(
+                {"output_tokens_details": {"text_tokens": 25, "image_tokens": 0, "reasoning_tokens": thoughts}}
+                if explicit_breakdown
+                else {"output_tokens_details": {"reasoning_tokens": thoughts}}
+            ),
+        ),
+    )
+    expected_output_rate: Final = 7e-5 if has_image and not explicit_breakdown else 3e-6
+    assert calculate_image_response_cost_from_usage(
+        model="gemini-image-test", image_response=response, custom_llm_provider="gemini", model_info=prices
+    ) == pytest.approx(5 * 2e-6 + 25 * expected_output_rate + thoughts * 3e-6)
+
+
 @pytest.mark.parametrize("details_as_dict", [True, False])
 def test_image_response_input_image_tokens_priced_at_image_rate(details_as_dict):
     """
@@ -4107,6 +4182,63 @@ def test_get_batch_cost_rates_claude_haiku_5_5_prompt_length_tiers(
     )
 
     assert (rates.input, rates.output, rates.cache_read, rates.cache_creation) == expected
+
+
+@pytest.mark.parametrize(("speed", "multiplier"), (("fast", 6.0), ("standard", 1.0), (None, 1.0)))
+def test_token_type_cost_breakdown_bills_cache_tokens_at_the_provider_speed_multiplier(
+    monkeypatch: pytest.MonkeyPatch, speed: str | None, multiplier: float
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "fast-cache-model",
+        {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+            "cache_read_input_token_cost": 1e-7,
+            "cache_creation_input_token_cost": 1.25e-6,
+            "litellm_provider": "anthropic",
+            "mode": "chat",
+            "provider_specific_entry": {"fast": 6.0},
+        },
+    )
+    usage = Usage(
+        prompt_tokens=800,
+        completion_tokens=50,
+        total_tokens=850,
+        prompt_tokens_details=PromptTokensDetailsWrapper(cached_tokens=400, cache_creation_tokens=300),
+        speed=speed,
+    )
+
+    breakdown = get_token_type_cost_breakdown(model="fast-cache-model", custom_llm_provider="anthropic", usage=usage)
+
+    assert breakdown.cache_read_cost == pytest.approx(multiplier * 400 * 1e-7)
+    assert breakdown.cache_creation_cost == pytest.approx(multiplier * 300 * 1.25e-6)
+
+
+GEMINI_4_ARGON_TOKEN_PRICE_KEYS: Final = (
+    "input_cost_per_token",
+    "input_cost_per_token_batches",
+    "input_cost_per_token_flex",
+    "input_cost_per_token_priority",
+    "output_cost_per_token",
+    "output_cost_per_token_batches",
+    "output_cost_per_token_flex",
+    "output_cost_per_token_priority",
+    "output_cost_per_reasoning_token",
+    "cache_read_input_token_cost",
+    "cache_read_input_token_cost_batches",
+    "cache_read_input_token_cost_flex",
+    "cache_read_input_token_cost_priority",
+)
+
+
+def test_vertex_gemini_4_argon_matches_gemini_api_global_pricing(_local_model_cost_map: None) -> None:
+    vertex_row: Final = litellm.model_cost["vertex_ai/gemini-4-argon"]
+    gemini_row: Final = litellm.model_cost["gemini/gemini-4-argon"]
+    assert {key: vertex_row[key] for key in GEMINI_4_ARGON_TOKEN_PRICE_KEYS} == {
+        key: gemini_row[key] for key in GEMINI_4_ARGON_TOKEN_PRICE_KEYS
+    }
+    assert vertex_row["litellm_provider"].startswith("vertex_ai")
 
 
 @pytest.mark.parametrize("rate", (0.0, 0.001))

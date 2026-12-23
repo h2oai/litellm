@@ -6,18 +6,25 @@ import json
 import os
 from collections.abc import Mapping
 from contextlib import AsyncExitStack, closing
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
 from types import MappingProxyType
 from typing import Final
 from unittest.mock import MagicMock
 from urllib.parse import unquote, urlparse
 
 import pytest
+import respx
 from botocore.auth import S3SigV4Auth, SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
 
+import litellm
 from litellm.constants import DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET
-from litellm.llms.bedrock.files.transformation import BedrockJsonlFilesTransformation
+from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.bedrock.files.transformation import BedrockFilesConfig, BedrockJsonlFilesTransformation
+from tests.unit.proxy.conftest import httpx_transport
 
 
 class TestBedrockFilesTransformation:
@@ -94,6 +101,285 @@ class TestBedrockFilesTransformation:
         model_input: Final = json.dumps(result[0]["modelInput"])
         assert "_litellm_undeclared_sentinel" not in model_input, model_input
         assert result[0]["modelInput"]["max_tokens"] == 10
+
+    @staticmethod
+    def _nova_row(
+        url: str = "/v1/chat/completions",
+        model: str = "us.amazon.nova-pro-v1:0",
+        body_params: Mapping[str, object] = MappingProxyType({}),
+    ) -> Mapping[str, object]:
+        prompt: Final = {"input": "hi"} if url == "/v1/responses" else {"messages": [{"role": "user", "content": "hi"}]}
+        return {
+            "custom_id": "nova-tier-1",
+            "method": "POST",
+            "url": url,
+            "body": {"model": model, **prompt, **body_params},
+        }
+
+    @pytest.mark.parametrize("tier", [None, "auto", "AUTO"])
+    def test_nova_row_with_null_or_auto_service_tier_sends_no_tier(self, tier: str | None):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(body_params={"service_tier": tier})]
+        )
+
+        assert "serviceTier" not in result[0]["modelInput"]
+
+    @pytest.mark.parametrize("tier", ["ultrafast", "reserved", "priority", "standard_only"])
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    def test_nova_row_with_a_service_tier_fails_the_row_without_drop_params(self, url: str, tier: str):
+        with pytest.raises(litellm.UnsupportedParamsError, match=f"service_tier='{tier}'"):
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+                [self._nova_row(url, body_params={"service_tier": tier})]
+            )
+
+    @pytest.mark.parametrize("tier", ["ultrafast", "reserved"])
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    def test_nova_row_level_drop_params_drops_the_service_tier(self, url: str, tier: str):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(url, body_params={"service_tier": tier, "drop_params": True})]
+        )
+
+        assert "serviceTier" not in result[0]["modelInput"]
+        assert "drop_params" not in json.dumps(result[0]["modelInput"])
+
+    def test_nova_row_service_tier_drops_under_global_drop_params(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setattr(litellm, "drop_params", True)
+
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(body_params={"service_tier": "reserved"})]
+        )
+
+        assert "serviceTier" not in result[0]["modelInput"]
+
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    @pytest.mark.parametrize(
+        "model", ["us.amazon.nova-pro-v1:0", "us.anthropic.claude-haiku-4-5-20251001-v1:0", "openai.gpt-oss-120b-1:0"]
+    )
+    def test_explicit_row_drop_params_false_refuses_unsupported_tier_even_when_deployment_drops(
+        self, url: str, model: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(litellm, "drop_params", False)
+        row: Final = self._nova_row(url, model, {"service_tier": "reserved", "drop_params": False})
+
+        with pytest.raises(litellm.UnsupportedParamsError, match="service_tier='reserved'"):
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+                [row], deployment_drop_params=True
+            )
+
+    @pytest.mark.parametrize("tier", ["ultrafast", "reserved"])
+    def test_deployment_drop_params_drops_the_service_tier_from_the_uploaded_nova_rows(self, tier: str):
+        request: Final = BedrockFilesConfig().transform_create_file_request(
+            model="us.amazon.nova-pro-v1:0",
+            create_file_data={
+                "file": (
+                    "batch.jsonl",
+                    json.dumps(self._nova_row(body_params={"service_tier": tier})).encode(),
+                    "application/jsonl",
+                ),
+                "purpose": "batch",
+            },
+            optional_params={
+                "aws_access_key_id": "test-key-id",
+                "aws_secret_access_key": "test-secret",
+                "aws_region_name": "us-west-2",
+            },
+            litellm_params={"s3_bucket_name": "litellm-batch-bucket", "drop_params": True},
+        )
+
+        assert isinstance(request, dict)
+        uploaded_row: Final = json.loads(request["data"])
+        assert uploaded_row["modelInput"]["messages"]
+        assert "serviceTier" not in uploaded_row["modelInput"]
+
+    @pytest.mark.parametrize("drop_params, drops", [(False, False), ("false", False), (True, True), ("true", True)])
+    def test_deployment_drop_params_decides_whether_a_claude_row_tier_fails_or_drops(
+        self, drop_params: bool | str, drops: bool
+    ):
+        claude_model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        row: Final = {
+            "custom_id": "claude-tier-1",
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {
+                "model": claude_model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 10,
+                "service_tier": "ultrafast",
+            },
+        }
+
+        def upload() -> Mapping[str, object]:
+            request: Final = BedrockFilesConfig().transform_create_file_request(
+                model=claude_model,
+                create_file_data={
+                    "file": ("batch.jsonl", json.dumps(row).encode(), "application/jsonl"),
+                    "purpose": "batch",
+                },
+                optional_params={
+                    "aws_access_key_id": "test-key-id",
+                    "aws_secret_access_key": "test-secret",
+                    "aws_region_name": "us-west-2",
+                },
+                litellm_params={"s3_bucket_name": "litellm-batch-bucket", "drop_params": drop_params},
+            )
+            assert isinstance(request, dict)
+            return json.loads(request["data"])
+
+        if not drops:
+            with pytest.raises(litellm.UnsupportedParamsError, match="service_tier"):
+                upload()
+            return
+
+        model_input: Final = upload()["modelInput"]
+        assert model_input["messages"]
+        assert "service_tier" not in json.dumps(model_input)
+        assert "serviceTier" not in model_input
+
+    @pytest.mark.parametrize("tier", [None, "auto", "AUTO"])
+    def test_claude_row_with_null_or_auto_service_tier_sends_no_tier(self, tier: str | None):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [
+                self._nova_row(
+                    model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                    body_params={"service_tier": tier, "max_tokens": 10},
+                )
+            ]
+        )
+
+        assert result[0]["modelInput"]["messages"]
+        assert "service_tier" not in json.dumps(result[0]["modelInput"])
+
+    @pytest.mark.parametrize("drop_params, drops", [(True, True), ("true", True), (False, False), ("false", False)])
+    @pytest.mark.parametrize(
+        "model", ["us.anthropic.claude-haiku-4-5-20251001-v1:0", "openai.gpt-oss-120b-1:0", "us.amazon.nova-pro-v1:0"]
+    )
+    def test_row_level_drop_params_decides_whether_a_rejected_tier_fails_or_drops_for_every_row_format(
+        self, model: str, drop_params: bool | str, drops: bool
+    ):
+        rows: Final = [
+            self._nova_row(
+                model=model, body_params={"service_tier": "ultrafast", "drop_params": drop_params, "max_tokens": 10}
+            )
+        ]
+
+        if not drops:
+            with pytest.raises(litellm.UnsupportedParamsError, match="service_tier='ultrafast'"):
+                BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(rows)
+            return
+
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(rows)
+        assert result[0]["modelInput"]["messages"]
+        assert "ultrafast" not in json.dumps(result[0]["modelInput"])
+
+    @pytest.mark.parametrize(
+        "tier, bedrock_tier",
+        [("priority", "priority"), ("Flex", "flex"), ("standard", "default"), ("default", "default")],
+    )
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    def test_openai_format_row_forwards_a_tier_its_invoke_body_takes(self, url: str, tier: str, bedrock_tier: str):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(url, model="openai.gpt-oss-120b-1:0", body_params={"service_tier": tier})]
+        )
+
+        assert result[0]["modelInput"]["service_tier"] == bedrock_tier
+
+    @pytest.mark.parametrize("tier", [None, "auto", "AUTO"])
+    def test_openai_format_row_with_null_or_auto_service_tier_sends_no_tier(self, tier: str | None):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(model="openai.gpt-oss-120b-1:0", body_params={"service_tier": tier})]
+        )
+
+        assert "service_tier" not in result[0]["modelInput"]
+
+    @pytest.mark.parametrize("tier", ["ultrafast", "reserved", "scale"])
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    def test_openai_format_row_with_a_tier_bedrock_rejects_fails_without_drop_params(self, url: str, tier: str):
+        with pytest.raises(litellm.UnsupportedParamsError, match=f"service_tier='{tier}'"):
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+                [self._nova_row(url, model="openai.gpt-oss-120b-1:0", body_params={"service_tier": tier})]
+            )
+
+    def test_nova_row_level_drop_params_sends_a_guarded_system_part_as_text(self):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [
+                self._nova_row(
+                    body_params={
+                        "messages": [
+                            {"role": "system", "content": [{"type": "guarded_text", "text": "be brief"}]},
+                            {"role": "user", "content": "hi"},
+                        ],
+                        "drop_params": True,
+                    }
+                )
+            ]
+        )
+
+        assert result[0]["modelInput"]["system"] == [{"text": "be brief"}]
+
+    def test_claude_row_drop_params_decides_whether_a_malformed_thinking_blocks_fails_the_file(self):
+        messages: Final = [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello", "thinking_blocks": "abc"},
+            {"role": "user", "content": "Go on"},
+        ]
+        model: Final = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        body_params: Final = {"messages": messages, "max_tokens": 10}
+
+        with pytest.raises(Exception, match=r"messages\[1\]\.thinking_blocks"):
+            BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+                [self._nova_row(model=model, body_params=body_params)]
+            )
+
+        dropped: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(model=model, body_params={**body_params, "drop_params": True})]
+        )
+        assert dropped[0]["modelInput"]["messages"][1]["content"] == [{"type": "text", "text": "Hello"}]
+
+    @pytest.mark.parametrize("url", ["/v1/chat/completions", "/v1/responses"])
+    def test_passthrough_row_keeps_row_level_drop_params_out_of_the_model_input(self, url: str):
+        result: Final = BedrockFilesConfig().transform_openai_jsonl_content_to_bedrock_jsonl_content(
+            [self._nova_row(url, "openai.gpt-oss-120b-1:0", {"drop_params": True})]
+        )
+
+        assert "drop_params" not in result[0]["modelInput"]
+
+    @pytest.mark.parametrize(
+        "row_drop_params, deployment_drop_params, drops",
+        [(True, False, True), ("true", False, True), (None, True, True), (None, False, False), ("false", False, False)],
+    )
+    def test_drop_params_decides_whether_a_param_nova_rejects_fails_or_drops_from_an_uploaded_nova_row(
+        self, row_drop_params: bool | str | None, deployment_drop_params: bool, drops: bool
+    ):
+        tool: Final = {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}
+        row_params: Final = {
+            "tools": [tool],
+            "tool_choice": "none",
+            **({} if row_drop_params is None else {"drop_params": row_drop_params}),
+        }
+        row_bytes: Final = json.dumps(self._nova_row(body_params=row_params)).encode()
+
+        def upload() -> Mapping[str, object]:
+            request: Final = BedrockFilesConfig().transform_create_file_request(
+                model="us.amazon.nova-pro-v1:0",
+                create_file_data={"file": ("batch.jsonl", row_bytes, "application/jsonl"), "purpose": "batch"},
+                optional_params={
+                    "aws_access_key_id": "test-key-id",
+                    "aws_secret_access_key": "test-secret",
+                    "aws_region_name": "us-west-2",
+                },
+                litellm_params={"s3_bucket_name": "litellm-batch-bucket", "drop_params": deployment_drop_params},
+            )
+            assert isinstance(request, dict)
+            return json.loads(request["data"])
+
+        if not drops:
+            with pytest.raises(litellm.UnsupportedParamsError, match="tool_choice"):
+                upload()
+            return
+
+        tool_config: Final = upload()["modelInput"]["toolConfig"]
+        assert tool_config["tools"]
+        assert "toolChoice" not in tool_config
 
     def test_nova_text_only_uses_converse_format(self):
         """
@@ -1427,6 +1713,7 @@ class TestBedrockFilesEmbeddingTransformation:
             BedrockFilesConfig._transform_batch_body_to_chat_body(
                 {"model": "bedrock/amazon.titan-embed-text-v2:0", "input": "hi"},
                 BedrockBatchRecordKind.EMBEDDING,
+                drop_params=False,
             )
 
     def test_explicit_chat_url_with_input_body_short_circuits_to_chat(self):
@@ -2023,6 +2310,31 @@ class TestBedrockBatchAnthropicRowParams:
         assert "json_mode" not in model_input
         assert "response_format" not in model_input
         assert ("output_config" in model_input) == (response_format["type"] == "json_schema")
+
+    @pytest.mark.parametrize(
+        ("model", "native_output"),
+        [("bedrock/us.anthropic.claude-opus-4-8", False), (MODEL, True)],
+        ids=["opt_in_native_output_model", "native_output_model"],
+    )
+    def test_thinking_json_schema_rows_use_native_output_only_on_models_that_always_take_it(
+        self, local_model_cost_map, model, native_output
+    ):
+        model_input: Final = self._transform(
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "Weather in Paris?"}],
+                "thinking": {"type": "adaptive"},
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "weather", "schema": self.PARAMETERS},
+                },
+            },
+            model=model,
+        )
+        tool_names: Final = frozenset(tool["name"] for tool in model_input.get("tools", []))
+
+        assert ("format" in model_input.get("output_config", {})) is native_output
+        assert (tool_names == {"json_tool_call"}) is not native_output
 
     def test_provider_native_params_still_pass_through(self):
         model_input = self._transform(
@@ -4286,3 +4598,441 @@ def test_transform_file_content_request_signs_with_the_s3_pair_from_litellm_para
     assert _authorization(litellm_params[S3_SIGNED_REQUEST_HEADERS_PARAM]).startswith(
         "AWS4-HMAC-SHA256 Credential=AKIAS3ONLY/"
     )
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
+async def test_async_create_file(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signing_time: Final = datetime(2026, 10, 10, tzinfo=timezone.utc)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test-access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+    monkeypatch.setenv("AWS_REGION", "us-west-2")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    monkeypatch.setattr("botocore.auth.get_current_datetime", lambda: signing_time)
+    put_route: Final = respx_mock.put(
+        url__regex=(
+            r"https://s3\.us-west-2\.amazonaws\.com/"
+            r"litellm-proxy-941277531214/.+\.jsonl$"
+        )
+    ).respond(status_code=200)
+
+    class BatchFile(BytesIO):
+        name: str = "bedrock_batch_completions.jsonl"
+
+    file_obj: Final = await litellm.acreate_file(
+        file=BatchFile((Path(__file__).parent / "input_batch_completions.jsonl").read_bytes()),
+        purpose="batch",
+        custom_llm_provider="bedrock",
+        s3_bucket_name="litellm-proxy-941277531214",
+    )
+
+    request: Final = put_route.calls.last.request
+    assert str(request.url).startswith(
+        "https://s3.us-west-2.amazonaws.com/litellm-proxy-941277531214/"
+    )
+    assert "/litellm-bedrock-files-us.anthropic.claude-haiku-4-5-20251001-v1-0-" in str(request.url)
+    assert str(request.url).endswith(".jsonl")
+    assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256")
+    assert b'"recordId"' in request.content
+    assert file_obj.id.startswith(
+        "s3://litellm-proxy-941277531214/litellm-bedrock-files-"
+    )
+    assert file_obj.filename.endswith(".jsonl")
+
+
+_HOSTED_MCP_TOOL: Final = {
+    "type": "mcp",
+    "server_label": "deepwiki",
+    "server_url": "https://mcp.deepwiki.com/mcp",
+    "require_approval": "never",
+}
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+}
+_BATCH_MODELS: Final = (
+    "bedrock/us.amazon.nova-pro-v1:0",
+    "bedrock/us.anthropic.claude-sonnet-4-6",
+    "bedrock/openai.gpt-oss-120b-1:0",
+)
+
+
+def _uploaded_row(
+    model: str, url: str, body: Mapping[str, object], deployment_drop_params: bool | None
+) -> Mapping[str, object]:
+    upload: Final = BedrockFilesConfig().transform_create_file_request(
+        model="",
+        create_file_data={
+            "file": (
+                "batch.jsonl",
+                json.dumps({"custom_id": "row-1", "method": "POST", "url": url, "body": body}).encode(),
+                "application/jsonl",
+            ),
+            "purpose": "batch",
+        },
+        optional_params={
+            "aws_access_key_id": "test-key-id",
+            "aws_secret_access_key": "test-secret",
+            "aws_region_name": "us-west-2",
+        },
+        litellm_params={
+            "s3_bucket_name": "litellm-batch-bucket",
+            "model": model,
+            **({} if deployment_drop_params is None else {"drop_params": deployment_drop_params}),
+        },
+    )
+    return json.loads(upload["data"])["modelInput"]
+
+
+def _uploaded_hosted_mcp_row(
+    model: str, row_drop_params: object, deployment_drop_params: bool | None
+) -> Mapping[str, object]:
+    body: Final = {
+        "model": model,
+        "max_tokens": 10,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL],
+        "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+        **({} if row_drop_params is None else {"drop_params": row_drop_params}),
+    }
+    return _uploaded_row(model, "/v1/chat/completions", body, deployment_drop_params)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params"), [(None, True), (True, None)], ids=["deployment", "row"]
+)
+def test_batch_row_drops_a_hosted_mcp_tool_and_its_tool_choice_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, row_drop_params: bool | None, deployment_drop_params: bool | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    model_input: Final = _uploaded_hosted_mcp_row(model, row_drop_params, deployment_drop_params)
+
+    assert "get_weather" in json.dumps(model_input)
+    assert "deepwiki" not in json.dumps(model_input)
+    assert "drop_params" not in model_input
+
+
+_ROW_VALUE_KEEPS_DROPPING_OFF: Final = "this row sets `drop_params` to a value that does not turn dropping on"
+_SET_DROP_PARAMS_ANYWHERE: Final = (
+    "on the row, in `router_settings.default_litellm_params`, or on the deployment the upload names, to drop it."
+)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params", "advice", "misleading_advice"),
+    [
+        (None, None, _SET_DROP_PARAMS_ANYWHERE, "this row sets"),
+        (False, True, _ROW_VALUE_KEEPS_DROPPING_OFF, "router_settings"),
+        ("no", True, _ROW_VALUE_KEEPS_DROPPING_OFF, "drop_params: false"),
+        (0, True, _ROW_VALUE_KEEPS_DROPPING_OFF, "drop_params: false"),
+    ],
+    ids=["unset", "row_false_wins", "row_no_wins", "row_zero_wins"],
+)
+def test_batch_row_with_a_hosted_mcp_tool_is_refused_with_advice_that_matches_why_it_was_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    row_drop_params: object,
+    deployment_drop_params: bool | None,
+    advice: str,
+    misleading_advice: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.UnsupportedParamsError) as exc_info:
+        _uploaded_hosted_mcp_row(model, row_drop_params, deployment_drop_params)
+
+    assert exc_info.value.status_code == 400
+    assert "`deepwiki`" in exc_info.value.message
+    assert advice in exc_info.value.message
+    assert misleading_advice not in exc_info.value.message
+    assert "litellm_proxy/mcp" not in exc_info.value.message
+
+
+_PASSTHROUGH_BATCH_MODEL: Final = "bedrock/openai.gpt-oss-120b-1:0"
+
+
+_RESPONSES_WEATHER_TOOL: Final = {
+    "type": "function",
+    "name": "get_weather",
+    "parameters": {"type": "object", "properties": {}},
+}
+
+
+@pytest.mark.parametrize("model", (*_BATCH_MODELS, _PASSTHROUGH_BATCH_MODEL))
+@pytest.mark.parametrize(
+    ("row_drop_params", "deployment_drop_params"), [(None, True), (True, None)], ids=["deployment", "row"]
+)
+def test_batch_responses_row_drops_a_tool_choice_that_forces_the_dropped_hosted_mcp_server(
+    monkeypatch: pytest.MonkeyPatch, model: str, row_drop_params: bool | None, deployment_drop_params: bool | None
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    body: Final = {
+        "model": model,
+        "input": "hi",
+        "max_output_tokens": 10,
+        "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL],
+        "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+        **({} if row_drop_params is None else {"drop_params": row_drop_params}),
+    }
+
+    model_input: Final = json.dumps(_uploaded_row(model, "/v1/responses", body, deployment_drop_params))
+
+    assert "get_weather" in model_input
+    assert "deepwiki" not in model_input
+    assert "toolChoice" not in model_input
+    assert "tool_choice" not in model_input
+    assert "drop_params" not in model_input
+
+
+_CHAT_ROW: Final = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 10}
+_FORCE_DEEPWIKI: Final = {"type": "mcp", "server_label": "deepwiki"}
+_FORCE_DOCS: Final = {"type": "mcp", "server_label": "docs"}
+_RESPONSES_ROW: Final = {"input": "hi", "max_output_tokens": 10}
+_REAL_TIME_MCP_CHOICE_REFUSAL: Final = (
+    "tool_choice type 'mcp' forces an OpenAI hosted tool and is only supported for azure, litellm_proxy, openai"
+)
+_REAL_TIME_CALLS: Final = MappingProxyType(
+    {"/v1/chat/completions": litellm.completion, "/v1/responses": litellm.responses}
+)
+
+
+@pytest.mark.parametrize("model", _BATCH_MODELS)
+@pytest.mark.parametrize(
+    ("url", "body", "drop_params", "cause"),
+    [
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL], "tool_choice": _FORCE_DOCS},
+            True,
+            "This request sends no hosted MCP tool with server_label `docs`. Send that tool or remove the tool_choice.",
+            id="chat-another-server",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`. "
+            "Send that tool or remove the tool_choice.",
+            id="chat-no-mcp-tool",
+        ),
+        pytest.param(
+            "/v1/chat/completions",
+            {**_CHAT_ROW, "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            False,
+            "Set drop_params to true to drop this tool_choice together with the hosted MCP tool `deepwiki`, "
+            "or remove both.",
+            id="chat-drop-params-off",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {**_RESPONSES_ROW, "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL], "tool_choice": _FORCE_DOCS},
+            True,
+            "This request sends no hosted MCP tool with server_label `docs`. Send that tool or remove the tool_choice.",
+            id="responses-another-server",
+        ),
+        pytest.param(
+            "/v1/responses",
+            {**_RESPONSES_ROW, "tools": [_RESPONSES_WEATHER_TOOL], "tool_choice": _FORCE_DEEPWIKI},
+            True,
+            "This request sends no hosted MCP tool with server_label `deepwiki`. "
+            "Send that tool or remove the tool_choice.",
+            id="responses-no-mcp-tool",
+        ),
+    ],
+)
+def test_batch_row_is_refused_like_a_real_time_call_when_drop_params_cannot_drop_its_mcp_tool_choice(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, body: Mapping[str, object], drop_params: bool, cause: str
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    with pytest.raises(litellm.BadRequestError) as batch:
+        _uploaded_row(model, url, {"model": model, **body}, drop_params)
+    with pytest.raises(litellm.BadRequestError) as real_time:
+        _REAL_TIME_CALLS[url](
+            model=model, **body, drop_params=drop_params, api_key="test-bedrock-token", aws_region_name="us-west-2"
+        )
+
+    assert batch.value.status_code == 400
+    assert _REAL_TIME_MCP_CHOICE_REFUSAL in batch.value.message
+    assert batch.value.message.endswith(f"custom_llm_provider=bedrock. {cause}")
+    assert real_time.value.message.endswith(f"custom_llm_provider=bedrock. {cause}")
+
+
+@pytest.mark.parametrize("model", (*_BATCH_MODELS, _PASSTHROUGH_BATCH_MODEL))
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [
+        (
+            "/v1/chat/completions",
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 10,
+                "tools": [_HOSTED_MCP_TOOL, _WEATHER_TOOL],
+                "tool_choice": {"type": "function", "function": {"name": "deepwiki"}},
+            },
+        ),
+        (
+            "/v1/responses",
+            {
+                "input": "hi",
+                "max_output_tokens": 10,
+                "tools": [_HOSTED_MCP_TOOL, _RESPONSES_WEATHER_TOOL],
+                "tool_choice": {"type": "mcp", "server_label": "deepwiki"},
+            },
+        ),
+    ],
+    ids=["chat", "responses"],
+)
+def test_batch_row_with_a_null_drop_params_takes_its_deployments_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str, url: str, body: Mapping[str, object]
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+
+    model_input: Final = json.dumps(_uploaded_row(model, url, {"model": model, **body, "drop_params": None}, True))
+
+    assert "get_weather" in model_input
+    assert "deepwiki" not in model_input
+    assert "drop_params" not in model_input
+
+
+
+
+_VALID_BATCH_LINE: Final = json.dumps(
+    {
+        "custom_id": "req-1",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "bedrock/amazon.nova-pro-v1:0",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 10,
+        },
+    }
+)
+_BATCH_S3_IMAGE: Final = "s3://media-bucket/dir/cat.png"
+_BATCH_S3_MEDIA_REFUSAL: Final = (
+    f"Batch input file line 2 has s3:// media URLs ({_BATCH_S3_IMAGE}). "
+    "LiteLLM does not accept s3:// media URLs in Bedrock batch files, so send the media inline as base64 data"
+)
+_CHAT_BATCH_LINE_WITH_AN_S3_IMAGE: Final = json.dumps(
+    {
+        "custom_id": "req-2",
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "body": {
+            "model": "bedrock/amazon.nova-pro-v1:0",
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": _BATCH_S3_IMAGE}}]}],
+        },
+    }
+)
+_S3_IMAGE_PART: Final = {"type": "image_url", "image_url": {"url": _BATCH_S3_IMAGE}}
+_OTHER_BATCH_S3_IMAGE: Final = "s3://media-bucket/dir/dog.png"
+_BATCH_TWO_S3_MEDIA_REFUSAL: Final = _BATCH_S3_MEDIA_REFUSAL.replace(
+    f"({_BATCH_S3_IMAGE})", f"({_BATCH_S3_IMAGE}, {_OTHER_BATCH_S3_IMAGE})"
+)
+
+
+def _nova_chat_batch_line(custom_id: str, **body: object) -> str:
+    return json.dumps(
+        {
+            "custom_id": custom_id,
+            "method": "POST",
+            "url": "/v1/chat/completions",
+            "body": {"model": "bedrock/amazon.nova-pro-v1:0", **body},
+        }
+    )
+
+
+_CHAT_BATCH_LINE_WITH_THE_SAME_S3_IMAGE_TWICE: Final = _nova_chat_batch_line(
+    "req-2", messages=[{"role": "user", "content": [_S3_IMAGE_PART, _S3_IMAGE_PART]}]
+)
+_CHAT_BATCH_LINE_WITH_TWO_S3_IMAGES: Final = _nova_chat_batch_line(
+    "req-2",
+    messages=[
+        {
+            "role": "user",
+            "content": [_S3_IMAGE_PART, {"type": "image_url", "image_url": {"url": _OTHER_BATCH_S3_IMAGE}}],
+        }
+    ],
+)
+_RESPONSES_BATCH_LINE_WITH_AN_S3_IMAGE: Final = json.dumps(
+    {
+        "custom_id": "req-2",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {
+            "model": "bedrock/amazon.nova-pro-v1:0",
+            "input": [{"role": "user", "content": [{"type": "input_image", "image_url": _BATCH_S3_IMAGE}]}],
+        },
+    }
+)
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("s3_media_line", "expected_message"),
+    (
+        pytest.param(_CHAT_BATCH_LINE_WITH_AN_S3_IMAGE, _BATCH_S3_MEDIA_REFUSAL, id="chat-s3-image"),
+        pytest.param(_RESPONSES_BATCH_LINE_WITH_AN_S3_IMAGE, _BATCH_S3_MEDIA_REFUSAL, id="responses-s3-image"),
+        pytest.param(
+            _CHAT_BATCH_LINE_WITH_THE_SAME_S3_IMAGE_TWICE, _BATCH_S3_MEDIA_REFUSAL, id="chat-repeated-s3-image"
+        ),
+        pytest.param(_CHAT_BATCH_LINE_WITH_TWO_S3_IMAGES, _BATCH_TWO_S3_MEDIA_REFUSAL, id="chat-two-s3-images"),
+    ),
+)
+async def test_create_file_refuses_a_batch_line_with_s3_media_with_a_400_before_uploading(
+    respx_mock: respx.MockRouter, s3_media_line: str, expected_message: str
+) -> None:
+    put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
+
+    with pytest.raises(BedrockError) as exc_info:
+        await litellm.acreate_file(
+            file=("batch.jsonl", f"{_VALID_BATCH_LINE}\n{s3_media_line}\n".encode(), "application/jsonl"),
+            purpose="batch",
+            custom_llm_provider="bedrock",
+            s3_bucket_name="litellm-batch-bucket",
+            aws_region_name="us-west-2",
+            aws_access_key_id="test-access-key",
+            aws_secret_access_key="test-secret-key",
+        )
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.message == expected_message
+    assert not put_route.called
+
+
+@pytest.mark.usefixtures(httpx_transport.__name__)
+@pytest.mark.asyncio
+async def test_create_file_uploads_s3_values_that_no_converse_record_sends_as_an_s3_source(
+    respx_mock: respx.MockRouter,
+) -> None:
+    put_route: Final = respx_mock.put(url__regex=r"https://s3\..+").respond(status_code=200)
+    passthrough_messages: Final = [{"role": "user", "content": [_S3_IMAGE_PART]}]
+    passthrough_line: Final = _nova_chat_batch_line(
+        "req-1", model="bedrock/openai.gpt-oss-120b-1:0", max_tokens=10, messages=passthrough_messages
+    )
+    metadata_only_line: Final = _nova_chat_batch_line(
+        "req-2", messages=[{"role": "user", "content": "Hello"}], max_tokens=10, metadata={"url": _BATCH_S3_IMAGE}
+    )
+
+    await litellm.acreate_file(
+        file=("batch.jsonl", f"{passthrough_line}\n{metadata_only_line}\n".encode(), "application/jsonl"),
+        purpose="batch",
+        custom_llm_provider="bedrock",
+        s3_bucket_name="litellm-batch-bucket",
+        aws_region_name="us-west-2",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+    )
+
+    passthrough_record, metadata_only_record = (
+        json.loads(line) for line in put_route.calls.last.request.content.decode().splitlines()
+    )
+    assert passthrough_record["modelInput"]["messages"] == passthrough_messages
+    assert metadata_only_record["recordId"] == "req-2"

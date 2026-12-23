@@ -23,7 +23,7 @@ Tests cover:
 
 import json
 import time
-from typing import Optional
+from typing import Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -41,7 +41,7 @@ from litellm.proxy.guardrails.guardrail_hooks.headroom.headroom import (
 from litellm.proxy.spend_tracking.compression_savings import (
     extract_compression_saved_tokens,
 )
-from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY
+from litellm.types.integrations.custom_logger import HEADROOM_CONVERTED_STREAM_KEY, HEADROOM_STREAM_OPTIONS_KEY
 from litellm.types.utils import (
     CallTypes,
     GenericGuardrailAPIInputs,
@@ -951,6 +951,153 @@ async def test_anthropic_assistant_history_never_reaches_compression_service(gua
     assert sent["messages"][1]["content"] == "Earlier follow-up. " + "B" * 5000
     assert table not in json.dumps(sent["messages"])
     assert result["messages"][1]["content"] == [{"type": "text", "text": table}]
+
+
+@pytest.mark.asyncio
+async def test_responses_retrieve_result_in_a_long_namespace_never_reaches_compression_service(
+    guardrail: HeadroomGuardrail,
+):
+    """The Responses bridge truncates a qualified tool name over 64 chars, which
+    drops the ``__headroom_retrieve`` suffix from the chat view, so the hold-back
+    has to pair the result with the call id read from the raw ``input``."""
+    from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
+
+    expansion: Final = "Recovered original content. " + "R" * 5000
+    responses_input: Final = [
+        {"type": "message", "role": "user", "content": "Earlier question. " + "A" * 5000},
+        {
+            "type": "function_call",
+            "call_id": "call_retrieve",
+            "name": HEADROOM_RETRIEVE_TOOL_NAME,
+            "namespace": "mcp__" + "s" * 45,
+            "arguments": json.dumps({"hash": "b573993006976af767214fac"}),
+        },
+        {"type": "function_call_output", "call_id": "call_retrieve", "output": expansion},
+        {"type": "message", "role": "assistant", "content": "The recovered content is a log."},
+        {"type": "message", "role": "user", "content": "Quote its first line."},
+    ]
+
+    def _echo(**kwargs):
+        return _make_compress_response(json.loads(json.dumps(kwargs["json"]["messages"])))
+
+    data: Final = {"model": "gpt-5.6", "input": json.loads(json.dumps(responses_input))}
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_echo) as post:
+        await OpenAIResponsesHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    sent: Final = json.dumps(post.call_args.kwargs["json"]["messages"])
+    assert "Earlier question" in sent
+    assert expansion not in sent
+
+
+CLAUDE_CODE_TICKETS: Final = json.dumps([{"id": i, "title": f"Ticket {i}", "status": "open"} for i in range(500)])
+
+
+@pytest.fixture
+def model_groups() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "best-sonnet", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}},
+            {"model_name": "best-gpt", "litellm_params": {"model": "openai/gpt-5.6"}},
+            {"model_name": "best-mixed", "litellm_params": {"model": "openai/gpt-5.6"}},
+            {"model_name": "best-mixed", "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"}},
+            {"model_name": "best-flash", "litellm_params": {"model": "gemini/gemini-3.8-flash"}},
+            {
+                "model_name": "best-arn",
+                "litellm_params": {
+                    "model": "bedrock/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+                },
+            },
+            {
+                "model_name": "model_name_team-1_sonnet",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-sonnet-5-5"},
+                "model_info": {"id": "team-sonnet", "team_id": "team-1", "team_public_model_name": "team-sonnet"},
+            },
+        ]
+    )
+
+
+def _claude_code_request(model: str, team_id: str | None = None) -> dict[str, object]:
+    return {
+        "model": model,
+        "metadata": {"user_api_key_team_id": team_id},
+        "system": [{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [
+            {
+                "name": "search_tickets",
+                "description": "Search the ticket tracker",
+                "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}},
+            }
+        ],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "List the open tickets."}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "search_tickets", "input": {"query": "status:open"}}
+                ],
+            },
+            {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": CLAUDE_CODE_TICKETS}],
+            },
+            {"role": "assistant", "content": [{"type": "text", "text": "There are 500 open tickets."}]},
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "Which ones are P1?", "cache_control": {"type": "ephemeral"}}],
+            },
+        ],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "team_id"),
+    [
+        pytest.param("best-sonnet", None, id="alias"),
+        pytest.param("best-mixed", None, id="group_with_one_claude_deployment"),
+        pytest.param("best-flash", None, id="gemini_alias"),
+        pytest.param("best-arn", None, id="bedrock_arn_alias"),
+        pytest.param("team-sonnet", "team-1", id="team"),
+    ],
+)
+async def test_claude_code_cached_prefix_is_never_compressed_on_an_alias_that_caches(
+    guardrail: HeadroomGuardrail, model_groups: litellm.Router, model: str, team_id: str | None
+):
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    data: Final = _claude_code_request(model, team_id)
+    client_request: Final = json.loads(json.dumps(data))
+    reached_compression_service: Final = AssertionError("the cached prefix was sent to the compression service")
+
+    with patch.object(
+        guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=reached_compression_service
+    ) as mock_post:
+        result = await AnthropicMessagesHandler(deployment_lookup=lambda: model_groups).process_input_messages(
+            data=data, guardrail_to_apply=guardrail
+        )
+
+    mock_post.assert_not_awaited()
+    assert result["messages"] == client_request["messages"]
+
+
+@pytest.mark.asyncio
+async def test_claude_code_history_is_compressed_on_an_alias_that_ignores_cache_control(
+    guardrail: HeadroomGuardrail, model_groups: litellm.Router
+):
+    from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
+
+    sent: Final[dict[str, object]] = {}
+
+    def _echo(**kwargs):
+        sent["messages"] = kwargs["json"]["messages"]
+        return _make_compress_response(json.loads(json.dumps(sent["messages"])))
+
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_echo):
+        await AnthropicMessagesHandler(deployment_lookup=lambda: model_groups).process_input_messages(
+            data=_claude_code_request("best-gpt"), guardrail_to_apply=guardrail
+        )
+
+    assert {"role": "tool", "tool_call_id": "tu_1", "content": CLAUDE_CODE_TICKETS} in sent["messages"]
 
 
 def test_has_headroom_retrieve_tool_recognizes_anthropic_native_shape():
@@ -2009,6 +2156,45 @@ async def test_apply_guardrail_sends_textless_parts_rows_unflattened(
 
 
 @pytest.mark.asyncio
+async def test_sdk_echoed_null_tool_calls_never_reach_compression_service(guardrail: HeadroomGuardrail):
+    """LIT-6921: OpenAI SDK assistant messages echoed back as history carry
+    ``"tool_calls": null``, which headroom-ai 0.27-0.30 answer with a 503. The
+    chat handler sends no row carrying that null and forwards the echoed rows
+    unchanged."""
+    from openai.types.chat import ChatCompletionMessage
+
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+
+    def _sdk_assistant(**fields: object) -> dict:
+        return ChatCompletionMessage.model_validate({"role": "assistant", **fields}).model_dump()
+
+    tool_call = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+    history = [
+        {"role": "user", "content": "E" * 5000},
+        _sdk_assistant(content=None, tool_calls=[tool_call]),
+        {"role": "tool", "tool_call_id": "call_1", "content": "R" * 5000},
+        _sdk_assistant(content="summary"),
+        {"role": "user", "content": "F" * 5000},
+        _sdk_assistant(content="noted"),
+        {"role": "user", "content": "and now?"},
+    ]
+    assert history[3]["tool_calls"] is None
+    sent: dict = {}
+
+    def _echo(**kwargs):
+        sent["messages"] = kwargs["json"]["messages"]
+        return _make_compress_response(json.loads(json.dumps(sent["messages"])))
+
+    data = {"model": "claude-sonnet-5", "messages": json.loads(json.dumps(history))}
+    with patch.object(guardrail.async_handler, "post", new_callable=AsyncMock, side_effect=_echo):
+        result = await OpenAIChatCompletionsHandler().process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert [row["role"] for row in sent["messages"]] == ["user", "tool", "user"]
+    assert all(row.get("tool_calls", []) is not None for row in sent["messages"])
+    assert [result["messages"][index] for index in (1, 3, 5)] == [history[index] for index in (1, 3, 5)]
+
+
+@pytest.mark.asyncio
 async def test_fail_open_returns_original_parts_shapes():
     guardrail = _make_guardrail(unreachable_fallback="fail_open")
     inputs = GenericGuardrailAPIInputs(
@@ -2169,6 +2355,28 @@ async def test_pre_call_deployment_hook_converts_stream_only_for_ccr_chat_comple
     assert result["stream"] is False
     assert result[HEADROOM_CONVERTED_STREAM_KEY] is True
     assert kwargs["stream"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", (CallTypes.acompletion, CallTypes.aresponses))
+async def test_pre_call_deployment_hook_moves_stream_options_off_the_forced_non_stream_call(
+    guardrail: HeadroomGuardrail, call_type: CallTypes
+):
+    stream_options: Final = {"include_usage": True}
+    kwargs: Final[dict[str, object]] = {
+        "model": "gpt-4o",
+        "stream": True,
+        "stream_options": stream_options,
+        "tools": [_retrieve_tool_definition()],
+    }
+
+    result: Final = await guardrail.async_pre_call_deployment_hook(kwargs=kwargs, call_type=call_type)
+
+    assert result is not None
+    assert result["stream"] is False
+    assert "stream_options" not in result
+    assert result[HEADROOM_STREAM_OPTIONS_KEY] == stream_options
+    assert kwargs["stream_options"] == stream_options
 
 
 @pytest.mark.asyncio
