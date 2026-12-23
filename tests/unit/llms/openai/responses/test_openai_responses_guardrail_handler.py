@@ -8,6 +8,7 @@ with guardrail transformations.
 import copy
 import json
 from collections.abc import Callable
+from itertools import chain
 from typing import Any, Final, List, Literal, Optional, Tuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -32,13 +33,21 @@ from litellm.llms.openai.responses.guardrail_translation.handler import (
     OpenAIResponsesHandler,
 )
 from litellm.llms.openai.responses.guardrail_translation.tool_merge import merge_guardrailed_tools
+from litellm.litellm_core_utils.tool_fields import chat_member_name
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy.guardrails.guardrail_hooks.generic_guardrail_api import GenericGuardrailAPI
 from litellm.types.llms.openai import ChatCompletionToolCallChunk
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
 )
 from litellm.types.llms.openai import ResponsesAPIResponse
-from litellm.types.responses.main import CustomToolCallOutputItem, GenericResponseOutputItem, OutputText
+from litellm.responses.litellm_completion_transformation.tool_search import build_tool_search_call
+from litellm.types.responses.main import (
+    CustomToolCallOutputItem,
+    GenericResponseOutputItem,
+    OutputText,
+    OutputToolSearchCall,
+)
 from litellm.types.utils import CallTypes, GenericGuardrailAPIInputs
 
 
@@ -88,6 +97,22 @@ class RecordingMaskingGuardrail(MockGuardrail):
         return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
 
 
+class ToolCallRecordingGuardrail(CustomGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.seen_tool_calls: list[object] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen_tool_calls.extend(inputs.get("tool_calls", []))
+        return inputs
+
+
 class LastTextDroppingGuardrail(CustomGuardrail):
     async def apply_guardrail(
         self,
@@ -133,6 +158,40 @@ class PersimmonMaskingGuardrail(CustomGuardrail):
                     "arguments": tool_call["function"]["arguments"].replace("persimmon", "[MASKED]"),
                 },
             }
+            for tool_call in inputs.get("tool_calls", [])
+        ]
+        return {**inputs, "tool_calls": tool_calls}
+
+
+class RecordingPersimmonMaskingGuardrail(PersimmonMaskingGuardrail):
+    def __init__(self, guardrail_name: str) -> None:
+        super().__init__(guardrail_name=guardrail_name)
+        self.seen_tool_calls: list[tuple[str, str]] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        self.seen_tool_calls.extend(
+            (tool_call["function"]["name"], tool_call["function"]["arguments"])
+            for tool_call in inputs.get("tool_calls", [])
+        )
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+class ArgumentsRedactingGuardrail(CustomGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict,
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        tool_calls = [
+            {**tool_call, "function": {**tool_call["function"], "arguments": "[REDACTED]"}}
             for tool_call in inputs.get("tool_calls", [])
         ]
         return {**inputs, "tool_calls": tool_calls}
@@ -502,6 +561,139 @@ class TestSkipSystemMessageScopesInstructions:
             ("user", [COMPRESSED_MARKER]),
             ("user", ["What is the codename?"]),
         ]
+
+
+_WEATHER_CALL: Final = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{}"}
+_WEATHER_OUTPUT: Final = {"type": "function_call_output", "call_id": "call_1", "output": "answered"}
+
+
+def _unmatched_output(output: object, call_id: object = None, **fields: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": call_id, "output": output, **fields}
+
+
+async def _masked(
+    items: list[dict[str, object]], guardrail: RecordingMaskingGuardrail, **request: object
+) -> dict[str, object]:
+    return await OpenAIResponsesHandler().process_input_messages(
+        {"model": "claude-opus-5-5", "input": copy.deepcopy(items), **request}, guardrail
+    )
+
+
+class TestUnmatchedToolOutputsReachTextsGuardrails:
+    """A tool output that answers no call reaches the model as a user message, so its text is scanned and rewritten."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("call_id", [None, "", "call_from_an_old_session"])
+    async def test_unmatched_output_is_scanned_in_item_order_and_rewritten_in_place(self, call_id: object) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked(
+            [
+                {"role": "user", "content": "first"},
+                _unmatched_output("SECRET", call_id),
+                {"role": "user", "content": [{"type": "input_text", "text": "last"}]},
+            ],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["first", "SECRET", "last"]]
+        assert result["input"] == [
+            {"role": "user", "content": "first [GUARDRAILED]"},
+            _unmatched_output("SECRET [GUARDRAILED]", call_id),
+            {"role": "user", "content": [{"type": "input_text", "text": "last [GUARDRAILED]"}]},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_heartbeat_that_is_the_whole_input_is_scanned(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked([_unmatched_output("SECRET")], guardrail)
+
+        assert guardrail.seen_texts == [["SECRET"]]
+        assert result["input"] == [_unmatched_output("SECRET [GUARDRAILED]")]
+
+    @pytest.mark.asyncio
+    async def test_answered_output_stays_unscanned_when_reasoning_sits_between_it_and_its_call(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        reasoning: Final = {"type": "reasoning", "id": "rs_1", "summary": []}
+
+        result: Final = await _masked(
+            [
+                {"role": "user", "content": "weather"},
+                _WEATHER_CALL,
+                reasoning,
+                _WEATHER_OUTPUT,
+                _unmatched_output("SECRET"),
+            ],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["weather", "SECRET"]]
+        assert result["input"][3] == _WEATHER_OUTPUT
+
+    @pytest.mark.asyncio
+    async def test_each_text_part_is_rewritten_and_other_parts_stay(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        image: Final = {"type": "input_image", "image_url": "https://example.com/map.png"}
+
+        result: Final = await _masked(
+            [_unmatched_output([{"type": "input_text", "text": "a"}, image, {"type": "input_text", "text": "b"}])],
+            guardrail,
+        )
+
+        assert guardrail.seen_texts == [["a", "b"]]
+        assert result["input"][0]["output"] == [
+            {"type": "input_text", "text": "a [GUARDRAILED]"},
+            image,
+            {"type": "input_text", "text": "b [GUARDRAILED]"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_dict_output_is_scanned_as_json_and_becomes_the_rewritten_text(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        result: Final = await _masked([_unmatched_output({"code": "SECRET"})], guardrail)
+
+        assert result["input"][0]["output"] == '{"code": "SECRET"} [GUARDRAILED]'
+
+    @pytest.mark.asyncio
+    async def test_dict_output_the_guardrail_leaves_alone_stays_a_dict(self) -> None:
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {"model": "claude-opus-5-5", "input": [_unmatched_output({"code": "fine"})]},
+            ToolCallRecordingGuardrail(guardrail_name="test"),
+        )
+
+        assert result["input"] == [_unmatched_output({"code": "fine"})]
+
+    @pytest.mark.asyncio
+    async def test_stored_follow_up_scans_only_the_output_with_no_call_id(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+
+        await _masked(
+            [_unmatched_output("stored answer", "call_in_the_stored_turn"), _unmatched_output("SECRET")],
+            guardrail,
+            previous_response_id="resp_1",
+        )
+
+        assert guardrail.seen_texts == [["SECRET"]]
+
+    @pytest.mark.asyncio
+    async def test_a_role_on_the_output_does_not_hide_it_when_system_messages_are_skipped(self) -> None:
+        guardrail: Final = _skipping_system(RecordingMaskingGuardrail(guardrail_name="test"))
+
+        await _masked([_unmatched_output("SECRET", role="system")], guardrail)
+
+        assert guardrail.seen_texts == [["SECRET"]]
+
+    @pytest.mark.asyncio
+    async def test_skip_tool_message_in_guardrail_keeps_the_output_out_of_the_scan(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        guardrail.skip_tool_message_in_guardrail = True
+
+        result: Final = await _masked([{"role": "user", "content": "hi"}, _unmatched_output("kept")], guardrail)
+
+        assert guardrail.seen_texts == [["hi"]]
+        assert result["input"][1] == _unmatched_output("kept")
 
 
 class TestOpenAIResponsesHandlerOutputProcessing:
@@ -898,10 +1090,7 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
         assert tool_call["id"] == "call_4SjsMeA6DUHwGKaE87ZojgOF"
         assert tool_call["type"] == "function"
         assert tool_call["function"]["name"] == "get_current_weather"
-        assert (
-            tool_call["function"]["arguments"]
-            == '{"location":"Boston, MA","unit":"celsius"}'
-        )
+        assert tool_call["function"]["arguments"] == '{"location":"Boston, MA","unit":"celsius"}'
         assert tool_call["index"] == 0
 
     def test_extract_tool_call_from_dict_format(self):
@@ -942,10 +1131,7 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
         assert tool_call["id"] == "call_4SjsMeA6DUHwGKaE87ZojgOF"
         assert tool_call["type"] == "function"
         assert tool_call["function"]["name"] == "get_current_weather"
-        assert (
-            tool_call["function"]["arguments"]
-            == '{"location":"Boston, MA","unit":"celsius"}'
-        )
+        assert tool_call["function"]["arguments"] == '{"location":"Boston, MA","unit":"celsius"}'
 
     @pytest.mark.parametrize(
         "output_item",
@@ -1065,6 +1251,49 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
         assert "name" not in result["output"][0]
 
     @pytest.mark.asyncio
+    async def test_process_output_response_scans_and_rewrites_a_tool_search_call(self):
+        handler = OpenAIResponsesHandler()
+        guardrail = RecordingPersimmonMaskingGuardrail(guardrail_name="mask")
+        response = ResponsesAPIResponse(
+            id="resp_1",
+            created_at=1,
+            model="claude-sonnet-5-5",
+            object="response",
+            status="completed",
+            output=[build_tool_search_call("srvtoolu_1", '{"query": "persimmon"}', "completed")],
+        )
+
+        result = await handler.process_output_response(response, guardrail)
+
+        assert guardrail.seen_tool_calls == [("tool_search", '{"query": "persimmon"}')]
+        search_call = result.output[0]
+        assert isinstance(search_call, OutputToolSearchCall)
+        assert search_call.arguments == {"query": "[MASKED]"}
+        assert search_call.call_id == "srvtoolu_1"
+        assert "name" not in search_call.model_dump()
+
+    @pytest.mark.asyncio
+    async def test_process_output_response_never_returns_original_search_arguments_after_a_non_json_rewrite(self):
+        response = ResponsesAPIResponse(
+            id="resp_1",
+            created_at=1,
+            model="claude-sonnet-5-5",
+            object="response",
+            status="completed",
+            output=[build_tool_search_call("srvtoolu_1", '{"query": "persimmon"}', "completed")],
+        )
+
+        result = await OpenAIResponsesHandler().process_output_response(
+            response, ArgumentsRedactingGuardrail(guardrail_name="redact")
+        )
+
+        search_call = result.output[0]
+        assert isinstance(search_call, OutputToolSearchCall)
+        assert search_call.arguments == {}
+        assert search_call.status == "incomplete"
+        assert "persimmon" not in result.model_dump_json()
+
+    @pytest.mark.asyncio
     async def test_process_output_response_with_tool_calls(self):
         """Test processing output response containing function tool calls"""
         handler = OpenAIResponsesHandler()
@@ -1095,6 +1324,39 @@ class TestOpenAIResponsesHandlerToolCallExtraction:
 
         assert exc_info.value.status_code == 400
         assert "Response blocked by guardrail" in str(exc_info.value.detail)
+
+    @pytest.mark.asyncio
+    async def test_namespaced_function_call_reaches_output_guardrails_in_the_unchanged_tool_call_shape(self):
+        guardrail: Final = ToolCallRecordingGuardrail(guardrail_name="recorder")
+        response: Final = ResponsesAPIResponse(
+            id="resp_namespaced",
+            created_at=1764901066,
+            model="gpt-5.5",
+            object="response",
+            status="completed",
+            output=[
+                ResponseFunctionToolCall(
+                    arguments='{"city":"Paris"}',
+                    call_id="call_namespaced",
+                    name="get_weather",
+                    namespace="weather_tools",
+                    type="function_call",
+                    id="fc_namespaced",
+                    status="completed",
+                )
+            ],
+        )
+
+        await OpenAIResponsesHandler().process_output_response(response, guardrail)
+
+        assert guardrail.seen_tool_calls == [
+            {
+                "id": "call_namespaced",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city":"Paris"}'},
+                "index": 0,
+            }
+        ]
 
     def test_extract_mixed_content_with_text_and_tool_calls(self):
         """Test extracting both text and tool calls from response"""
@@ -1481,9 +1743,7 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
                 logging_obj: Optional[Any] = None,
             ) -> GenericGuardrailAPIInputs:
                 texts = inputs.get("texts", [])
-                inputs["texts"] = [
-                    t.replace("<TOKEN_1>", "john@example.com") for t in texts
-                ]
+                inputs["texts"] = [t.replace("<TOKEN_1>", "john@example.com") for t in texts]
                 return inputs
 
         handler = OpenAIResponsesHandler()
@@ -1519,15 +1779,11 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
             litellm_logging_obj=None,
         )
 
-        completed_chunk = next(
-            c
-            for c in result
-            if isinstance(c, dict) and c.get("type") == "response.completed"
-        )
+        completed_chunk = next(c for c in result if isinstance(c, dict) and c.get("type") == "response.completed")
         output_text = completed_chunk["response"]["output"][0]["content"][0]["text"]
-        assert (
-            output_text == "send to john@example.com"
-        ), f"Expected PII token to be unmasked in response.completed output, got: {output_text!r}"
+        assert output_text == "send to john@example.com", (
+            f"Expected PII token to be unmasked in response.completed output, got: {output_text!r}"
+        )
 
     @pytest.mark.asyncio
     async def test_process_output_streaming_response_pass_through_unchanged(self):
@@ -1585,7 +1841,11 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
                 "content_index": 0,
                 "part": {"type": "output_text", "text": "hello world"},
             },
-            {"type": "response.output_item.done", "output_index": 0, "item": {**item, "content": [dict(c) for c in content]}},
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {**item, "content": [dict(c) for c in content]},
+            },
             {
                 "type": "response.completed",
                 "response": {
@@ -1646,15 +1906,29 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
 
         return [
             {"type": "response.output_item.added", "output_index": 0, "item": item("", "in_progress")},
-            {"type": "response.function_call_arguments.delta", "item_id": "fc_123", "output_index": 0, "delta": '{"fruit":'},
-            {"type": "response.function_call_arguments.delta", "item_id": "fc_123", "output_index": 0, "delta": ' "persimmon"}'},
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_123",
+                "output_index": 0,
+                "delta": '{"fruit":',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_123",
+                "output_index": 0,
+                "delta": ' "persimmon"}',
+            },
             {
                 "type": "response.function_call_arguments.done",
                 "item_id": "fc_123",
                 "output_index": 0,
                 "arguments": '{"fruit": "persimmon"}',
             },
-            {"type": "response.output_item.done", "output_index": 0, "item": item('{"fruit": "persimmon"}', "completed")},
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": item('{"fruit": "persimmon"}', "completed"),
+            },
             {
                 "type": "response.completed",
                 "response": {
@@ -1759,8 +2033,18 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         return [
             {"type": "response.output_item.added", "output_index": 0, "item": item("", "in_progress")},
             {"type": "response.custom_tool_call_input.delta", "item_id": "ctc_1", "output_index": 0, "delta": "echo "},
-            {"type": "response.custom_tool_call_input.delta", "item_id": "ctc_1", "output_index": 0, "delta": "persimmon"},
-            {"type": "response.custom_tool_call_input.done", "item_id": "ctc_1", "output_index": 0, "input": "echo persimmon"},
+            {
+                "type": "response.custom_tool_call_input.delta",
+                "item_id": "ctc_1",
+                "output_index": 0,
+                "delta": "persimmon",
+            },
+            {
+                "type": "response.custom_tool_call_input.done",
+                "item_id": "ctc_1",
+                "output_index": 0,
+                "input": "echo persimmon",
+            },
             {"type": "response.output_item.done", "output_index": 0, "item": item("echo persimmon", "completed")},
             {
                 "type": "response.completed",
@@ -1858,6 +2142,131 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         assert completed_event.response.output[0].name == "exec"
 
     @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_a_tool_search_call(self):
+        from litellm.types.llms.base import BaseLiteLLMOpenAIResponseObject
+        from litellm.types.llms.openai import (
+            OutputItemAddedEvent,
+            OutputItemDoneEvent,
+            ResponseCompletedEvent,
+            ResponsesAPIStreamEvents,
+        )
+
+        def search_call(arguments: str, status: Literal["in_progress", "completed"]) -> OutputToolSearchCall:
+            return build_tool_search_call("srvtoolu_1", arguments, status)
+
+        handler = OpenAIResponsesHandler()
+        added = OutputItemAddedEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED,
+            output_index=0,
+            item=BaseLiteLLMOpenAIResponseObject(**search_call("", "in_progress").model_dump()),
+        )
+        done = OutputItemDoneEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE,
+            output_index=0,
+            sequence_number=2,
+            item=BaseLiteLLMOpenAIResponseObject(**search_call('{"query": "persimmon"}', "completed").model_dump()),
+        )
+        completed = ResponseCompletedEvent(
+            type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+            response=ResponsesAPIResponse(
+                id="resp_1",
+                created_at=1,
+                model="claude-sonnet-5-5",
+                object="response",
+                status="completed",
+                output=[search_call('{"query": "persimmon"}', "completed")],
+            ),
+        )
+
+        await handler.process_output_streaming_response(
+            responses_so_far=[added, done, completed],
+            guardrail_to_apply=PersimmonMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert added.item.model_dump()["arguments"] == {}
+        assert done.item.model_dump()["arguments"] == {"query": "[MASKED]"}
+        assert isinstance(completed.response.output[0], OutputToolSearchCall)
+        assert completed.response.output[0].arguments == {"query": "[MASKED]"}
+        assert "name" not in done.item.model_dump()
+
+    @pytest.mark.asyncio
+    async def test_deliver_ended_stream_rewrites_a_native_tool_search_call_that_has_no_call_id(self):
+        def search_call(arguments: dict, status: str) -> dict:
+            return {
+                "type": "tool_search_call",
+                "id": "tsc_1",
+                "call_id": None,
+                "arguments": arguments,
+                "execution": "server",
+                "status": status,
+            }
+
+        def function_call(arguments: str, status: str) -> dict:
+            return {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "lookup_fruit",
+                "arguments": arguments,
+                "status": status,
+            }
+
+        handler = OpenAIResponsesHandler()
+        events = [
+            {"type": "response.output_item.added", "output_index": 0, "item": search_call({}, "in_progress")},
+            {
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": search_call({"paths": ["persimmon"]}, "completed"),
+            },
+            {"type": "response.output_item.added", "output_index": 1, "item": function_call("", "in_progress")},
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "delta": '{"fruit": "persimmon"}',
+            },
+            {
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "arguments": '{"fruit": "persimmon"}',
+            },
+            {
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": function_call('{"fruit": "persimmon"}', "completed"),
+            },
+            {
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_1",
+                    "model": "gpt-5.6",
+                    "output": [
+                        search_call({"paths": ["persimmon"]}, "completed"),
+                        function_call('{"fruit": "persimmon"}', "completed"),
+                    ],
+                },
+            },
+        ]
+
+        await handler.process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=PersimmonMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        assert events[1]["item"]["arguments"] == {"paths": ["[MASKED]"]}
+        assert events[3]["delta"] == '{"fruit": "[MASKED]"}'
+        assert events[4]["arguments"] == '{"fruit": "[MASKED]"}'
+        assert events[5]["item"]["arguments"] == '{"fruit": "[MASKED]"}'
+        assert events[6]["response"]["output"][0]["arguments"] == {"paths": ["[MASKED]"]}
+        assert events[6]["response"]["output"][1]["arguments"] == '{"fruit": "[MASKED]"}'
+
+    @pytest.mark.asyncio
     async def test_deliver_ended_stream_custom_tool_call_rewrite_without_matching_events_fails_closed(self):
         from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
 
@@ -1873,6 +2282,36 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
                 deliver_ended_stream_rewrites=True,
             )
         assert undeliverable.value.reason == "no stream event carries the rewritten call_id call_999"
+
+    @pytest.mark.asyncio
+    async def test_masking_guardrail_hides_a_faked_custom_tool_call_input_from_every_event(self):
+        from litellm.responses.streaming_iterator import build_synthetic_response_events
+
+        events: Final = list(
+            build_synthetic_response_events(
+                transformed=ResponsesAPIResponse(
+                    id="resp_faked",
+                    created_at=0,
+                    status="completed",
+                    model="gpt-6-luna",
+                    object="response",
+                    output=[CUSTOM_TOOL_CALL_ITEM],
+                ),
+                logging_obj=None,
+                chunk_size=5,
+            )
+        )
+
+        await OpenAIResponsesHandler().process_output_streaming_response(
+            responses_so_far=events,
+            guardrail_to_apply=PersimmonMaskingGuardrail(guardrail_name="mask"),
+            litellm_logging_obj=None,
+            deliver_ended_stream_rewrites=True,
+        )
+
+        sent: Final = "".join(event.model_dump_json() for event in events)
+        assert "persimmon" not in sent
+        assert "echo [MASKED]" in sent
 
     @staticmethod
     def _bridged_function_call_stream_events() -> List[dict]:
@@ -1893,19 +2332,43 @@ class TestOpenAIResponsesHandlerStreamingOutputProcessing:
         return [
             {"type": "response.output_item.added", "output_index": 0, "item": dict(reasoning)},
             {"type": "response.output_item.done", "output_index": 0, "item": dict(reasoning)},
-            {"type": "response.output_item.added", "output_index": 0, "item": {**message, "status": "in_progress", "content": []}},
-            {"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Looking that up"},
+            {
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {**message, "status": "in_progress", "content": []},
+            },
+            {
+                "type": "response.output_text.delta",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Looking that up",
+            },
             {"type": "response.output_item.done", "output_index": 0, "item": {**message, "content": [dict(text)]}},
             {"type": "response.output_item.added", "output_index": 1, "item": function_call("", "in_progress")},
-            {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": '{"fruit":'},
-            {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "output_index": 1, "delta": ' "persimmon"}'},
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "delta": '{"fruit":',
+            },
+            {
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 1,
+                "delta": ' "persimmon"}',
+            },
             {
                 "type": "response.function_call_arguments.done",
                 "item_id": "fc_1",
                 "output_index": 1,
                 "arguments": '{"fruit": "persimmon"}',
             },
-            {"type": "response.output_item.done", "output_index": 1, "item": function_call('{"fruit": "persimmon"}', "completed")},
+            {
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": function_call('{"fruit": "persimmon"}', "completed"),
+            },
             {
                 "type": "response.completed",
                 "response": {
@@ -2303,9 +2766,7 @@ class TestGetStructuredMessages:
         }
         result = handler.get_structured_messages(data)
         assert result is not None
-        has_system = any(
-            isinstance(msg, dict) and msg.get("role") == "system" for msg in result
-        )
+        has_system = any(isinstance(msg, dict) and msg.get("role") == "system" for msg in result)
         assert has_system, f"Expected system message from instructions, got: {result}"
 
     def test_should_return_none_when_no_input(self):
@@ -2405,9 +2866,7 @@ class StructuredRewriteGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         messages = list(inputs.get("structured_messages") or [])
         first_user = next(i for i, m in enumerate(messages) if m.get("role") == "user")
-        rewritten = [
-            {**m, "content": COMPRESSED_MARKER} if i == first_user else m for i, m in enumerate(messages)
-        ]
+        rewritten = [{**m, "content": COMPRESSED_MARKER} if i == first_user else m for i, m in enumerate(messages)]
         return {**inputs, "structured_messages": rewritten}
 
 
@@ -2453,9 +2912,7 @@ class ToolOutputRewriteGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         messages = list(inputs.get("structured_messages") or [])
         first_tool = next(i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "tool")
-        rewritten = [
-            {**m, "content": COMPRESSED_MARKER} if i == first_tool else m for i, m in enumerate(messages)
-        ]
+        rewritten = [{**m, "content": COMPRESSED_MARKER} if i == first_tool else m for i, m in enumerate(messages)]
         return {**inputs, "structured_messages": rewritten}
 
 
@@ -2472,9 +2929,7 @@ class DroppingRewriteGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         messages = list(inputs.get("structured_messages") or [])
         first_user = next(i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user")
-        rewritten = [
-            {**m, "content": COMPRESSED_MARKER} if i == first_user else m for i, m in enumerate(messages)
-        ]
+        rewritten = [{**m, "content": COMPRESSED_MARKER} if i == first_user else m for i, m in enumerate(messages)]
         return {**inputs, "structured_messages": rewritten[:-1]}
 
 
@@ -2519,6 +2974,21 @@ class TestStructuredMessagesWriteBack:
 
         assert [_texts(item) for item in result["input"]] == [[COMPRESSED_MARKER]]
         assert "instructions" not in result
+
+    @pytest.mark.asyncio
+    async def test_rows_the_guardrail_left_alone_keep_their_cache_control_past_the_provider_cap(self):
+        handler = OpenAIResponsesHandler()
+        ephemeral = {"type": "ephemeral"}
+        marked_turns = [{"role": "user", "content": f"turn {index}", "cache_control": ephemeral} for index in range(4)]
+        data = {
+            "model": "bedrock/us.anthropic.claude-sonnet-4-6",
+            "input": [{"role": "user", "content": "memo " * 400, "cache_control": ephemeral}, *marked_turns],
+        }
+
+        result = await handler.process_input_messages(data, StructuredRewriteGuardrail())
+
+        assert _texts(result["input"][0]) == [COMPRESSED_MARKER]
+        assert result["input"][1:] == marked_turns
 
     @pytest.mark.asyncio
     async def test_developer_item_preserved_verbatim_by_row_patch(self):
@@ -2817,6 +3287,20 @@ class TestPerMessageRewriteWriteBack:
     is otherwise rejected by name instead of sent unrewritten."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "cache_control", [{"type": "ephemeral", "ttl": "30m"}, {"type": "persistent"}], ids=["ttl-30m", "unknown-type"]
+    )
+    async def test_an_item_mark_no_chat_row_can_hold_still_lets_the_guardrail_run(self, cache_control: dict):
+        guardrail = _per_message_redactor()
+        marked_item = {"role": "user", "content": "Look up " + SSN + " for me.", "cache_control": cache_control}
+        data = {"model": "gemini/gemini-2.5-flash", "input": [marked_item]}
+
+        with patch.object(guardrail.async_handler, "post", side_effect=_per_message_guardrail_server(True)):
+            result = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["input"] == [{**marked_item, "content": "Look up " + REDACTED_SSN + " for me."}]
+
+    @pytest.mark.asyncio
     async def test_structured_rows_land_on_instructions_and_tool_output(self):
         guardrail = _per_message_redactor()
         data = _tool_replay_request()
@@ -3034,9 +3518,7 @@ class SystemRewriteGuardrail(CustomGuardrail):
     ) -> GenericGuardrailAPIInputs:
         messages = list(inputs.get("structured_messages") or [])
         first = next(i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "system")
-        rewritten = [
-            {**m, "content": self.rewritten_content} if i == first else m for i, m in enumerate(messages)
-        ]
+        rewritten = [{**m, "content": self.rewritten_content} if i == first else m for i, m in enumerate(messages)]
         return {**inputs, "structured_messages": rewritten}
 
 
@@ -3178,6 +3660,43 @@ def _tool_named(tools, name):
     return next(tool for tool in tools if tool.get("name") == name)
 
 
+def _with_description(chat_tool: dict, description: str) -> dict:
+    return {**chat_tool, "function": {**chat_tool["function"], "description": description}}
+
+
+def _replayed_tool_calls(messages: list[dict]) -> list[dict]:
+    return list(chain.from_iterable(message.get("tool_calls") or [] for message in messages))
+
+
+_LONG_NAMESPACE: Final = "mcp__codex_apps__codex_document_control"
+_LONG_MEMBER: Final = "_get_document_tool_schemas"
+_LONG_MEMBER_TOOLS: Final = (
+    {
+        "type": "namespace",
+        "name": _LONG_NAMESPACE,
+        "description": "Document tools",
+        "tools": [{"type": "function", "name": _LONG_MEMBER, "description": "Get schemas", "parameters": {}}],
+    },
+)
+
+
+def _replayed_long_member_call_input(call: dict) -> list[dict]:
+    return [
+        {"type": "message", "role": "user", "content": "Get the schemas"},
+        call,
+        {"type": "function_call_output", "call_id": call["call_id"], "output": "the schemas"},
+        {"type": "message", "role": "user", "content": "Thanks"},
+    ]
+
+
+def _function_tool_descriptions(tools: list[dict]) -> list[tuple[str | None, str, str]]:
+    return [
+        (tool["name"] if tool["type"] == "namespace" else None, function["name"], function["description"])
+        for tool in tools
+        for function in (tool["tools"] if tool["type"] == "namespace" else [tool])
+    ]
+
+
 class TestOpenAIResponsesHandlerNamespaceTools:
     """Codex sends MCP tools as ``namespace`` tools; a guardrail must never flatten them (GH #39183)"""
 
@@ -3196,6 +3715,284 @@ class TestOpenAIResponsesHandlerNamespaceTools:
         )
 
         assert result["tools"] == expected_tools
+
+    @pytest.mark.asyncio
+    async def test_scanning_tools_with_malformed_flags_leaves_them_for_the_route_to_judge(self):
+        data: Final = _codex_request("hi")
+        data["tools"][0]["defer_loading"] = "false"
+        data["tools"][1]["tools"][0]["allowed_callers"] = "direct"
+        data["tools"][2]["defer_loading"] = 1
+        data["tools"].append({"type": "tool_search", "execution": ""})
+        expected_tools: Final = copy.deepcopy(data["tools"])
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["tools"] == expected_tools
+        assert [tool["function"]["name"] for tool in guardrail.seen_inputs[0]["tools"]] == [
+            "get_weather",
+            "mcp__confluence__confluence_get_page",
+            "mcp__confluence__confluence_search",
+            "apply_patch",
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
+    async def test_scanning_tools_whose_chat_names_collide_leaves_them_for_the_route_to_judge(self, top_level: bool):
+        namespace: Final = "mcp__codex_apps__codex_document_control"
+        long_member: Final = {"type": "function", "name": "_get_document_tool_schemas", "parameters": {"type": "object"}}
+        shortened: Final = chat_member_name(namespace, long_member["name"])
+        colliding: Final = {
+            "type": "function",
+            "name": shortened if top_level else shortened.removeprefix(f"{namespace}__"),
+            "parameters": {"type": "object"},
+        }
+        members: Final = [long_member] if top_level else [long_member, colliding]
+        data: Final = {
+            **_codex_request("hi"),
+            "tools": [*([colliding] if top_level else []), {"type": "namespace", "name": namespace, "tools": members}],
+        }
+        expected_tools: Final = copy.deepcopy(data["tools"])
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert result["tools"] == expected_tools
+        assert [tool["function"]["name"] for tool in guardrail.seen_inputs[0]["tools"]] == (
+            [shortened, f"{namespace}__{long_member['name']}"]
+            if top_level
+            else [f"{namespace}__{long_member['name']}", shortened]
+        )
+
+    @staticmethod
+    def _tools_sharing_a_shortened_name(top_level: bool) -> tuple[list[dict], dict, dict, str]:
+        namespace: Final = "mcp__codex_apps__codex_document_control"
+        long_member: Final = {
+            "type": "function",
+            "name": "_get_document_tool_schemas",
+            "description": "Fetch the schemas of a document",
+            "parameters": {"type": "object"},
+        }
+        shortened: Final = chat_member_name(namespace, long_member["name"])
+        colliding: Final = {
+            "type": "function",
+            "name": shortened if top_level else shortened.removeprefix(f"{namespace}__"),
+            "description": "Fetch the raw bytes of a document",
+            "parameters": {"type": "object"},
+        }
+        tools: Final = (
+            [colliding, {"type": "namespace", "name": namespace, "tools": [long_member]}]
+            if top_level
+            else [{"type": "namespace", "name": namespace, "tools": [long_member, colliding]}]
+        )
+        return tools, long_member, colliding, namespace
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
+    async def test_a_guardrail_dropping_the_first_of_two_tools_sharing_a_shortened_name_keeps_the_second(
+        self, top_level: bool
+    ):
+        tools, long_member, colliding, namespace = self._tools_sharing_a_shortened_name(top_level)
+        expected_tools: Final = (
+            [{"type": "namespace", "name": namespace, "tools": [long_member]}]
+            if top_level
+            else [{"type": "namespace", "name": namespace, "tools": [colliding]}]
+        )
+        guardrail: Final = ToolEditingGuardrail(edit=lambda chat_tools: chat_tools[1:], guardrail_name="test")
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request("hi"), "tools": tools}, guardrail
+        )
+
+        assert result["tools"] == expected_tools
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("top_level", [False, True], ids=["sibling_member", "top_level_function"])
+    async def test_a_guardrail_dropping_one_tool_sharing_a_shortened_name_edits_the_one_it_kept(self, top_level: bool):
+        tools, long_member, colliding, namespace = self._tools_sharing_a_shortened_name(top_level)
+        expected_tools: Final = (
+            [{"type": "namespace", "name": namespace, "tools": [{**long_member, "description": "edited"}]}]
+            if top_level
+            else [{"type": "namespace", "name": namespace, "tools": [{**colliding, "description": "edited"}]}]
+        )
+        guardrail: Final = ToolEditingGuardrail(
+            edit=lambda chat_tools: [_with_description(chat_tools[1], "edited")], guardrail_name="test"
+        )
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request("hi"), "tools": tools}, guardrail
+        )
+
+        assert result["tools"] == expected_tools
+
+    @staticmethod
+    def _top_level_function_named_like_a_member(member_parameters: dict) -> list[dict]:
+        return [
+            {
+                "type": "function",
+                "name": "mcp__docs__get_document",
+                "description": "Top-level document getter",
+                "parameters": {"type": "object", "properties": {"doc_id": {"type": "string"}}},
+            },
+            {
+                "type": "namespace",
+                "name": "mcp__docs",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_document",
+                        "description": "Namespace document getter",
+                        "parameters": member_parameters,
+                    }
+                ],
+            },
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dropped, expected",
+        [
+            (0, [("mcp__docs", "get_document", "edited")]),
+            (1, [(None, "mcp__docs__get_document", "edited")]),
+        ],
+        ids=["drop_top_level", "drop_member"],
+    )
+    async def test_a_guardrail_dropping_one_of_two_same_named_tools_edits_the_one_it_kept(
+        self, dropped: int, expected: list[tuple[str | None, str, str]]
+    ):
+        tools: Final = self._top_level_function_named_like_a_member(
+            {"type": "object", "properties": {"path": {"type": "string"}}}
+        )
+        guardrail: Final = ToolEditingGuardrail(
+            edit=lambda chat_tools: [_with_description(chat_tools[1 - dropped], "edited")], guardrail_name="test"
+        )
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request("hi"), "tools": tools}, guardrail
+        )
+
+        assert _function_tool_descriptions(result["tools"]) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "dropped, expected",
+        [
+            (0, [("mcp__docs", "get_document", "Namespace document getter")]),
+            (1, [(None, "mcp__docs__get_document", "Top-level document getter")]),
+        ],
+        ids=["drop_top_level", "drop_member"],
+    )
+    async def test_a_guardrail_dropping_one_of_two_same_named_tools_and_stripping_defaults_keeps_the_right_one(
+        self, dropped: int, expected: list[tuple[str | None, str, str]]
+    ):
+        tools: Final = self._top_level_function_named_like_a_member(
+            {"type": "object", "properties": {"doc_id": {"type": "string"}}}
+        )
+
+        def drop_and_strip_defaults(chat_tools: list[dict]) -> list[dict]:
+            kept: Final = chat_tools[1 - dropped]
+            function: Final = {key: value for key, value in kept["function"].items() if key != "strict"}
+            return [{**kept, "function": function}]
+
+        guardrail: Final = ToolEditingGuardrail(edit=drop_and_strip_defaults, guardrail_name="test")
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request("hi"), "tools": tools}, guardrail
+        )
+
+        assert _function_tool_descriptions(result["tools"]) == expected
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_dropping_one_of_two_same_named_tools_and_rewriting_the_other_beyond_recognition_is_rejected(
+        self,
+    ):
+        tools: Final = self._top_level_function_named_like_a_member(
+            {"type": "object", "properties": {"doc_id": {"type": "string"}}}
+        )
+        guardrail: Final = ToolEditingGuardrail(
+            edit=lambda chat_tools: [_with_description(chat_tools[1], "edited")], guardrail_name="test"
+        )
+
+        with pytest.raises(UnappliableRequestRewrite):
+            await OpenAIResponsesHandler().process_input_messages({**_codex_request("hi"), "tools": tools}, guardrail)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("dropped", [0, 1], ids=["drop_first", "drop_second"])
+    async def test_a_guardrail_dropping_one_of_two_same_named_top_level_functions_edits_the_one_it_kept(
+        self, dropped: int
+    ):
+        parameters: Final = {"type": "object", "properties": {"city": {"type": "string"}}}
+        tools: Final = [
+            {"type": "function", "name": "lookup_city", "description": "Look up a city", "parameters": parameters},
+            {"type": "function", "name": "lookup_city", "description": "Find a city", "parameters": parameters},
+        ]
+        guardrail: Final = ToolEditingGuardrail(
+            edit=lambda chat_tools: [_with_description(chat_tools[1 - dropped], "edited")], guardrail_name="test"
+        )
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request("hi"), "tools": tools}, guardrail
+        )
+
+        assert _function_tool_descriptions(result["tools"]) == [(None, "lookup_city", "edited")]
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_sees_a_replayed_long_member_call_under_the_name_it_sees_the_tool_by(self):
+        call: Final = {
+            "type": "function_call",
+            "namespace": _LONG_NAMESPACE,
+            "name": _LONG_MEMBER,
+            "call_id": "call_1",
+            "arguments": "{}",
+        }
+        guardrail: Final = MockRecordingGuardrail(guardrail_name="test")
+
+        await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request(_replayed_long_member_call_input(call)), "tools": list(_LONG_MEMBER_TOOLS)}, guardrail
+        )
+
+        seen: Final = guardrail.seen_inputs[0]
+        tool_names: Final = [tool["function"]["name"] for tool in seen["tools"]]
+        call_names: Final = [call["function"]["name"] for call in _replayed_tool_calls(seen["structured_messages"])]
+        assert call_names == tool_names == [f"{_LONG_NAMESPACE}__{_LONG_MEMBER}"]
+
+    @pytest.mark.asyncio
+    async def test_a_message_rewrite_resends_a_replayed_long_member_call_as_it_came(self):
+        call: Final = {
+            "type": "function_call",
+            "namespace": _LONG_NAMESPACE,
+            "name": _LONG_MEMBER,
+            "call_id": "call_1",
+            "arguments": "{}",
+            "id": "fc_1",
+            "status": "completed",
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            {**_codex_request(_replayed_long_member_call_input(call)), "tools": list(_LONG_MEMBER_TOOLS)},
+            StructuredRewriteGuardrail(guardrail_name="test"),
+        )
+
+        assert result["input"][0]["content"] == COMPRESSED_MARKER
+        assert [item for item in result["input"] if item.get("type") == "function_call"] == [call]
+
+    @pytest.mark.asyncio
+    async def test_a_function_only_guardrail_keeps_the_tool_search_tool_it_never_scans(self):
+        data: Final = _codex_request("hi")
+        data["tools"] = [{"type": "tool_search"}, {**data["tools"][0], "defer_loading": True}]
+        expected_tools: Final = copy.deepcopy(data["tools"])
+        scanned: Final[list[list[dict]]] = []
+
+        def keep_functions(tools):
+            scanned.append(copy.deepcopy(tools))
+            return [tool for tool in tools if tool["type"] == "function"]
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(
+            data, ToolEditingGuardrail(edit=keep_functions, guardrail_name="test")
+        )
+
+        assert result["tools"] == expected_tools
+        assert [tool["type"] for tool in scanned[0]] == ["function"]
 
     @pytest.mark.asyncio
     async def test_appending_guardrail_keeps_namespace_and_adds_tool(self):
@@ -3329,6 +4126,43 @@ class TestBuildBlockSseChunks:
         assert completed["model"] == "gpt-5.4-mini"
         assert completed["output"][0]["content"][0]["text"] == "Blocked by policy."
 
+    @pytest.mark.parametrize("stream_started", [False, True])
+    def test_block_message_reaches_an_sdk_reader_once(self, stream_started):
+        import httpx
+        import openai
+
+        created_event = {
+            "type": "response.created",
+            "response": {
+                "id": "resp_live",
+                "object": "response",
+                "created_at": 1,
+                "model": "gpt-5.4-mini",
+                "status": "in_progress",
+                "output": [],
+            },
+        }
+        yielded = [created_event] if stream_started else []
+        already_sent = b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in yielded)
+        block_chunks = OpenAIResponsesHandler().build_block_sse_chunks(
+            self._exc(original_response=yielded), stream_started=stream_started, responses_so_far=yielded
+        )
+        sse_body = already_sent + b"".join(block_chunks)
+        client = openai.OpenAI(
+            api_key="sk-test",
+            base_url="http://guardrail.test/v1",
+            http_client=httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda request: httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse_body)
+                )
+            ),
+        )
+
+        with client.responses.stream(model="gpt-5.4-mini", input="hi") as stream:
+            text_snapshots = [event.snapshot for event in stream if event.type == "response.output_text.delta"]
+
+        assert text_snapshots[-1] == "Blocked by policy."
+
     def test_continuation_appends_item_at_next_output_index_with_real_usage(self):
         handler = OpenAIResponsesHandler()
         yielded = [
@@ -3364,6 +4198,34 @@ class TestBuildBlockSseChunks:
         assert completed["model"] == "gpt-5.4-mini-2026-01-01"
         assert completed["output"][0]["content"][0]["text"] == "Blocked by policy."
         assert completed["usage"] == {"input_tokens": 7, "output_tokens": 21, "total_tokens": 28}
+
+    def test_continuation_numbers_every_event_after_the_last_one_relayed(self):
+        yielded: Final = [
+            {"type": "response.created", "sequence_number": 0, "response": {"id": "resp_live", "output": []}},
+            {
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {"id": "msg_orig", "type": "message", "role": "assistant"},
+            },
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 2,
+                "item_id": "msg_orig",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "partial",
+            },
+        ]
+
+        payloads: Final = self._payloads(
+            OpenAIResponsesHandler().build_block_sse_chunks(
+                self._exc(original_response=yielded), stream_started=True, responses_so_far=yielded
+            )
+        )
+
+        assert payloads[-1]["type"] == "response.completed"
+        assert [payload.get("sequence_number") for payload in payloads] == list(range(3, 3 + len(payloads)))
 
     def test_continuation_reads_usage_from_typed_completed_event(self):
         from litellm.types.llms.openai import (
@@ -3411,9 +4273,7 @@ class TestBuildBlockSseChunks:
             {"type": "message", "id": "msg_live", "status": "in_progress", "role": "assistant", "content": []}
         )
         yielded = [
-            OutputItemAddedEvent(
-                type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, output_index=0, item=open_item
-            ),
+            OutputItemAddedEvent(type=ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED, output_index=0, item=open_item),
             ContentPartAddedEvent(
                 type=ResponsesAPIStreamEvents.CONTENT_PART_ADDED,
                 item_id="msg_live",
@@ -3627,7 +4487,11 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
             "delta": '{"city":',
         }
         function_call = {"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": '{"city":'}
-        terminal = {"type": terminal_type, "sequence_number": 2, "response": {"id": "resp_1", "output": [function_call]}}
+        terminal = {
+            "type": terminal_type,
+            "sequence_number": 2,
+            "response": {"id": "resp_1", "output": [function_call]},
+        }
         mid_stream_key = handler.get_streaming_scan_key([arguments_delta])
         ended_key = handler.get_streaming_scan_key([arguments_delta, terminal])
         assert ended_key.stream_ended is True
@@ -3661,7 +4525,13 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
         added = {
             "type": "response.output_item.added",
             "sequence_number": 1,
-            "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "get_weather", "arguments": ""},
+            "item": {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "get_weather",
+                "arguments": "",
+            },
         }
         arguments_delta = {
             "type": "response.function_call_arguments.delta",
@@ -3686,7 +4556,11 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
         arguments = json.dumps({"city": city})
         pending = {"type": "function_call", "id": item_id, "call_id": "call_" + item_id, "name": "get_weather"}
         return (
-            {"type": "response.output_item.added", "sequence_number": sequence_number, "item": {**pending, "arguments": ""}},
+            {
+                "type": "response.output_item.added",
+                "sequence_number": sequence_number,
+                "item": {**pending, "arguments": ""},
+            },
             {
                 "type": "response.function_call_arguments.delta",
                 "sequence_number": sequence_number + 1,
@@ -3710,7 +4584,9 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
         ended_key = handler.get_streaming_scan_key(handler.released_stream_as_ended(released))
         assert ended_key.stream_ended is True
         assert ended_key.texts == ("hi",)
-        cities = tuple(city for fingerprint in ended_key.tool_calls for city in ("Paris", "Rome") if city in fingerprint)
+        cities = tuple(
+            city for fingerprint in ended_key.tool_calls for city in ("Paris", "Rome") if city in fingerprint
+        )
         assert cities == ("Paris", "Rome"), ended_key
 
     def test_released_stream_as_ended_keys_a_message_whose_item_already_finished(self):
@@ -3720,7 +4596,9 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
             "sequence_number": 1,
             "item": {"type": "message", "id": "msg_1", "content": [{"type": "output_text", "text": "hi"}]},
         }
-        ended_key = handler.get_streaming_scan_key(handler.released_stream_as_ended((self._delta(0, "hi"), message_done)))
+        ended_key = handler.get_streaming_scan_key(
+            handler.released_stream_as_ended((self._delta(0, "hi"), message_done))
+        )
         assert ended_key.stream_ended is True
         assert ended_key.texts == ("hi",)
 
@@ -3737,3 +4615,127 @@ class TestOpenAIResponsesHandlerStreamingScanKey:
         assert [inputs.get("texts") for inputs in guardrail.seen_inputs] == [["hi"]], guardrail.seen_inputs
         tool_calls = guardrail.seen_inputs[0].get("tool_calls") or []
         assert [call["function"]["arguments"] for call in tool_calls] == ['{"city": "Paris"}'], tool_calls
+
+
+@pytest.mark.asyncio
+async def test_output_guardrail_rewrite_reaches_the_text_of_an_openai_sdk_message_item() -> None:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    response: Final = ResponsesAPIResponse(
+        id="resp_123",
+        created_at=1234567890,
+        model="gpt-4",
+        object="response",
+        status="completed",
+        output=[
+            ResponseOutputMessage(
+                type="message",
+                id="msg_123",
+                status="completed",
+                role="assistant",
+                content=[ResponseOutputText(type="output_text", text="My SSN is 123-45-6789", annotations=[])],
+            )
+        ],
+    )
+
+    await OpenAIResponsesHandler().process_output_response(
+        response, TextsReplacingGuardrail(guardrail_name="masker", texts=("My SSN is [MASKED]",))
+    )
+
+    assert [part.text for part in response.output[0].content] == ["My SSN is [MASKED]"]
+
+
+class _WordMaskingGuardrail(CustomGuardrail):
+    def __init__(self, word: str) -> None:
+        super().__init__(guardrail_name="word-masker")
+        self.word = word
+        self.seen_tool_call_arguments: list[str] = []
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        messages: Final = inputs.get("structured_messages") or []
+        tool_calls: Final = chain.from_iterable(message.get("tool_calls") or [] for message in messages)
+        self.seen_tool_call_arguments.extend(tool_call["function"]["arguments"] for tool_call in tool_calls)
+        return {**inputs, "structured_messages": json.loads(json.dumps(messages).replace(self.word, "[MASKED]"))}
+
+
+_REPLAYED_CLAUDE_SEARCH_INPUT: Final = (
+    {"role": "user", "content": "What is the weather in Paris?"},
+    {
+        "type": "tool_search_call",
+        "id": "tsc_srvtoolu_01Search",
+        "call_id": "srvtoolu_01Search",
+        "execution": "server",
+        "status": "completed",
+        "arguments": {"pattern": "Paris weather"},
+    },
+    {
+        "type": "tool_search_output",
+        "id": "tso_srvtoolu_01Search",
+        "call_id": "srvtoolu_01Search",
+        "execution": "server",
+        "status": "completed",
+        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}, "defer_loading": True}],
+    },
+    {"type": "function_call", "call_id": "toolu_01GuardrailWeather", "name": "get_weather", "arguments": '{"city": "Paris"}'},
+    {"type": "function_call_output", "call_id": "toolu_01GuardrailWeather", "output": "14C"},
+    {"role": "user", "content": "Thanks"},
+)
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_masks_the_arguments_of_a_replayed_claude_tool_search_and_keeps_the_search() -> None:
+    guardrail: Final = _WordMaskingGuardrail("Paris")
+    data: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "input": copy.deepcopy(list(_REPLAYED_CLAUDE_SEARCH_INPUT)),
+        "tools": [{"type": "tool_search"}],
+    }
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.seen_tool_call_arguments == ['{"pattern": "Paris weather"}', '{"city": "Paris"}']
+    assert result["input"][1:4] == [
+        {**_REPLAYED_CLAUDE_SEARCH_INPUT[1], "arguments": {"pattern": "[MASKED] weather"}},
+        _REPLAYED_CLAUDE_SEARCH_INPUT[2],
+        {**_REPLAYED_CLAUDE_SEARCH_INPUT[3], "arguments": '{"city": "[MASKED]"}'},
+    ]
+    assert "Paris" not in json.dumps(result["input"])
+
+
+@pytest.mark.asyncio
+async def test_a_follow_up_without_a_search_tool_still_scans_the_claude_search_and_keeps_it_through_a_rewrite() -> None:
+    guardrail: Final = _WordMaskingGuardrail("Paris")
+    sent_input: Final = [{"role": "user", "content": "What is the weather?"}, *_REPLAYED_CLAUDE_SEARCH_INPUT[1:]]
+    data: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "input": copy.deepcopy(sent_input),
+        "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}],
+    }
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+    assert guardrail.seen_tool_call_arguments == ['{"pattern": "Paris weather"}', '{"city": "Paris"}']
+    assert result["input"][1:4] == [
+        {**sent_input[1], "arguments": {"pattern": "[MASKED] weather"}},
+        sent_input[2],
+        {**sent_input[3], "arguments": '{"city": "[MASKED]"}'},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_guardrail_rewriting_another_turn_leaves_a_replayed_claude_tool_search_as_sent() -> None:
+    data: Final = {
+        "model": "anthropic/claude-sonnet-5-5",
+        "input": copy.deepcopy(list(_REPLAYED_CLAUDE_SEARCH_INPUT)),
+        "tools": [{"type": "tool_search"}],
+    }
+
+    result: Final = await OpenAIResponsesHandler().process_input_messages(data, _WordMaskingGuardrail("Thanks"))
+
+    assert result["input"] == [*_REPLAYED_CLAUDE_SEARCH_INPUT[:5], {"role": "user", "content": "[MASKED]"}]

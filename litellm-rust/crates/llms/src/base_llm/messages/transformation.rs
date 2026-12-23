@@ -1,11 +1,11 @@
 use litellm_llms_types::formats::messages::{MessagesRequest, MessagesResponse};
+use litellm_router_types::LitellmParams;
+use serde_json::Value;
 
 use super::context::MessagesTransformContext;
 
 pub use crate::base_llm::auth::{Headers, ValidatedEnvironment};
 use crate::{Error, base_llm::messages::streaming::StreamDecoder};
-
-pub const MESSAGES_PATH_SUFFIX: &str = "/v1/messages";
 
 pub trait BaseMessagesConfig: Sync {
     fn shape_request(
@@ -20,16 +20,17 @@ pub trait BaseMessagesConfig: Sync {
         &self,
         api_base: Option<&str>,
         model: &str,
+        litellm_params: &LitellmParams,
+        stream: bool,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<String, Error>;
 
-    fn complete_stream_url(
+    fn checks_claude_signatures(
         &self,
-        api_base: Option<&str>,
-        model: &str,
-        env_lookup: &dyn Fn(&str) -> Option<String>,
-    ) -> Result<String, Error> {
-        self.get_complete_url(api_base, model, env_lookup)
+        _api_base: Option<&str>,
+        _env_lookup: &dyn Fn(&str) -> Option<String>,
+    ) -> bool {
+        true
     }
 
     fn transform_anthropic_messages_request(
@@ -48,6 +49,10 @@ pub trait BaseMessagesConfig: Sync {
         Ok(response)
     }
 
+    fn reported_cost(&self, _response: &MessagesResponse) -> Option<serde_json::Number> {
+        None
+    }
+
     fn secret_names(&self) -> &'static [&'static str];
 
     /// Shapes the forwarded headers and names the credential, the way Python's
@@ -58,6 +63,7 @@ pub trait BaseMessagesConfig: Sync {
         headers: Headers,
         api_key: Option<&str>,
         model: &str,
+        litellm_params: &LitellmParams,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error>;
 
@@ -74,6 +80,31 @@ pub trait BaseMessagesConfig: Sync {
 
     fn request_headers(&self, headers: Headers, _request: &MessagesRequest) -> Headers {
         headers
+    }
+
+    fn request_body(
+        &self,
+        request: MessagesRequest,
+        _url: &str,
+        _headers: &Headers,
+        _drop_params: bool,
+    ) -> Result<MessagesRequest, Error> {
+        Ok(request)
+    }
+
+    /// The JSON that goes on the wire, for a host whose body differs from the typed request:
+    /// Python's configs `pop("model")` when the model is addressed by the URL.
+    fn wire_body(&self, body: Value) -> Value {
+        body
+    }
+
+    fn retry_after_http_error(
+        &self,
+        _status: u16,
+        _error_text: &str,
+        _request_body: &Value,
+    ) -> Option<Value> {
+        None
     }
 }
 
@@ -94,6 +125,8 @@ mod tests {
             &self,
             _api_base: Option<&str>,
             _model: &str,
+            _litellm_params: &LitellmParams,
+            _stream: bool,
             _env_lookup: &dyn Fn(&str) -> Option<String>,
         ) -> Result<String, Error> {
             Ok(String::new())
@@ -104,6 +137,7 @@ mod tests {
             headers: Headers,
             _api_key: Option<&str>,
             _model: &str,
+            _litellm_params: &LitellmParams,
             _env_lookup: &dyn Fn(&str) -> Option<String>,
         ) -> Result<ValidatedEnvironment, Error> {
             Ok(ValidatedEnvironment {

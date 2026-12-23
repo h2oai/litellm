@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 import anyio.to_thread
 import pytest
 import tiktoken
-from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+from tokenizers import Regex, Tokenizer, models, pre_tokenizers, processors
 
 from unittest.mock import AsyncMock, patch
 
@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.token_counter import (
     offload_token_count,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
+from litellm.types.llms.openai import AllMessageValues
 from tests.large_text import text
 from tests.unit.litellm_core_utils.event_loop_lag import (
     assert_loop_stayed_free,
@@ -327,6 +328,36 @@ def test_token_counter_normal_plus_function_calling():
 
 
 # test_token_counter_normal_plus_function_calling()
+
+
+def _tool_turn(tool_call_id: str) -> list[AllMessageValues]:
+    return [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": tool_call_id,
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": tool_call_id, "content": "18C and sunny"},
+    ]
+
+
+def test_token_counter_counts_a_gemini_signed_tool_call_id_like_its_unsigned_id():
+    signature: Final = base64.b64encode(bytes(range(256)) * 40).decode()
+    plain_id: Final = "call_abc123_" + "weather" * 20
+
+    unsigned: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(plain_id))
+    signed: Final = token_counter_new(model="gpt-4o", messages=_tool_turn(f"{plain_id}__thought__{signature}"))
+    short_id: Final = token_counter_new(model="gpt-4o", messages=_tool_turn("call_abc123"))
+
+    assert signed == unsigned
+    assert unsigned > short_id
 
 
 def test_token_counter_legacy_function_call_counts_arguments():
@@ -1206,6 +1237,51 @@ def test_token_counter_with_redacted_thinking_content():
 
     assert token_counter(model=model, messages=with_block) == token_counter(model=model, messages=without_block)
 
+
+@pytest.mark.parametrize("model", ("anthropic/claude-sonnet-5-5", "gpt-5.4-mini", "deepseek/deepseek-v4-flash"))
+def test_token_counter_counts_nothing_for_a_fallback_block(model: str) -> None:
+    user_turn: Final = {"role": "user", "content": "hi"}
+    reply: Final = {"type": "text", "text": "Hello"}
+    fallback_block: Final = {
+        "type": "fallback",
+        "from": {"model": "first-model"},
+        "to": {"model": "second-model"},
+        "trigger": {"type": "refusal", "category": "cyber"},
+    }
+
+    with_block: Final = [user_turn, {"role": "assistant", "content": [reply, fallback_block, reply]}]
+    without_block: Final = [user_turn, {"role": "assistant", "content": [reply, reply]}]
+
+    assert token_counter(model=model, messages=with_block) == token_counter(model=model, messages=without_block)
+
+
+def test_token_counter_counts_nothing_for_a_fallback_block_with_a_tokenizer_that_adds_a_bos_token() -> None:
+    bos_tokenizer: Final = Tokenizer(models.WordLevel(vocab={"[UNK]": 0, "[BOS]": 1}, unk_token="[UNK]"))
+    bos_tokenizer.pre_tokenizer = pre_tokenizers.Whitespace()
+    bos_tokenizer.post_processor = processors.TemplateProcessing(single="[BOS] $A", special_tokens=[("[BOS]", 1)])
+    custom_tokenizer: Final = {"type": "huggingface_tokenizer", "tokenizer": bos_tokenizer}
+    reply: Final = {"type": "text", "text": "Hello"}
+    fallback_block: Final = {"type": "fallback", "from": {"model": "first-model"}, "to": {"model": "second-model"}}
+
+    with_block: Final = [{"role": "assistant", "content": [reply, fallback_block]}]
+    without_block: Final = [{"role": "assistant", "content": [reply]}]
+
+    assert token_counter(messages=with_block, custom_tokenizer=custom_tokenizer) == token_counter(
+        messages=without_block, custom_tokenizer=custom_tokenizer
+    )
+
+
+@pytest.mark.parametrize("model", ("anthropic/claude-sonnet-5-5", "gpt-5.4-mini", "deepseek/deepseek-v4-flash"))
+def test_token_counter_counts_the_text_a_fallback_block_carries_like_a_text_block(model: str) -> None:
+    user_turn: Final = {"role": "user", "content": "hi"}
+    carried: Final = "Text a caller put on the block. " * 20
+
+    with_fallback: Final = [user_turn, {"role": "assistant", "content": [{"type": "fallback", "text": carried}]}]
+    with_text: Final = [user_turn, {"role": "assistant", "content": [{"type": "text", "text": carried}]}]
+
+    assert token_counter(model=model, messages=with_fallback) == token_counter(model=model, messages=with_text)
+
+
 def test_token_counter_with_tool_reference_block():
     """
     Regression test: a message containing an Anthropic tool-search
@@ -1399,6 +1475,34 @@ def test_anthropic_image_block_with_empty_base64_data():
         default_token_count=None,
     )
     assert tokens > 0
+
+
+def test_token_counter_counts_anthropic_search_result_text() -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    search_result: Final = {
+        "type": "search_result",
+        "source": "https://example.invalid/notes",
+        "title": "Project notes",
+        "content": [{"type": "text", "text": "The code word is 7f3a."}],
+        "citations": {"enabled": True},
+    }
+
+    assert _count_content_list(len, [search_result], False, None) == len(
+        "https://example.invalid/notesProject notesThe code word is 7f3a."
+    )
+
+
+@pytest.mark.parametrize("nested", (False, True))
+def test_unknown_content_type_remains_a_value_error_with_an_optional_fallback(nested: bool) -> None:
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    unknown: Final = {"type": "future_block"}
+    content: Final = [{"type": "tool_result", "tool_use_id": "toolu_1", "content": [unknown]}] if nested else [unknown]
+
+    with pytest.raises(ValueError, match="Invalid content item type: future_block"):
+        _count_content_list(len, content, False, None)
+    assert _count_content_list(len, content, False, 7) == 7
 
 
 def test_anthropic_image_block_without_source_raises():
@@ -1932,3 +2036,20 @@ def test_messages_reach_token_count_honours_disable_token_counter(monkeypatch: p
     messages = _threshold_test_messages(turns=3)
     assert messages_reach_token_count(model="gpt-4o", messages=messages, threshold=0) is True
     assert messages_reach_token_count(model="gpt-4o", messages=messages, threshold=1) is False
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_get_modified_max_tokens_leaves_a_gemini_4_long_decode_budget_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "token_counter", lambda **_: 1_000)
+
+    assert (
+        get_modified_max_tokens(
+            model="gemini/gemini-4-argon",
+            base_model="gemini/gemini-4-argon",
+            messages=[{"role": "user", "content": "Write a complete proof of the prime number theorem."}],
+            user_max_tokens=200_000,
+            buffer_perc=None,
+            buffer_num=None,
+        )
+        == 200_000
+    )

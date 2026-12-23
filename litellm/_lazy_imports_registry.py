@@ -31,6 +31,7 @@ UTILS_NAMES: Final = (
     "create_tokenizer",
     "supports_function_calling",
     "supports_web_search",
+    "supports_tool_search",
     "supports_url_context",
     "supports_response_schema",
     "supports_parallel_function_calling",
@@ -160,14 +161,21 @@ LLM_CONFIG_NAMES: Final = (
     "DeepinfraRerankConfig",
     "HostedVLLMRerankConfig",
     "PerplexityDecisionsConfig",
+    "GeminiDecisionsConfig",
     "TypeSafeDecisionsConfig",
     "OpenRouterDecisionsConfig",
+    "FireworksAIDecisionsConfig",
     "CloudflareDecisionsConfig",
     "StrandsDeciderDecisionsConfig",
     "DatabricksDecisionsConfig",
     "HostedVLLMDecisionsConfig",
+    "LayaDecisionsConfig",
+    "BespokeDecisionsConfig",
     "OpenAIDecisionsConfig",
+    "AzureDecisionsConfig",
     "AzureAIDecisionsConfig",
+    "VercelAIGatewayDecisionsConfig",
+    "LiteLLMProxyDecisionsConfig",
     "NvidiaNimRerankConfig",
     "NvidiaNimRankingConfig",
     "VertexAIRerankConfig",
@@ -279,6 +287,7 @@ LLM_CONFIG_NAMES: Final = (
     "NvidiaNimConfig",
     "NvidiaNimEmbeddingConfig",
     "FeatherlessAIConfig",
+    "ScaleDownChatConfig",
     "CerebrasConfig",
     "NadirConfig",
     "BasetenConfig",
@@ -362,6 +371,7 @@ LLM_CONFIG_NAMES: Final = (
     "SnowflakeEmbeddingConfig",
     "AmazonNovaChatConfig",
     "SonioxAudioTranscriptionConfig",
+    "ZoomAIAudioTranscriptionConfig",
     "GDCGeminiConfig",
 )
 
@@ -474,6 +484,7 @@ _UTILS_IMPORT_MAP: Final = {
     "create_tokenizer": (".utils", "create_tokenizer"),
     "supports_function_calling": (".utils", "supports_function_calling"),
     "supports_web_search": (".utils", "supports_web_search"),
+    "supports_tool_search": (".utils", "supports_tool_search"),
     "supports_url_context": (".utils", "supports_url_context"),
     "supports_response_schema": (".utils", "supports_response_schema"),
     "supports_parallel_function_calling": (
@@ -722,9 +733,11 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
         ".llms.hosted_vllm.rerank.transformation",
         "HostedVLLMRerankConfig",
     ),
+    "GeminiDecisionsConfig": (".llms.gemini.decisions.transformation", "GeminiDecisionsConfig"),
     "PerplexityDecisionsConfig": (".llms.perplexity.decisions.transformation", "PerplexityDecisionsConfig"),
     "TypeSafeDecisionsConfig": (".llms.typesafe.decisions.transformation", "TypeSafeDecisionsConfig"),
     "OpenRouterDecisionsConfig": (".llms.openrouter.decisions.transformation", "OpenRouterDecisionsConfig"),
+    "FireworksAIDecisionsConfig": (".llms.fireworks_ai.decisions.transformation", "FireworksAIDecisionsConfig"),
     "CloudflareDecisionsConfig": (".llms.cloudflare.decisions.transformation", "CloudflareDecisionsConfig"),
     "StrandsDeciderDecisionsConfig": (
         ".llms.strands_decider.decisions.transformation",
@@ -735,8 +748,19 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
         ".llms.hosted_vllm.decisions.transformation",
         "HostedVLLMDecisionsConfig",
     ),
+    "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
+    "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
     "OpenAIDecisionsConfig": (".llms.openai.decisions.transformation", "OpenAIDecisionsConfig"),
+    "AzureDecisionsConfig": (".llms.azure.decisions.transformation", "AzureDecisionsConfig"),
     "AzureAIDecisionsConfig": (".llms.azure_ai.decisions.transformation", "AzureAIDecisionsConfig"),
+    "VercelAIGatewayDecisionsConfig": (
+        ".llms.vercel_ai_gateway.decisions.transformation",
+        "VercelAIGatewayDecisionsConfig",
+    ),
+    "LiteLLMProxyDecisionsConfig": (
+        ".llms.litellm_proxy.decisions.transformation",
+        "LiteLLMProxyDecisionsConfig",
+    ),
     "NvidiaNimRerankConfig": (
         ".llms.nvidia_nim.rerank.transformation",
         "NvidiaNimRerankConfig",
@@ -1107,6 +1131,10 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
         ".llms.featherless_ai.chat.transformation",
         "FeatherlessAIConfig",
     ),
+    "ScaleDownChatConfig": (
+        ".llms.scaledown.chat.transformation",
+        "ScaleDownChatConfig",
+    ),
     "CerebrasConfig": (".llms.cerebras.chat", "CerebrasConfig"),
     "NadirConfig": (".llms.nadir.chat.transformation", "NadirConfig"),
     "BasetenConfig": (".llms.baseten.chat", "BasetenConfig"),
@@ -1327,6 +1355,10 @@ _LLM_CONFIGS_IMPORT_MAP: Final = {
     "SonioxAudioTranscriptionConfig": (
         ".llms.soniox.audio_transcription.transformation",
         "SonioxAudioTranscriptionConfig",
+    ),
+    "ZoomAIAudioTranscriptionConfig": (
+        ".llms.zoom_ai.audio_transcription.transformation",
+        "ZoomAIAudioTranscriptionConfig",
     ),
 }
 

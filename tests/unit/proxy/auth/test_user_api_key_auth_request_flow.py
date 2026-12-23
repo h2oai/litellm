@@ -5,24 +5,40 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import partial
+from io import BytesIO
 from pathlib import Path
 from textwrap import dedent
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 
+import fastapi
+import meteorjson
 import pytest
-from fastapi import HTTPException, status
+from fastapi import HTTPException, Request, status
+from starlette.datastructures import UploadFile
 
 import litellm
 import litellm.proxy.proxy_server
+from litellm.proxy import utils as proxy_utils
+from litellm.proxy.common_utils import user_api_key_cache as key_cache_utils
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.proxy.common_utils.user_api_key_cache import (
+    NO_TEAM_MEMBERSHIP_SENTINEL,
+    UserApiKeyCache,
+    team_membership_reservation_cache_key,
+)
+from litellm.proxy.hooks.model_max_budget_limiter import (
+    PROXY_VirtualKeyModelMaxBudgetLimiter,
+    model_budget_spend_cache_key,
+    team_member_budget_entity_id,
+)
 from litellm.proxy._types import (
     LiteLLMRoutes,
     LiteLLM_JWTAuth,
@@ -30,6 +46,9 @@ from litellm.proxy._types import (
     LiteLLM_EndUserTable,
     LiteLLM_ObjectPermissionTable,
     LiteLLM_OrganizationTable,
+    LiteLLM_ProjectTableCachedObj,
+    LiteLLM_TeamMembership,
+    LiteLLM_TeamTable,
     LiteLLM_TeamTableCachedObj,
     LiteLLM_UserTable,
     Litellm_EntityType,
@@ -46,14 +65,17 @@ from litellm.proxy.auth.auth_checks import (
     UserNotFoundError,
     get_key_object,
     cache_key_object,
+    cache_team_object,
     jwt_key_mapping_cache_key,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import get_client_requested_model
 from litellm.proxy.auth.user_api_key_auth import (
     _check_key_model_budget_with_fallback,
+    _check_team_member_model_budget_with_fallback,
     _ensure_litellm_received_at_on_request_state,
     _ensure_parent_otel_span_on_request_state,
+    _load_team_member_default_model_budget,
     _PendingAutoRegister,
     _matches_routing_override,
     _reserve_budget_after_common_checks,
@@ -66,9 +88,12 @@ from litellm.proxy.auth.user_api_key_auth import (
     user_api_key_auth,
     user_api_key_auth_websocket_for_model,
 )
+from litellm.proxy.pass_through_endpoints import pass_through_endpoints as pass_through
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 from tests._master_key import MASTER_KEY
+from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy.utils import InternalUsageCache
 
 
 class _RoutingRequest:
@@ -76,6 +101,82 @@ class _RoutingRequest:
         self.headers = headers or {}
         self.query_params = query_params or {}
         self.state = SimpleNamespace()
+
+
+async def _real_model_budget_limiter(
+    *,
+    member_spend: Mapping[str, float] | None = None,
+    key_spend: Mapping[str, float] | None = None,
+    member_errors: Mapping[str, Exception] | None = None,
+) -> tuple[PROXY_VirtualKeyModelMaxBudgetLimiter, MagicMock]:
+    member_entity_id: Final = team_member_budget_entity_id(user_id="user-1", team_id="team-1")
+    scope_spend: Final = (
+        *(
+            (Litellm_EntityType.TEAM_MEMBER, member_entity_id, model, spend)
+            for model, spend in (member_spend or {}).items()
+        ),
+        *((Litellm_EntityType.KEY, "test-key", model, spend) for model, spend in (key_spend or {}).items()),
+    )
+    scope_errors: Final = tuple(
+        (Litellm_EntityType.TEAM_MEMBER, member_entity_id, model, error)
+        for model, error in (member_errors or {}).items()
+    )
+    spend_by_key: Final = {
+        model_budget_spend_cache_key(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            budget_model=model,
+            budget_duration="1d",
+        ): spend
+        for entity_type, entity_id, model, spend in scope_spend
+    }
+    errors_by_key: Final = {
+        model_budget_spend_cache_key(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            budget_model=model,
+            budget_duration="1d",
+        ): error
+        for entity_type, entity_id, model, error in scope_errors
+    }
+    redis_cache: Final = MagicMock()
+
+    async def get_spend(*, key: str) -> object | None:
+        if key in errors_by_key:
+            raise errors_by_key[key]
+        return spend_by_key.get(key)
+
+    redis_cache.async_get_cache = AsyncMock(side_effect=get_spend)
+    return PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache(redis_cache=redis_cache)), redis_cache
+
+
+def _model_budget_spend_keys(
+    entity_type: Litellm_EntityType,
+    entity_id: str,
+    models: Sequence[str],
+) -> list[str]:
+    return [
+        model_budget_spend_cache_key(
+            entity_type=entity_type,
+            entity_id=entity_id,
+            budget_model=model,
+            budget_duration="1d",
+        )
+        for model in models
+    ]
+
+
+def _team_member_model_budget_spend_keys(models: Sequence[str]) -> list[str]:
+    return _model_budget_spend_keys(
+        Litellm_EntityType.TEAM_MEMBER,
+        team_member_budget_entity_id(user_id="user-1", team_id="team-1"),
+        models,
+    )
+
+
+def _assert_budget_exceeded_values(error: litellm.BudgetExceededError) -> None:
+    assert error.current_cost == 10
+    assert error.max_budget == 5
 
 
 def test_get_api_key():
@@ -3143,6 +3244,7 @@ class TestJWTOAuth2Coexistence:
         jwt_handler.auth_jwt = AsyncMock(return_value={"sub": "mapped-user"})
         jwt_handler.get_user_email = MagicMock(return_value="mapped@example.com")
         jwt_handler.get_user_id = MagicMock(return_value="mapped-user")
+        jwt_handler.get_end_user_id = MagicMock(return_value=None)
         jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
             virtual_key_claim_field="sub",
             user_email_jwt_field="sub",
@@ -3218,6 +3320,7 @@ class TestJWTOAuth2Coexistence:
         jwt_handler.auth_jwt = AsyncMock(return_value={"sub": "jwt-principal"})
         jwt_handler.get_user_email = MagicMock(return_value="principal@example.com")
         jwt_handler.get_user_id = MagicMock(return_value="jwt-principal")
+        jwt_handler.get_end_user_id = MagicMock(return_value=None)
         jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
             virtual_key_claim_field="sub",
             user_email_jwt_field="sub",
@@ -3294,6 +3397,7 @@ class TestJWTOAuth2Coexistence:
         jwt_handler.auth_jwt = AsyncMock(return_value={"sub": "mapped-user"})
         jwt_handler.get_user_email = MagicMock(return_value="mapped@example.com")
         jwt_handler.get_user_id = MagicMock(return_value="mapped-user")
+        jwt_handler.get_end_user_id = MagicMock(return_value=None)
         jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
             virtual_key_claim_field="sub",
             user_email_jwt_field="sub",
@@ -4643,6 +4747,98 @@ async def test_centralized_common_checks_runs_for_standard_auth():
             setattr(_proxy_server_mod, k, v)
 
 
+async def _run_checks_for_cached_user(db_user: LiteLLM_UserTable, token: UserAPIKeyAuth) -> None:
+    """Run the centralized gate for `token` on /chat/completions with `db_user` as
+    the cached row its user_id resolves to."""
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from fastapi import Request
+    from starlette.datastructures import URL
+
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    request = Request(scope={"type": "http"})
+    request._url = URL(url="/chat/completions")
+    key_cache = UserApiKeyCache()
+    key_cache.set_cache(key=db_user.user_id, value=db_user)
+    attrs = {
+        **_proxy_attrs_for_centralized_checks(),
+        "prisma_client": MagicMock(),
+        "user_api_key_cache": key_cache,
+        "spend_counter_cache": DualCache(),
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
+    try:
+        for k, v in attrs.items():
+            setattr(_proxy_server_mod, k, v)
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=token,
+            request=request,
+            request_data={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
+            route="/chat/completions",
+        )
+    finally:
+        for k, v in originals.items():
+            setattr(_proxy_server_mod, k, v)
+
+
+@pytest.mark.asyncio
+async def test_centralized_common_checks_enforce_personal_budget_on_proxy_admin_token():
+    """A proxy_admin token (JWT admin scope, SSO) stays subject to the DB row's
+    max_budget when the row is forced to the admin role, otherwise the personal
+    budget check in common_checks silently no-ops for admins."""
+    from litellm.proxy.utils import ProxyLogging
+
+    db_user = LiteLLM_UserTable(
+        user_id="admin-user", user_role="internal_user", spend=25.0, max_budget=10.0, user_email="admin@example.com"
+    )
+    token = UserAPIKeyAuth(api_key="sk-test", user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
+    with (
+        patch.object(ProxyLogging, "budget_alerts", new_callable=AsyncMock) as budget_alerts,
+        pytest.raises(litellm.BudgetExceededError) as exc_info,
+    ):
+        await _run_checks_for_cached_user(db_user, token)
+    assert (exc_info.value.max_budget, exc_info.value.current_cost) == (10.0, 25.0)
+    user_alerts = [c.kwargs["user_info"] for c in budget_alerts.call_args_list if c.kwargs["type"] == "user_budget"]
+    assert [a.user_email for a in user_alerts] == ["admin@example.com"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row_models", [["no-default-models"], ["claude-haiku-4-5"]])
+async def test_centralized_common_checks_proxy_admin_token_ignores_row_model_list(row_models):
+    """A proxy_admin token keeps every model when its DB row carries a personal
+    model list, e.g. no-default-models from default_internal_user_params on a
+    user later promoted to admin; only the row's budget carries over. The same
+    row still refuses gpt-4o to a non-admin token."""
+    db_user = LiteLLM_UserTable(user_id="admin-user", user_role="internal_user", models=row_models, spend=1.0)
+    await _run_checks_for_cached_user(
+        db_user, UserAPIKeyAuth(api_key="sk-test", user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    with pytest.raises(ProxyException):
+        await _run_checks_for_cached_user(
+            db_user, UserAPIKeyAuth(api_key="sk-test", user_id="admin-user", user_role=LitellmUserRoles.INTERNAL_USER)
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_key", [LITELLM_PROXY_MASTER_KEY_ALIAS, "sk-ui-session"])
+async def test_centralized_common_checks_admin_name_identity_ignores_its_row_budget(api_key):
+    """The master key and the UI username/password login both resolve to the
+    litellm_proxy_admin_name row; that row's max_budget does not apply to them,
+    even once its spend is past the budget. The same row under any other admin
+    user_id is refused."""
+    db_user = LiteLLM_UserTable(user_id="admin", user_role="proxy_admin", spend=25.0, max_budget=10.0)
+    await _run_checks_for_cached_user(
+        db_user, UserAPIKeyAuth(api_key=api_key, user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    with pytest.raises(litellm.BudgetExceededError):
+        await _run_checks_for_cached_user(
+            db_user.model_copy(update={"user_id": "admin-user"}),
+            UserAPIKeyAuth(api_key=api_key, user_id="admin-user", user_role=LitellmUserRoles.PROXY_ADMIN),
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "route",
@@ -4730,9 +4926,11 @@ async def test_centralized_common_checks_carries_team_and_user_budget_state_on_t
     )
     proxy_logging_obj = MagicMock()
     proxy_logging_obj.service_logging_obj.async_service_success_hook = AsyncMock()
+    database = MagicMock()
+    database.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
     attrs = {
         **_proxy_attrs_for_centralized_checks(user_custom_auth=None),
-        "prisma_client": MagicMock(),
+        "prisma_client": database,
         "user_api_key_cache": user_api_key_cache,
         "proxy_logging_obj": proxy_logging_obj,
     }
@@ -4790,7 +4988,7 @@ async def _run_centralized_checks_with_key_end_user_budget(
         return _end_user_budget_row(budget_id, budgets[budget_id]) if budget_id in budgets else None
 
     prisma_client = MagicMock()
-    prisma_client.db.litellm_endusertable.find_many = AsyncMock(return_value=[])
+    prisma_client.db.query_raw = AsyncMock(return_value=[])
     prisma_client.db.litellm_endusertable.find_unique = AsyncMock(return_value=end_user_row)
     prisma_client.db.litellm_budgettable.find_unique = AsyncMock(side_effect=_find_budget)
 
@@ -5012,6 +5210,503 @@ async def test_centralized_common_checks_enforces_team_model_max_budget_from_the
 
 
 @pytest.mark.asyncio
+async def test_centralized_common_checks_loads_member_budget_and_exempts_discovery_routes():
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    budget_id: Final = "member-budget-1"
+    member_caps: Final = {"gpt-4o": {"max_budget": 0.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="u1",
+        team_id="t1",
+        budget_id=budget_id,
+        litellm_budget_table=LiteLLM_BudgetTable(
+            budget_id=budget_id,
+            model_max_budget={"gpt-4o": {"max_budget": 100.0, "budget_duration": "1d"}},
+        ),
+    )
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="u1", team_id="t1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_id:t1",
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1",
+            models=["gpt-4o"],
+            metadata={"team_member_budget_id": budget_id},
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key=f"team_member_default_budget:{budget_id}",
+        value=LiteLLM_BudgetTable(budget_id=budget_id, model_max_budget=member_caps),
+        model_type=LiteLLM_BudgetTable,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="u1",
+        value=LiteLLM_UserTable(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+        model_type=LiteLLM_UserTable,
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}}],
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    attrs: Final = {
+        "general_settings": {"disable_budget_reservation": True},
+        "litellm_proxy_admin_name": "admin",
+        "llm_model_list": router.model_list,
+        "llm_router": router,
+        "master_key": "sk-master-key",
+        "prisma_client": MagicMock(),
+        "user_api_key_cache": user_api_key_cache,
+        "proxy_logging_obj": MagicMock(),
+        "model_max_budget_limiter": limiter,
+        "user_custom_auth": None,
+    }
+    originals: Final = {attribute: getattr(_proxy_server_mod, attribute, None) for attribute in attrs}
+
+    try:
+        for attribute, value in attrs.items():
+            setattr(_proxy_server_mod, attribute, value)
+        token: Final = UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed",
+            user_id="u1",
+            team_id="t1",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/models",
+                "raw_path": b"/v1/models",
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 80),
+                "client": ("test", 1),
+                "scheme": "http",
+            }
+        )
+        await run_centralized_common_checks(
+            user_api_key_auth_obj=token,
+            request=request,
+            request_data={"model": "gpt-4o"},
+            route="/v1/models",
+        )
+
+        assert token.team_member_model_max_budget == member_caps
+
+        non_exempt_token: Final = UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed",
+            user_id="u1",
+            team_id="t1",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        non_exempt_request: Final = Request(
+            scope={
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/chat/completions",
+                "raw_path": b"/v1/chat/completions",
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 80),
+                "client": ("test", 1),
+                "scheme": "http",
+            }
+        )
+        with pytest.raises(litellm.BudgetExceededError):
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=non_exempt_token,
+                request=non_exempt_request,
+                request_data={"model": "gpt-4o"},
+                route="/v1/chat/completions",
+            )
+    finally:
+        for attribute, value in originals.items():
+            setattr(_proxy_server_mod, attribute, value)
+
+
+@pytest.mark.parametrize(
+    ("route", "path", "must_raise"),
+    [
+        pytest.param("/v1/models", "/v1/models", False, id="budget-exempt-discovery-route"),
+        pytest.param("/chat/completions", "/v1/chat/completions", True, id="paid-model-route"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_centralized_common_checks_skips_default_member_budget_lookup_errors_on_exempt_routes(
+    route: str,
+    path: str,
+    must_raise: bool,
+):
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+    import litellm.proxy.proxy_server as _proxy_server_mod
+
+    budget_id: Final = "member-budget-lookup-fails"
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="u1",
+        team_id="t1",
+        budget_id=budget_id,
+        litellm_budget_table=LiteLLM_BudgetTable(
+            budget_id=budget_id,
+            model_max_budget={"gpt-4o": {"max_budget": 100.0, "budget_duration": "1d"}},
+        ),
+    )
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="u1", team_id="t1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_id:t1",
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1",
+            models=["gpt-4o"],
+            metadata={"team_member_budget_id": budget_id},
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="u1",
+        value=LiteLLM_UserTable(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+        model_type=LiteLLM_UserTable,
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_budgettable.find_unique = AsyncMock(
+        side_effect=RuntimeError("budget database unavailable")
+    )
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}}],
+    )
+    limiter: Final = PROXY_VirtualKeyModelMaxBudgetLimiter(dual_cache=DualCache())
+    attrs: Final = {
+        "general_settings": {"disable_budget_reservation": True},
+        "litellm_proxy_admin_name": "admin",
+        "llm_model_list": router.model_list,
+        "llm_router": router,
+        "master_key": "sk-master-key",
+        "prisma_client": prisma_client,
+        "user_api_key_cache": user_api_key_cache,
+        "proxy_logging_obj": MagicMock(),
+        "model_max_budget_limiter": limiter,
+        "user_custom_auth": None,
+    }
+    originals: Final = {attribute: getattr(_proxy_server_mod, attribute, None) for attribute in attrs}
+
+    try:
+        for attribute, value in attrs.items():
+            setattr(_proxy_server_mod, attribute, value)
+        token: Final = UserAPIKeyAuth(
+            api_key="sk-test",
+            token="hashed",
+            user_id="u1",
+            team_id="t1",
+            user_role=LitellmUserRoles.PROXY_ADMIN,
+        )
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "method": "POST",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 80),
+                "client": ("test", 1),
+                "scheme": "http",
+            }
+        )
+        with pytest.raises(RuntimeError, match="budget database unavailable") if must_raise else nullcontext():
+            await run_centralized_common_checks(
+                user_api_key_auth_obj=token,
+                request=request,
+                request_data={"model": "gpt-4o"},
+                route=route,
+            )
+
+        assert token.team_member_model_max_budget is None
+        prisma_client.db.litellm_budgettable.find_unique.assert_awaited_once_with(where={"budget_id": budget_id})
+    finally:
+        for attribute, value in originals.items():
+            setattr(_proxy_server_mod, attribute, value)
+
+
+def _team_member_model_budget_load_inputs() -> tuple[
+    UserAPIKeyAuth, LiteLLM_TeamTableCachedObj, MagicMock, UserApiKeyCache
+]:
+    token: Final = UserAPIKeyAuth(user_id="member-1", team_id="team-1")
+    team_object: Final = LiteLLM_TeamTableCachedObj(
+        team_id="team-1",
+        metadata={"team_member_budget_id": "default-budget"},
+    )
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_budgettable.find_unique = AsyncMock()
+    user_api_key_cache: Final = UserApiKeyCache()
+    return token, team_object, prisma_client, user_api_key_cache
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_prefers_override_row() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    member_caps: Final = {"claude-sonnet-4-6": {"max_budget": 2.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="member-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", model_max_budget=member_caps),
+    )
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == member_caps
+    prisma_client.db.litellm_budgettable.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_uses_override_without_team_default_id() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    team_object = LiteLLM_TeamTableCachedObj(team_id=team_object.team_id, metadata={})
+    member_caps: Final = {"claude-sonnet-4-6": {"max_budget": 2.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="member-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", model_max_budget=member_caps),
+    )
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == member_caps
+    prisma_client.db.litellm_budgettable.find_unique.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_reads_current_default_for_plain_team_object() -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import team_membership_reservation_cache_key
+
+    token: Final = UserAPIKeyAuth(user_id="member-1", team_id="team-1")
+    team_object: Final = LiteLLM_TeamTable(
+        team_id="team-1",
+        metadata={"team_member_budget_id": "default-budget"},
+    )
+    prisma_client: Final = MagicMock()
+    user_api_key_cache: Final = UserApiKeyCache()
+    stale_caps: Final = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
+    current_caps: Final = {"claude-sonnet-4-6": {"max_budget": 1.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="default-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=stale_caps),
+    )
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_member_default_budget:default-budget",
+        value=LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=current_caps),
+        model_type=LiteLLM_BudgetTable,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == current_caps
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_overall_only_override_keeps_default_caps() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    default_caps: Final = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="member-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", max_budget=5.0, model_max_budget=None),
+    )
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_member_default_budget:default-budget",
+        value=LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=default_caps),
+        model_type=LiteLLM_BudgetTable,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == default_caps
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleared_member_caps", [None, {}], ids=["null", "empty"])
+async def test_member_model_budget_load_falls_back_when_override_has_no_model_caps(
+    cleared_member_caps: dict[str, object] | None,
+) -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    default_caps: Final = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
+    membership: Final = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="member-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", model_max_budget=cleared_member_caps),
+    )
+    default_budget: Final = LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=default_caps)
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_member_default_budget:default-budget",
+        value=default_budget,
+        model_type=LiteLLM_BudgetTable,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == default_caps
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_uses_default_without_membership() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    default_caps: Final = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
+    default_budget: Final = LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=default_caps)
+    prisma_client.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+    await user_api_key_cache.async_set_cache(
+        key="team_member_default_budget:default-budget",
+        value=default_budget,
+        model_type=LiteLLM_BudgetTable,
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == default_caps
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_fails_closed_on_default_lookup_error() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    prisma_client.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_budgettable.find_unique = AsyncMock(
+        side_effect=RuntimeError("budget database unavailable")
+    )
+
+    with pytest.raises(RuntimeError, match="budget database unavailable"):
+        await _load_team_member_default_model_budget(
+            user_api_key_auth_obj=token,
+            team_object=team_object,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            skip_budget_checks=False,
+            proxy_logging_obj=None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_skips_default_lookup_error_when_checks_are_skipped() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    prisma_client.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_budgettable.find_unique = AsyncMock(
+        side_effect=RuntimeError("budget database unavailable")
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=True,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget is None
+
+
+@pytest.mark.asyncio
+async def test_member_model_budget_load_allows_missing_default_row() -> None:
+    token, team_object, prisma_client, user_api_key_cache = _team_member_model_budget_load_inputs()
+    prisma_client.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+    prisma_client.db.litellm_budgettable.find_unique = AsyncMock(return_value=None)
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget is None
+
+
+@pytest.mark.asyncio
 async def test_centralized_common_checks_skipped_for_custom_auth_without_flag():
     """Existing RPS guarantee: custom-auth deployments without
     custom_auth_run_common_checks must not pay the centralized gate.
@@ -5054,7 +5749,7 @@ def _unrestricted_end_user_prisma(spend: float):
     end_user_row.dict = lambda: {"user_id": "customer-1", "blocked": False, "spend": spend}
 
     mock_prisma = MagicMock()
-    mock_prisma.db.litellm_endusertable.find_many = AsyncMock(return_value=[])
+    mock_prisma.db.query_raw = AsyncMock(return_value=[])
     mock_prisma.db.litellm_endusertable.find_unique = AsyncMock(return_value=end_user_row)
     mock_prisma.db.litellm_usertable.find_unique = AsyncMock(return_value=None)
     mock_prisma.db.litellm_teamtable.find_unique = AsyncMock(return_value=None)
@@ -5331,11 +6026,13 @@ async def test_team_key_vector_store_access_when_team_cannot_be_resolved(
     request._url = URL(url="/v1/rag/query")
     database: Final = MagicMock()
     database.db.litellm_objectpermissiontable.find_unique = AsyncMock(
-        side_effect=lambda where: LiteLLM_ObjectPermissionTable(
-            object_permission_id=where["object_permission_id"], vector_stores=["KBSTOREA"]
+        side_effect=lambda where: (
+            LiteLLM_ObjectPermissionTable(
+                object_permission_id=where["object_permission_id"], vector_stores=["KBSTOREA"]
+            )
+            if where["object_permission_id"] == "key-permission"
+            else None
         )
-        if where["object_permission_id"] == "key-permission"
-        else None
     )
     attrs: Final = {
         **_proxy_attrs_for_centralized_checks(),
@@ -5387,6 +6084,7 @@ async def test_keyless_team_member_vector_store_access_uses_only_the_resolved_te
 ):
     from fastapi import Request
     from starlette.datastructures import URL
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
     token: Final = UserAPIKeyAuth(
         user_id="user-1",
@@ -5408,31 +6106,33 @@ async def test_keyless_team_member_vector_store_access_uses_only_the_resolved_te
             object_permission_id=where["object_permission_id"], vector_stores=grants[where["object_permission_id"]]
         )
     )
+    database.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+    if isinstance(team_lookup, Exception):
+        database.db.litellm_teamtable.find_unique = AsyncMock(side_effect=team_lookup)
+    else:
+        database.db.litellm_teamtable.find_unique = AsyncMock(
+            side_effect=lambda where, **_: LiteLLM_TeamTable(
+                team_id=where["team_id"],
+                models=["gpt-4o-mini"],
+                object_permission_id=team_lookup[where["team_id"]],
+            )
+        )
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key="user-1",
+        value=LiteLLM_UserTable(user_id="user-1", teams=["team-1", "team-2"], object_permission_id="user-grants-a"),
+        model_type=LiteLLM_UserTable,
+    )
     attrs: Final = {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": database,
+        "user_api_key_cache": user_api_key_cache,
         "proxy_logging_obj": MagicMock(service_logging_obj=MagicMock(async_service_success_hook=AsyncMock())),
         "general_settings": {"vector_store_deny_by_default": True},
     }
     for name, value in attrs.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
     monkeypatch.setattr(litellm, "vector_store_registry", None)
-
-    async def get_team(team_id: str, **_: object) -> LiteLLM_TeamTableCachedObj:
-        if isinstance(team_lookup, Exception):
-            raise team_lookup
-        return LiteLLM_TeamTableCachedObj(team_id=team_id, models=["gpt-4o-mini"], object_permission_id=team_lookup[team_id])
-
-    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_team_object", get_team)
-    monkeypatch.setattr("litellm.proxy.auth.auth_checks.get_team_membership", AsyncMock(return_value=None))
-    monkeypatch.setattr(
-        "litellm.proxy.auth.user_api_key_auth.get_user_object",
-        AsyncMock(
-            return_value=LiteLLM_UserTable(
-                user_id="user-1", teams=["team-1", "team-2"], object_permission_id="user-grants-a"
-            )
-        ),
-    )
 
     checks: Final = run_centralized_common_checks(
         user_api_key_auth_obj=token,
@@ -6683,6 +7383,7 @@ async def test_centralized_common_checks_inherits_org_identity(
 
     attrs = _proxy_attrs_for_centralized_checks(user_custom_auth=None)
     attrs["prisma_client"] = MagicMock()
+    attrs["prisma_client"].db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
     attrs["general_settings"] = {"allow_requests_on_db_unavailable": allow_db_unavailable}
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     try:
@@ -7442,6 +8143,31 @@ async def test_builder_returns_401_when_db_lookup_reports_missing_key():
 
 
 @pytest.mark.asyncio
+async def test_builder_401_for_unknown_key_discloses_nothing_about_the_lookup():
+    """A wrong key reaches an unauthenticated caller, so its 401 body must carry no key
+    hash, no verification table, and no key-minting endpoint. Regression for the 401 that
+    shipped the key hash plus "Unable to find token in cache or
+    LiteLLM_VerificationTokenTable" to anyone who probed a public deployment. The hash the
+    operator still needs is on the auth failure log line, covered in test_auth_exception_handler."""
+    from litellm.constants import INVALID_API_KEY_ERROR_MESSAGE
+    from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
+    from litellm.proxy.proxy_server import hash_token
+
+    submitted_key = "sk-db-lookup-test"
+    key_hash = hash_token(token=submitted_key)
+    get_key_object = AsyncMock(side_effect=KeyNotFoundError(key_hash))
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _run_builder_with_key_lookup(get_key_object)
+
+    body = json.dumps(exc_info.value.to_dict())
+    assert int(exc_info.value.code) == status.HTTP_401_UNAUTHORIZED
+    assert exc_info.value.message == INVALID_API_KEY_ERROR_MESSAGE
+    for leaked in (key_hash, "VerificationToken", "/key/generate", submitted_key[-4:]):
+        assert leaked not in body, f"401 body leaks {leaked!r}: {body}"
+
+
+@pytest.mark.asyncio
 async def test_builder_succeeds_when_db_lookup_returns_valid_token():
     """Regression guard: a valid key still authenticates. Proves the 503
     conversion only fires on the failure path and never intercepts success."""
@@ -7690,7 +8416,8 @@ async def _authenticate_session_token_against_db(
     from starlette.datastructures import URL
 
     attrs = _proxy_attrs_for_db_lookup()
-    attrs["prisma_client"].db.litellm_teammembership.find_first = AsyncMock(return_value=None)
+    attrs["prisma_client"].db.litellm_teammembership.find_unique = AsyncMock(return_value=membership_row)
+    attrs["prisma_client"].db.litellm_teammembership.find_first = AsyncMock(return_value=membership_row)
     originals = {a: getattr(_proxy_server_mod, a, None) for a in attrs}
     assemble = AsyncMock(return_value=UserAPIKeyAuth(user_id=SESSION_USER_ID, is_session_token=True))
     try:
@@ -7709,10 +8436,6 @@ async def _authenticate_session_token_against_db(
             patch(  # test-quality-ok: the builder reads its DB row loaders off module globals
                 "litellm.proxy.auth.user_api_key_auth.get_team_object",
                 AsyncMock(return_value=team_row, side_effect=team_error),
-            ),
-            patch(  # test-quality-ok: the builder reads its DB row loaders off module globals
-                "litellm.proxy.auth.user_api_key_auth.get_team_membership",
-                AsyncMock(return_value=membership_row),
             ),
         ):
             await user_api_key_auth_builder(
@@ -8226,25 +8949,16 @@ class TestCheckKeyModelBudgetWithFallback:
         request_data = {"model": "gpt-4o"}
         request = self._make_request()
 
-        with patch(
-            "litellm.proxy.auth.user_api_key_auth.can_key_call_model",
-            side_effect=ProxyException(
-                message="model not allowed",
-                type=ProxyErrorTypes.budget_exceeded,
-                param="model",
-                code=status.HTTP_403_FORBIDDEN,
-            ),
-        ):
-            with pytest.raises(litellm.BudgetExceededError) as exc_info:
-                await _check_key_model_budget_with_fallback(
-                    valid_token=valid_token,
-                    model_max_budget_limiter=limiter,
-                    model_name="gpt-4o",
-                    request_data=request_data,
-                    request=request,
-                    llm_model_list=None,
-                    llm_router=None,
-                )
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_key_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                model_name="gpt-4o",
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=None,
+            )
 
         assert exc_info.value is original_error
         assert request_data["model"] == "gpt-4o"
@@ -8264,19 +8978,15 @@ class TestCheckKeyModelBudgetWithFallback:
         request_data = {"model": "gpt-4o"}
         request = self._make_request()
 
-        with patch(
-            "litellm.proxy.auth.user_api_key_auth.can_key_call_model",
-            return_value=True,
-        ):
-            await _check_key_model_budget_with_fallback(
-                valid_token=valid_token,
-                model_max_budget_limiter=limiter,
-                model_name="gpt-4o",
-                request_data=request_data,
-                request=request,
-                llm_model_list=None,
-                llm_router=None,
-            )
+        await _check_key_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            model_name="gpt-4o",
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=None,
+        )
 
         assert request_data["model"] == "gpt-4o-mini"
 
@@ -8298,20 +9008,16 @@ class TestCheckKeyModelBudgetWithFallback:
         request_data = {"model": "gpt-4o"}
         request = self._make_request()
 
-        with patch(
-            "litellm.proxy.auth.user_api_key_auth.can_key_call_model",
-            return_value=True,
-        ):
-            with pytest.raises(litellm.BudgetExceededError) as exc_info:
-                await _check_key_model_budget_with_fallback(
-                    valid_token=valid_token,
-                    model_max_budget_limiter=limiter,
-                    model_name="gpt-4o",
-                    request_data=request_data,
-                    request=request,
-                    llm_model_list=None,
-                    llm_router=None,
-                )
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_key_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                model_name="gpt-4o",
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=None,
+            )
 
         assert exc_info.value is original_error
         assert request_data["model"] == "gpt-4o"
@@ -8333,19 +9039,15 @@ class TestCheckKeyModelBudgetWithFallback:
         request = self._make_request()
         request.scope["path_params"] = {"model": "gpt-4o"}
 
-        with patch(
-            "litellm.proxy.auth.user_api_key_auth.can_key_call_model",
-            return_value=True,
-        ):
-            await _check_key_model_budget_with_fallback(
-                valid_token=valid_token,
-                model_max_budget_limiter=limiter,
-                model_name="gpt-4o",
-                request_data=request_data,
-                request=request,
-                llm_model_list=None,
-                llm_router=None,
-            )
+        await _check_key_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            model_name="gpt-4o",
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=None,
+        )
 
         assert request_data["model"] == "gpt-4o-mini"
         assert request.scope["path_params"]["model"] == "gpt-4o-mini"
@@ -8377,6 +9079,1287 @@ class TestCheckKeyModelBudgetWithFallback:
 
         assert exc_info.value is original_error
         assert "model" not in request_data
+
+
+class TestCheckTeamMemberModelBudgetWithFallback:
+    @pytest.fixture(autouse=True)
+    async def _seed_auth_cache(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, team_membership_reservation_cache_key
+
+        user_api_key_cache: Final = UserApiKeyCache()
+        await user_api_key_cache.async_set_cache(
+            key=team_membership_reservation_cache_key(user_id="user-1", team_id="team-1"),
+            value=NO_TEAM_MEMBERSHIP_SENTINEL,
+        )
+        await user_api_key_cache.async_set_cache(
+            key="team_id:team-1",
+            value=LiteLLM_TeamTableCachedObj(team_id="team-1"),
+            model_type=LiteLLM_TeamTableCachedObj,
+        )
+        prisma_client: Final = MagicMock()
+        prisma_client.db.litellm_teammembership.find_unique = AsyncMock(return_value=None)
+        prisma_client.db.litellm_teammembership.find_first = AsyncMock(return_value=None)
+        monkeypatch.setattr(proxy_server, "user_api_key_cache", user_api_key_cache)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+        monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock())
+
+    def _router(
+        self,
+        fallbacks: list[dict[str, object]] | None,
+        model_group_alias: dict[str, str] | None = None,
+        free_models: frozenset[str] = frozenset(),
+    ) -> litellm.Router:
+        model_list: Final = [
+            {
+                "model_name": model,
+                "litellm_params": {"model": "gpt-4o"},
+                **(
+                    {"model_info": {"input_cost_per_token": 0, "output_cost_per_token": 0}}
+                    if model in free_models
+                    else {}
+                ),
+            }
+            for model in (
+                "gpt-4o",
+                "gpt-4o-mini",
+                "restricted-model",
+                "backup",
+                "backup-unavailable",
+                "backup-valid",
+                "claude-sonnet-4-6",
+                "claude-haiku-4-5",
+                "claude-haiku",
+                "expensive",
+                *sorted(free_models),
+            )
+        ]
+        return litellm.Router(model_list=model_list, fallbacks=fallbacks, model_group_alias=model_group_alias)
+
+    def _request(self, model: str) -> Request:
+        return Request(scope={"type": "http", "path_params": {"model": model}, "headers": []})
+
+    @pytest.mark.asyncio
+    async def test_within_budget_does_not_rewrite_request(self):
+        budget: Final = {"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}}
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget=budget,
+        )
+        limiter, _ = await _real_model_budget_limiter()
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["gpt-4o"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+        )
+
+        assert request_data["model"] == "gpt-4o"
+        assert request.scope["path_params"]["model"] == "gpt-4o"
+        assert "parsed_body" not in request.scope
+
+    @pytest.mark.asyncio
+    async def test_generic_fallback_rewrites_every_request_view(self):
+        budget: Final = {"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}}
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={**budget, "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o", "auth_injected_metadata": {"internal": "value"}}
+        request: Final = self._request("gpt-4o")
+        client_body: Final = {"model": "gpt-4o", "messages": [{"role": "user", "content": "hello"}]}
+        request.scope["parsed_body"] = (tuple(client_body), client_body)
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["gpt-4o"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"*": ["gpt-4o-mini"]}]),
+        )
+
+        assert request_data["model"] == "gpt-4o-mini"
+        expected_body: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hello"}]}
+        assert request._json == expected_body
+        assert meteorjson.loads(request._body) == expected_body
+        assert request.scope["parsed_body"][1] == expected_body
+        assert "auth_injected_metadata" not in request._json
+        assert request.scope["path_params"]["model"] == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_specific_fallback_rewrites_requested_model(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["gpt-4o"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+        )
+
+        assert request_data["model"] == "gpt-4o-mini"
+        assert request.scope["path_params"]["model"] == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_multipart_request_keeps_member_budget_error_without_rewriting(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["claude-sonnet-4-6", "claude-haiku-4-5"],
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"fallbacks": [{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]},
+            team_member_model_max_budget={"claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        user_api_key_cache: Final = UserApiKeyCache()
+        await user_api_key_cache.async_set_cache(
+            key=team_membership_reservation_cache_key(user_id="user-1", team_id="team-1"),
+            value=NO_TEAM_MEMBERSHIP_SENTINEL,
+        )
+        uploaded_file: Final = UploadFile(filename="audio.wav", file=BytesIO(b"audio"))
+        request_data: Final = {"model": "claude-sonnet-4-6", "file": uploaded_file}
+        request: Final = Request(
+            scope={
+                "type": "http",
+                "path_params": {"model": "claude-sonnet-4-6"},
+                "headers": [(b"content-type", b"Multipart/Form-Data; boundary=test")],
+            }
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=litellm.Router(
+                    model_list=[],
+                    fallbacks=[{"claude-sonnet-4-6": ["claude-haiku-4-5"]}],
+                ),
+                user_api_key_cache=user_api_key_cache,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+        assert request_data["file"] is uploaded_file
+        assert request.scope["path_params"]["model"] == "claude-sonnet-4-6"
+        assert getattr(request, "_body", None) is None
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6"])
+
+    @pytest.mark.asyncio
+    async def test_provider_scoped_resource_keeps_member_budget_error_without_fallback(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["claude-sonnet-4-6", "claude-haiku-4-5"],
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"fallbacks": [{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]},
+            team_member_model_max_budget={"claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final[dict[str, object]] = {
+            "model": "claude-sonnet-4-6",
+            "input_file_id": "file-123",
+        }
+        request: Final = self._request("claude-sonnet-4-6")
+        user_api_key_cache: Final = UserApiKeyCache()
+        await user_api_key_cache.async_set_cache(
+            key=team_membership_reservation_cache_key(user_id="user-1", team_id="team-1"),
+            value=NO_TEAM_MEMBERSHIP_SENTINEL,
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=litellm.Router(
+                    model_list=[],
+                    fallbacks=[{"claude-sonnet-4-6": ["claude-haiku-4-5"]}],
+                ),
+                user_api_key_cache=user_api_key_cache,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data == {
+            "model": "claude-sonnet-4-6",
+            "input_file_id": "file-123",
+        }
+        assert request.scope["path_params"]["model"] == "claude-sonnet-4-6"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_prefers_hierarchical_router_settings_fallbacks(self) -> None:
+        import litellm.proxy.proxy_server as proxy_server
+
+        router_settings: Final = {"fallbacks": [{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]}
+        await proxy_server.user_api_key_cache.async_set_cache(
+            key="team_id:team-1",
+            value=LiteLLM_TeamTableCachedObj(team_id="team-1", router_settings=router_settings),
+            model_type=LiteLLM_TeamTableCachedObj,
+        )
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "claude-haiku-4-5": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        router: Final = self._router([{"claude-sonnet-4-6": ["global-backup"]}])
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=router,
+        )
+
+        assert request_data["model"] == "claude-haiku-4-5"
+        assert request.scope["path_params"]["model"] == "claude-haiku-4-5"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "claude-haiku-4-5"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_resolves_router_alias_before_budget_check(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"model_group_alias": {"backup": "expensive"}},
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup": {"max_budget": 100.0, "budget_duration": "1d"},
+                "expensive": {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={"claude-sonnet-4-6": 10.0, "expensive": 10.0}
+        )
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"claude-sonnet-4-6": ["backup"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "backup", "expensive"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_checks_global_router_alias_budget_before_rerouting(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup": {"max_budget": 100.0, "budget_duration": "1d"},
+                "expensive": {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={"claude-sonnet-4-6": 10.0, "expensive": 10.0}
+        )
+        request_data: Final[dict[str, object]] = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        router: Final = self._router(
+            [{"claude-sonnet-4-6": ["backup"]}],
+            model_group_alias={"backup": "expensive"},
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=router,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "backup", "expensive"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_checks_key_team_alias_budget_before_rerouting(self) -> None:
+        model_group_alias: Final = {"backup": "expensive"}
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"model_group_alias": model_group_alias},
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup": {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={"claude-sonnet-4-6": 10.0, "backup": 10.0}
+        )
+        request_data: Final[dict[str, object]] = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        router: Final = self._router([{"claude-sonnet-4-6": ["backup"]}])
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=router,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "backup"])
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "key_aliases, global_alias_map",
+        [
+            pytest.param({"backup": "expensive"}, {}, id="key_aliases"),
+            pytest.param({}, {"backup": "expensive"}, id="global_alias_map"),
+        ],
+    )
+    async def test_fallback_aliased_to_spent_member_model_budget_is_skipped(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        key_aliases: dict[str, str],
+        global_alias_map: dict[str, str],
+    ) -> None:
+        primary_model: Final = "claude-sonnet-4-6"
+        fallback_model: Final = "backup"
+        expensive_model: Final = "expensive"
+        monkeypatch.setattr(litellm, "model_alias_map", global_alias_map)
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            aliases=key_aliases,
+            team_member_model_max_budget={
+                primary_model: {"max_budget": 5.0, "budget_duration": "1d"},
+                expensive_model: {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={primary_model: 10.0, expensive_model: 10.0}
+        )
+        request_data: Final[dict[str, object]] = {"model": primary_model}
+        request: Final = self._request(primary_model)
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=[primary_model],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{primary_model: [fallback_model]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == primary_model
+        assert request.scope["path_params"]["model"] == primary_model
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys([primary_model, expensive_model])
+
+    @pytest.mark.asyncio
+    async def test_free_fallback_aliased_to_spent_paid_model_is_skipped(self) -> None:
+        primary_model: Final = "claude-sonnet-4-6"
+        fallback_model: Final = "free-backup"
+        expensive_model: Final = "expensive"
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            aliases={fallback_model: expensive_model},
+            team_member_model_max_budget={
+                primary_model: {"max_budget": 5.0, "budget_duration": "1d"},
+                expensive_model: {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={primary_model: 10.0, expensive_model: 10.0}
+        )
+        request_data: Final[dict[str, object]] = {"model": primary_model}
+        request: Final = self._request(primary_model)
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=[primary_model],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router(
+                    [{primary_model: [fallback_model]}],
+                    free_models=frozenset({fallback_model}),
+                ),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == primary_model
+        assert request.scope["path_params"]["model"] == primary_model
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys([primary_model, expensive_model])
+
+    @pytest.mark.asyncio
+    async def test_fallback_rewrites_router_alias_to_budget_checked_target(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"model_group_alias": {"backup": "expensive"}},
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup": {"max_budget": 100.0, "budget_duration": "1d"},
+                "expensive": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final[dict[str, object]] = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["backup"]}]),
+        )
+
+        assert request_data["model"] == "expensive"
+        assert request.scope["path_params"]["model"] == "expensive"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "backup", "expensive"])
+
+    @pytest.mark.asyncio
+    async def test_zero_cost_fallback_skips_spent_member_model_budget(self) -> None:
+        primary_model: Final = "claude-sonnet-4-6"
+        fallback_model: Final = "free-backup"
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                primary_model: {"max_budget": 5.0, "budget_duration": "1d"},
+                fallback_model: {"max_budget": 5.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={primary_model: 10.0, fallback_model: 10.0}
+        )
+        request_data: Final[dict[str, object]] = {"model": primary_model}
+        request: Final = self._request(primary_model)
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=[primary_model],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router(
+                [{primary_model: [fallback_model]}],
+                free_models=frozenset({fallback_model}),
+            ),
+        )
+
+        assert request_data["model"] == fallback_model
+        assert request.scope["path_params"]["model"] == fallback_model
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys([primary_model])
+
+    @pytest.mark.asyncio
+    async def test_fallback_settings_lookup_error_keeps_original_budget_error(self) -> None:
+        import litellm.proxy.proxy_server as proxy_server
+
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        await proxy_server.user_api_key_cache.async_delete_cache(key="team_id:team-1")
+        proxy_server.prisma_client.db.litellm_teamtable.find_unique = AsyncMock(
+            side_effect=RuntimeError("settings unavailable")
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router(None),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6"])
+        proxy_server.prisma_client.db.litellm_teamtable.find_unique.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_fallback_skips_candidate_after_budget_check_error(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"model_group_alias": {}},
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup-unavailable": {"max_budget": 100.0, "budget_duration": "1d"},
+                "backup-valid": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={"claude-sonnet-4-6": 10.0},
+            member_errors={"backup-unavailable": RuntimeError("budget counter unavailable")},
+        )
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["backup-unavailable", "backup-valid"]}]),
+        )
+
+        assert request_data["model"] == "backup-valid"
+        assert request.scope["path_params"]["model"] == "backup-valid"
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["claude-sonnet-4-6", "backup-unavailable", "backup-valid"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_candidate_check_errors_keep_original_budget_error(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            router_settings={"model_group_alias": {}},
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "backup-unavailable": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(
+            member_spend={"claude-sonnet-4-6": 10.0},
+            member_errors={"backup-unavailable": RuntimeError("budget counter unavailable")},
+        )
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"claude-sonnet-4-6": ["backup-unavailable"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+
+    @pytest.mark.asyncio
+    async def test_fallback_outside_project_models_raises_original_member_budget_error(
+        self,
+    ) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "claude-haiku-4-5": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        project_object: Final = LiteLLM_ProjectTableCachedObj(
+            project_id="project-1",
+            models=["claude-sonnet-4-6"],
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+                project_object=project_object,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+
+    @pytest.mark.asyncio
+    async def test_fallback_within_project_models_rewrites_request(
+        self,
+    ) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "claude-haiku-4-5": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        project_object: Final = LiteLLM_ProjectTableCachedObj(
+            project_id="project-1",
+            models=["claude-sonnet-4-6", "claude-haiku-4-5"],
+        )
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+            project_object=project_object,
+        )
+
+        assert request_data["model"] == "claude-haiku-4-5"
+        assert request.scope["path_params"]["model"] == "claude-haiku-4-5"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("grant_source", ["team", "key"])
+    async def test_fallback_uses_team_and_key_access_group_grants(
+        self, grant_source: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy._types import LiteLLM_AccessGroupTable
+
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_models=["claude-sonnet-4-6"],
+            access_group_ids=["key-group"] if grant_source == "key" else [],
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "claude-haiku-4-5": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        team_object: Final = LiteLLM_TeamTable(
+            team_id="team-1",
+            models=["claude-sonnet-4-6"],
+            access_group_ids=["team-group"] if grant_source == "team" else [],
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+        prisma_client: Final = MagicMock()
+        access_group_id: Final = "team-group" if grant_source == "team" else "key-group"
+        group_row: Final = LiteLLM_AccessGroupTable(
+            access_group_id=access_group_id,
+            access_group_name=access_group_id,
+            access_model_names=["claude-haiku-4-5"],
+            assigned_team_ids=["team-1"],
+        )
+        prisma_client.db.litellm_accessgrouptable.find_unique = AsyncMock(return_value=group_row)
+        monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["claude-sonnet-4-6"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+            team_object=team_object,
+            prisma_client=prisma_client,
+            user_api_key_cache=proxy_server.user_api_key_cache,
+            proxy_logging_obj=proxy_server.proxy_logging_obj,
+        )
+
+        assert request_data["model"] == "claude-haiku-4-5"
+        prisma_client.db.litellm_accessgrouptable.find_unique.assert_awaited_once_with(
+            where={"access_group_id": access_group_id}
+        )
+
+    @pytest.mark.asyncio
+    async def test_fallback_without_team_or_key_access_group_grants_keeps_budget_error(self) -> None:
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_models=["claude-sonnet-4-6"],
+            team_member_model_max_budget={
+                "claude-sonnet-4-6": {"max_budget": 5.0, "budget_duration": "1d"},
+                "claude-haiku-4-5": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        team_object: Final = LiteLLM_TeamTable(team_id="team-1", models=["claude-sonnet-4-6"])
+        limiter, _ = await _real_model_budget_limiter(member_spend={"claude-sonnet-4-6": 10.0})
+        request_data: Final = {"model": "claude-sonnet-4-6"}
+        request: Final = self._request("claude-sonnet-4-6")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["claude-sonnet-4-6"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"claude-sonnet-4-6": ["claude-haiku-4-5"]}]),
+                team_object=team_object,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "claude-sonnet-4-6"
+
+    @pytest.mark.asyncio
+    async def test_exhausted_fallback_raises_original_member_budget_error(self):
+        budget: Final = {
+            "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+            "gpt-4o-mini": {"max_budget": 5.0, "budget_duration": "1d"},
+        }
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget=budget,
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0, "gpt-4o-mini": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
+
+    @pytest.mark.asyncio
+    async def test_no_router_fallback_raises_original_member_budget_error(self):
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=None,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_router_without_fallbacks_raises_original_member_budget_error(self):
+        budget: Final = {"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}}
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget=budget,
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router(None),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
+
+    @pytest.mark.asyncio
+    async def test_fallback_exceeding_key_budget_is_rejected(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            model_max_budget={"gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}},
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(
+            member_spend={"gpt-4o": 10.0}, key_spend={"gpt-4o-mini": 2.0}
+        )
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert [
+            call.kwargs["key"]
+            for call in redis_cache.async_get_cache.call_args_list
+            if call.kwargs["key"].startswith("virtual_key_spend:")
+        ] == _model_budget_spend_keys(Litellm_EntityType.KEY, "test-key", ["gpt-4o-mini"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_outside_key_models_is_rejected(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        denied: Final = ProxyException(
+            message="model not allowed",
+            type=ProxyErrorTypes.budget_exceeded,
+            param="model",
+            code=status.HTTP_403_FORBIDDEN,
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
+
+    @pytest.mark.asyncio
+    async def test_agent_key_does_not_reroute_to_fallback(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini"],
+            user_id="user-1",
+            team_id="team-1",
+            agent_id="agent-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
+        assert getattr(request, "_json", None) is None
+
+    @pytest.mark.asyncio
+    async def test_agent_key_can_reroute_on_key_model_budget_fallback(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini"],
+            agent_id="agent-1",
+            budget_fallbacks={"gpt-4o": ["gpt-4o-mini"]},
+            model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(key_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        await _check_key_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            model_name="gpt-4o",
+            request_data=request_data,
+            request=request,
+        )
+
+        assert request_data["model"] == "gpt-4o-mini"
+
+    @pytest.mark.asyncio
+    async def test_fallback_outside_member_allowed_models_is_rejected(self):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        import litellm.proxy.proxy_server as proxy_server
+
+        membership: Final = LiteLLM_TeamMembership(
+            user_id="user-1",
+            team_id="team-1",
+            budget_id="member-budget",
+            litellm_budget_table=LiteLLM_BudgetTable(budget_id="member-budget", allowed_models=["gpt-4o"]),
+        )
+        await proxy_server.user_api_key_cache.async_set_cache(
+            key=team_membership_reservation_cache_key(user_id="user-1", team_id="team-1"),
+            value=membership,
+            model_type=LiteLLM_TeamMembership,
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("targets", "expected_model"),
+        [
+            ([{"model": "gpt-4o-mini"}], "gpt-4o-mini"),
+            ([{"model": "gpt-4o-mini", "temperature": 0.2}, {"model": "claude-haiku"}], "claude-haiku"),
+            ([{"model": "gpt-4o-mini", "temperature": 0.2}], None),
+        ],
+    )
+    async def test_dict_fallback_targets_only_reroute_model_only_entries(self, targets, expected_model):
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini", "claude-haiku"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+                "claude-haiku": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+
+        if expected_model is not None:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": targets}]),
+            )
+            assert request_data["model"] == expected_model
+        else:
+            with pytest.raises(litellm.BudgetExceededError) as exc_info:
+                await _check_team_member_model_budget_with_fallback(
+                    valid_token=valid_token,
+                    model_max_budget_limiter=limiter,
+                    models=["gpt-4o"],
+                    request_data=request_data,
+                    request=request,
+                    llm_model_list=None,
+                    llm_router=self._router([{"gpt-4o": targets}]),
+                )
+            _assert_budget_exceeded_values(exc_info.value)
+            assert request_data["model"] == "gpt-4o"
+
+    @pytest.mark.asyncio
+    async def test_fallback_skips_candidate_denied_to_end_user(self):
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=self._router([{"gpt-4o": ["gpt-4o-mini"]}]),
+                end_user_object=SimpleNamespace(models=["gpt-4o"]),
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
+
+    @pytest.mark.asyncio
+    async def test_fallback_skips_candidates_without_pricing(self, monkeypatch: pytest.MonkeyPatch):
+        valid_token: Final = UserAPIKeyAuth(
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={"gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"}},
+        )
+        limiter, redis_cache = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}},
+                {"model_name": "unpriced-model", "litellm_params": {"model": "openai/unpriced-model"}},
+            ],
+            fallbacks=[{"gpt-4o": ["unpriced-model"]}],
+        )
+        monkeypatch.setattr(litellm, "block_requests_for_models_without_pricing", True)
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=router,
+                route="/v1/chat/completions",
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert [
+            call.kwargs["key"] for call in redis_cache.async_get_cache.call_args_list
+        ] == _team_member_model_budget_spend_keys(["gpt-4o"])
+
+    @pytest.mark.asyncio
+    async def test_fallback_checks_candidate_access_group_budget_and_stamps_candidate_groups(self):
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy.common_utils.user_api_key_cache import model_access_group_cache_key
+        from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
+
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini", "fallback-group"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        await proxy_server.user_api_key_cache.async_set_cache(
+            key=model_access_group_cache_key("fallback-group"),
+            value=ModelAccessGroupBudget(access_group_name="fallback-group", spend=0.0, max_budget=10.0),
+            model_type=ModelAccessGroupBudget,
+        )
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}},
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {"model": "gpt-4o-mini"},
+                    "model_info": {"access_groups": ["fallback-group"]},
+                },
+            ],
+            fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}],
+        )
+
+        await _check_team_member_model_budget_with_fallback(
+            valid_token=valid_token,
+            model_max_budget_limiter=limiter,
+            models=["gpt-4o"],
+            request_data=request_data,
+            request=request,
+            llm_model_list=None,
+            llm_router=router,
+        )
+
+        assert request_data["model"] == "gpt-4o-mini"
+        assert request.scope["path_params"]["model"] == "gpt-4o-mini"
+        assert valid_token.matched_model_access_groups == ["fallback-group"]
+
+    @pytest.mark.asyncio
+    async def test_access_group_budget_exhaustion_skips_fallback_candidate(self):
+        import litellm.proxy.proxy_server as proxy_server
+        from litellm.proxy.common_utils.user_api_key_cache import model_access_group_cache_key
+        from litellm.types.proxy.model_access_group_budget import ModelAccessGroupBudget
+
+        valid_token: Final = UserAPIKeyAuth(
+            token="test-key",
+            models=["gpt-4o", "gpt-4o-mini", "fallback-group"],
+            user_id="user-1",
+            team_id="team-1",
+            team_member_model_max_budget={
+                "gpt-4o": {"max_budget": 5.0, "budget_duration": "1d"},
+                "gpt-4o-mini": {"max_budget": 100.0, "budget_duration": "1d"},
+            },
+        )
+        limiter, _ = await _real_model_budget_limiter(member_spend={"gpt-4o": 10.0})
+        request_data: Final = {"model": "gpt-4o"}
+        request: Final = self._request("gpt-4o")
+        await proxy_server.user_api_key_cache.async_set_cache(
+            key=model_access_group_cache_key("fallback-group"),
+            value=ModelAccessGroupBudget(access_group_name="fallback-group", spend=5.0, max_budget=5.0),
+            model_type=ModelAccessGroupBudget,
+        )
+        router: Final = litellm.Router(
+            model_list=[
+                {"model_name": "gpt-4o", "litellm_params": {"model": "gpt-4o"}},
+                {
+                    "model_name": "gpt-4o-mini",
+                    "litellm_params": {"model": "gpt-4o-mini"},
+                    "model_info": {"access_groups": ["fallback-group"]},
+                },
+            ],
+            fallbacks=[{"gpt-4o": ["gpt-4o-mini"]}],
+        )
+
+        with pytest.raises(litellm.BudgetExceededError) as exc_info:
+            await _check_team_member_model_budget_with_fallback(
+                valid_token=valid_token,
+                model_max_budget_limiter=limiter,
+                models=["gpt-4o"],
+                request_data=request_data,
+                request=request,
+                llm_model_list=None,
+                llm_router=router,
+            )
+
+        _assert_budget_exceeded_values(exc_info.value)
+        assert request_data["model"] == "gpt-4o"
 
 
 @pytest.mark.asyncio
@@ -8512,6 +10495,30 @@ async def test_temp_budget_increase_applied_for_cached_key():
     assert cached_after.max_budget == 2.0
 
 
+BUDGETED_PASS_THROUGH_ROUTE: Final = "/custom-provider/infer"
+
+
+@pytest.fixture
+def registered_budgeted_route() -> Iterator[None]:
+    pass_through.InitPassThroughEndpointHelpers.add_exact_path_route(
+        app=fastapi.FastAPI(),
+        path=BUDGETED_PASS_THROUGH_ROUTE,
+        target="https://provider.example/infer",
+        custom_headers=None,
+        forward_headers=None,
+        merge_query_params=None,
+        dependencies=None,
+        cost_per_request=1.0,
+        endpoint_id="budget-regression",
+        auth=True,
+        methods=["POST"],
+    )
+    try:
+        yield
+    finally:
+        pass_through.InitPassThroughEndpointHelpers.remove_endpoint_routes(endpoint_id="budget-regression")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "team_member_spend, expect_blocked",
@@ -8521,7 +10528,11 @@ async def test_temp_budget_increase_applied_for_cached_key():
         (2.39, False),
     ],
 )
-async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spend, expect_blocked):
+@pytest.mark.usefixtures("registered_budgeted_route")
+@pytest.mark.parametrize(
+    "route", ["/v1/messages", "/health/services", "/health/test_connection", BUDGETED_PASS_THROUGH_ROUTE]
+)
+async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spend, expect_blocked, route):
     """A team member counter sitting exactly at the cap (where a resized reservation
     lands it) must be rejected by the cached-key auth path like every other budget check."""
     from litellm.proxy._types import LiteLLM_TeamMembership, LiteLLM_TeamTableCachedObj
@@ -8566,8 +10577,8 @@ async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spe
     )
 
     mock_request = MagicMock()
-    mock_request.url.path = "/v1/messages"
-    mock_request.method = "POST"
+    mock_request.url.path = route
+    mock_request.method = "POST" if route == "/v1/messages" else "GET"
     mock_request.headers = {"authorization": f"Bearer {api_key}"}
     mock_request.query_params = {}
     mock_request.state = SimpleNamespace()
@@ -8613,6 +10624,107 @@ async def test_cached_key_team_member_budget_blocks_at_exact_cap(team_member_spe
 
     assert exc_info.value.type == ProxyErrorTypes.budget_exceeded
     assert f"TeamMember={user_id}:{team_id}" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_max_budget, member_max_budget", [(None, 1.0), (1.0, None)])
+@pytest.mark.parametrize(
+    "route, expect_blocked",
+    [
+        ("/models", False),
+        ("/v1/models", False),
+        ("/utils/model_info", False),
+        ("/model/info", False),
+        ("/key/info", False),
+        ("/user/info", False),
+        ("/v1/chat/completions", True),
+        ("/v1/messages", True),
+    ],
+)
+async def test_cached_key_budget_preserves_non_spending_access(
+    key_max_budget: float | None,
+    member_max_budget: float | None,
+    route: str,
+    expect_blocked: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key: Final = "sk-" + "budget-route-fixture"
+    hashed_token: Final = proxy_utils.hash_token(api_key)
+    team_id: Final = "budget-route-team"
+    user_id: Final = "budget-route-user"
+    cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hashed_token,
+        user_api_key_obj=UserAPIKeyAuth(
+            token=hashed_token,
+            user_id=user_id,
+            team_id=team_id,
+            team_member_spend=2.0,
+            spend=2.0,
+            max_budget=key_max_budget,
+        ),
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+    )
+    await cache.async_set_cache(key=f"team_id:{team_id}", value=LiteLLM_TeamTableCachedObj(team_id=team_id))
+    await cache.async_set_cache(
+        key=user_id,
+        value=LiteLLM_UserTable(user_id=user_id, user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+    await cache.async_set_cache(
+        key=key_cache_utils.team_membership_auth_cache_key(team_id=team_id, user_id=user_id),
+        value=LiteLLM_TeamMembership(
+            user_id=user_id,
+            team_id=team_id,
+            spend=2.0,
+            litellm_budget_table=LiteLLM_BudgetTable(max_budget=member_max_budget),
+        ),
+    )
+    await cache.async_set_cache(key=f"spend:team_member:{user_id}:{team_id}", value=2.0)
+    await cache.async_set_cache(key=f"spend:key:{hashed_token}", value=2.0)
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "path": route,
+            "method": ("POST" if route in ("/v1/chat/completions", "/v1/messages") else "GET"),
+            "headers": [(b"authorization", f"Bearer {api_key}".encode())],
+            "query_string": b"",
+        }
+    )
+    proxy_logging: Final = MagicMock()
+    proxy_logging.budget_alerts = AsyncMock()
+    proxy_logging.post_call_failure_hook = AsyncMock(return_value=None)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "general_settings",
+        {"disable_budget_reservation": True},
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "spend_counter_cache", cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "proxy_logging_obj", proxy_logging)
+
+    async def authenticate() -> UserAPIKeyAuth:
+        return await user_api_key_auth_builder(
+            request=request,
+            api_key=f"Bearer {api_key}",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data={},
+        )
+
+    if expect_blocked:
+        with pytest.raises(ProxyException) as exc_info:
+            await authenticate()
+        assert exc_info.value.type == ProxyErrorTypes.budget_exceeded
+        return
+
+    result: Final = await authenticate()
+    assert result.user_id == user_id
+    assert result.team_id == team_id
 
 
 @pytest.mark.asyncio
@@ -9315,6 +11427,7 @@ def _per_issuer_virtual_key_jwt_handler(
 ) -> MagicMock:
     jwt_handler = MagicMock()
     jwt_handler.is_jwt.return_value = True
+    jwt_handler.get_end_user_id.return_value = None
     jwt_handler.litellm_jwtauth = LiteLLM_JWTAuth(
         virtual_key_claim_field=global_claim_field,
         unregistered_jwt_client_behavior=global_behavior,
@@ -10185,9 +12298,7 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
         monkeypatch.setattr(proxy_server, name, value)
     data = {"messages": [{"role": "user", "content": "hi"}], **({"model": requested} if requested else {})}
     auth = UserAPIKeyAuth(agent_id="managed")
-    auth.managed_agent_context = ManagedAgentContext(
-        agent_id="managed", binding_revision="revision", mode="autonomous"
-    )
+    auth.managed_agent_context = ManagedAgentContext(agent_id="managed", binding_revision="revision", mode="autonomous")
     if not grant_default:
         with pytest.raises(ProxyException) as denied:
             await _authorize_authenticated_request(auth, _alias_request(route, data), data, route, "persisted-key")
@@ -10217,12 +12328,21 @@ async def test_managed_jwt_cannot_be_downgraded_into_virtual_key_mapping(monkeyp
     from litellm.types.proxy.agent_identity import AgentIdentityBinding
 
     binding: Final = AgentIdentityBinding(
-        agent_id="managed", provider="microsoft_entra", issuer="issuer", tenant_id="tenant",
-        client_id="client", service_principal_id="principal", revision="current",
+        agent_id="managed",
+        provider="microsoft_entra",
+        issuer="issuer",
+        tenant_id="tenant",
+        client_id="client",
+        service_principal_id="principal",
+        revision="current",
     )
     agent: Final = AgentResponse(
-        agent_id="managed", agent_name="Managed", agent_card_params={},
-        identity_managed=True, identity=binding, execution_mode="autonomous",
+        agent_id="managed",
+        agent_name="Managed",
+        agent_card_params={},
+        identity_managed=True,
+        identity=binding,
+        execution_mode="autonomous",
     )
     client: Final = MagicMock()
     client.writer_db.litellm_agentidentity.find_unique = AsyncMock(return_value=binding)
@@ -10230,22 +12350,35 @@ async def test_managed_jwt_cannot_be_downgraded_into_virtual_key_mapping(monkeyp
     handler: Final = MagicMock()
     handler.is_jwt.return_value = True
     handler.litellm_jwtauth = LiteLLM_JWTAuth(virtual_key_claim_field="sub")
-    handler.auth_jwt = AsyncMock(return_value={
-        "iss": "issuer", "tid": "tenant", "azp": "client", "oid": "principal", "sub": "mapped-key",
-    })
+    handler.auth_jwt = AsyncMock(
+        return_value={
+            "iss": "issuer",
+            "tid": "tenant",
+            "azp": "client",
+            "oid": "principal",
+            "sub": "mapped-key",
+        }
+    )
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
-        "general_settings": {"enable_jwt_auth": True}, "premium_user": True,
-        "prisma_client": client, "jwt_handler": handler, "user_api_key_cache": UserApiKeyCache(),
+        "general_settings": {"enable_jwt_auth": True},
+        "premium_user": True,
+        "prisma_client": client,
+        "jwt_handler": handler,
+        "user_api_key_cache": UserApiKeyCache(),
         "proxy_logging_obj": MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
     }.items():
         monkeypatch.setattr(proxy_server, name, value)
     for _ in range(2):
         with pytest.raises(ProxyException) as failure:
             await user_api_key_auth_builder(
-                request=_alias_request("/v1/chat/completions", {}), api_key="Bearer verified.jwt.token",
-                azure_api_key_header="", anthropic_api_key_header=None, google_ai_studio_api_key_header=None,
-                azure_apim_header=None, request_data={},
+                request=_alias_request("/v1/chat/completions", {}),
+                api_key="Bearer verified.jwt.token",
+                azure_api_key_header="",
+                anthropic_api_key_header=None,
+                google_ai_studio_api_key_header=None,
+                azure_apim_header=None,
+                request_data={},
             )
         assert failure.value.code == "403"
         assert "without virtual-key mapping" in failure.value.message
@@ -10262,9 +12395,17 @@ async def test_virtual_key_cannot_enter_checks_as_an_identity_managed_actor(monk
     from litellm.types.proxy.agent_identity import AgentIdentityBinding
 
     target: Final = AgentResponse(
-        agent_id="bound", agent_name="Bound", agent_card_params={}, identity_managed=True,
+        agent_id="bound",
+        agent_name="Bound",
+        agent_card_params={},
+        identity_managed=True,
         identity=AgentIdentityBinding(
-            agent_id="bound", provider="microsoft_entra", tenant_id="tenant", client_id="client", issuer="issuer", revision="current"
+            agent_id="bound",
+            provider="microsoft_entra",
+            tenant_id="tenant",
+            client_id="client",
+            issuer="issuer",
+            revision="current",
         ),
     )
     client: Final = MagicMock()
@@ -10272,7 +12413,9 @@ async def test_virtual_key_cannot_enter_checks_as_an_identity_managed_actor(monk
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     checks: Final = AsyncMock()
     monkeypatch.setattr(auth_module, "run_centralized_common_checks", checks)
-    monkeypatch.setattr(proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock(return_value=None)))
+    monkeypatch.setattr(
+        proxy_server, "proxy_logging_obj", MagicMock(post_call_failure_hook=AsyncMock(return_value=None))
+    )
     data: Final = {"model": "allowed", "messages": [{"role": "user", "content": "hello"}]}
     request: Final = _alias_request("/v1/chat/completions", data)
     with pytest.raises(ProxyException):
@@ -10300,16 +12443,24 @@ async def test_custom_auth_grants_reach_managed_targets_without_a_virtual_key_ro
     from litellm.types.proxy.agent_identity import AgentIdentityBinding
 
     target: Final = AgentResponse(
-        agent_id="target", agent_name="Target", agent_card_params={}, identity_managed=True,
+        agent_id="target",
+        agent_name="Target",
+        agent_card_params={},
+        identity_managed=True,
         identity=AgentIdentityBinding(
-            agent_id="target", provider="microsoft_entra", tenant_id="tenant", client_id="client",
-            issuer="issuer", revision="current",
+            agent_id="target",
+            provider="microsoft_entra",
+            tenant_id="tenant",
+            client_id="client",
+            issuer="issuer",
+            revision="current",
         ),
     )
     registry: Final = AgentRegistry()
     registry.register_agent(target)
     trusted: Final = UserAPIKeyAuth(
-        api_key=credential, object_permission={"object_permission_id": "custom", "agents": ["target"] if granted else ["other"]}
+        api_key=credential,
+        object_permission={"object_permission_id": "custom", "agents": ["target"] if granted else ["other"]},
     )
     custom: Final = AsyncMock(return_value=trusted)
     database: Final = MagicMock()
@@ -10325,9 +12476,13 @@ async def test_custom_auth_grants_reach_managed_targets_without_a_virtual_key_ro
     monkeypatch.setattr(agent_registry, "global_agent_registry", registry)
     monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", False, raising=False)
     admitted: Final = await user_api_key_auth_builder(
-        request=_alias_request("/a2a/target/message/send", {}), api_key=f"Bearer {credential}",
-        azure_api_key_header="", anthropic_api_key_header=None, google_ai_studio_api_key_header=None,
-        azure_apim_header=None, request_data={},
+        request=_alias_request("/a2a/target/message/send", {}),
+        api_key=f"Bearer {credential}",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
     )
     assert await AgentRequestHandler.is_agent_allowed("target", admitted) is granted
     custom.assert_awaited_once()
@@ -10347,9 +12502,13 @@ async def test_enterprise_custom_auth_key_return_stays_a_proxy_validated_key(mon
     module: Final = importlib.import_module("litellm.proxy.auth.user_api_key_auth")
     monkeypatch.setattr(module, "enterprise_custom_auth", custom)
     admitted: Final = await user_api_key_auth_builder(
-        request=_alias_request("/v1/chat/completions", {}), api_key="Bearer external-credential",
-        azure_api_key_header="", anthropic_api_key_header=None, google_ai_studio_api_key_header=None,
-        azure_apim_header=None, request_data={},
+        request=_alias_request("/v1/chat/completions", {}),
+        api_key="Bearer external-credential",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
     )
     assert admitted.authenticated_by_custom_auth is False
     assert admitted.via_virtual_key is True
@@ -10413,3 +12572,806 @@ async def test_auto_register_mapping_insert_emits_a_postgres_insert_event_for_th
         "auto_register_jwt_mapping",
         {"table_name": "LiteLLM_JWTKeyMapping"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/lens", "/lens/traces", "/lens/settings"])
+@pytest.mark.parametrize("jwt_override", [False, True])
+@pytest.mark.parametrize("active", [True, False])
+async def test_lens_oauth2_validates_identity_without_inference_user_field(
+    route: str, jwt_override: bool, active: bool
+) -> None:
+    import httpx
+    import jwt
+    from starlette.requests import Request
+
+    token: Final = (
+        jwt.encode({"iss": "lens-fixture", "sub": "fixture-client"}, "fixture-signing-key-for-dispatch-only")
+        if jwt_override
+        else "fixture-opaque-lens-token"
+    )
+    handler: Final = JWTHandler()
+    handler.update_environment(
+        prisma_client=None,
+        user_api_key_cache=DualCache(),
+        litellm_jwtauth=LiteLLM_JWTAuth(routing_overrides=[JWTRoutingOverride(iss="lens-fixture", path="oauth2")]),
+    )
+    settings: Final = {"enable_oauth2_auth": not jwt_override, "enable_jwt_auth": True, "enforce_user_param": True}
+    request: Final = Request({"type": "http", "method": "GET", "path": route, "headers": [], "query_string": b""})
+
+    async def token_info(outbound: httpx.Request, **kwargs: object) -> httpx.Response:
+        assert str(outbound.url) == "https://oauth.fixture.test/introspect"
+        assert outbound.method == "POST"
+        assert outbound.content == ("token=" + token).encode()
+        return httpx.Response(
+            200,
+            request=outbound,
+            json={"active": active, "sub": "lens-oauth-user", "role": "proxy_admin"},
+        )
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", settings),
+        patch("litellm.proxy.proxy_server.jwt_handler", handler),
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.master_key", "sk-fixture-master"),
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+        patch.dict(os.environ, {
+            "OAUTH_TOKEN_INFO_ENDPOINT": "https://oauth.fixture.test/introspect",
+            "OAUTH_CLIENT_ID": "fixture-client",
+            "OAUTH_CLIENT_SECRET": "fixture-client-secret",
+        }),
+        patch("httpx.AsyncClient.send", side_effect=token_info) as network,
+    ):
+        if active:
+            identity: Final = await user_api_key_auth(request=request, api_key=f"Bearer {token}")
+            assert (identity.user_id, identity.user_role) == ("lens-oauth-user", LitellmUserRoles.PROXY_ADMIN)
+        else:
+            with pytest.raises(ProxyException, match="Token is not active"):
+                await user_api_key_auth(request=request, api_key=f"Bearer {token}")
+    assert network.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "enabled", "premium"),
+    [("/lens", False, True), ("/lens/traces", True, False), ("/lens-other", True, True)],
+)
+async def test_lens_oauth2_dispatch_preserves_opt_in_premium_and_route_boundary(
+    route: str, enabled: bool, premium: bool
+) -> None:
+    from starlette.requests import Request
+
+    request: Final = Request({"type": "http", "method": "GET", "path": route, "headers": [], "query_string": b""})
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {"enable_oauth2_auth": enabled}),
+        patch("litellm.proxy.proxy_server.premium_user", premium),
+        patch("litellm.proxy.proxy_server.master_key", "sk-fixture-master"),
+        patch("litellm.proxy.proxy_server.prisma_client", None),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+        patch("httpx.AsyncClient.send", side_effect=AssertionError("OAuth2 must not run for this request")) as network,
+    ):
+        with pytest.raises(ProxyException) as error:
+            await user_api_key_auth(request=request, api_key="Bearer fixture-opaque-lens-token")
+    assert network.call_count == 0
+    if not premium:
+        assert error.value.code == "403"
+        assert "premium" in error.value.message.lower()
+    else:
+        assert error.value.code == "400"
+        assert "No connected db" in error.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, request_data, expect_blocked",
+    [
+        ("/mcp-rest/tools/list", {}, False),
+        ("/v1/mcp/tools", {}, False),
+        ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"}, False),
+        ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, False),
+        ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}, True),
+        ("/mcp", {}, True),
+        ("/mcp-rest/tools/call", {}, True),
+    ],
+)
+async def test_exhausted_key_budget_spares_only_zero_spend_mcp_discovery(
+    route: str, request_data: dict[str, object], expect_blocked: bool
+) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-exhausted-mcp-discovery"
+    hashed_token: Final = hash_token(api_key)
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hashed_token,
+        user_api_key_obj=UserAPIKeyAuth(token=hashed_token, max_budget=2.0, spend=5.0),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+
+    mock_request: Final = MagicMock()
+    mock_request.url.path = route
+    mock_request.method = "POST"
+    mock_request.headers = {"authorization": f"Bearer {api_key}"}
+    mock_request.query_params = {}
+    mock_request.state = SimpleNamespace()
+
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.budget_alerts = AsyncMock()
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+
+    async def authenticate() -> UserAPIKeyAuth:
+        return await user_api_key_auth_builder(
+            request=mock_request,
+            api_key=f"Bearer {api_key}",
+            azure_api_key_header="",
+            anthropic_api_key_header=None,
+            google_ai_studio_api_key_header=None,
+            azure_apim_header=None,
+            request_data=request_data,
+        )
+
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        patch(
+            "litellm.proxy.auth.user_api_key_auth.virtual_key_max_budget_alert_check",
+            new_callable=AsyncMock,
+        ),
+    ):
+        if expect_blocked:
+            with pytest.raises(ProxyException) as exc_info:
+                await authenticate()
+            assert "Budget has been exceeded! Key=key Current cost: 5.0, Max budget: 2.0" in exc_info.value.message
+        else:
+            result: Final = await authenticate()
+            assert result.token == hashed_token
+            assert result.spend == 5.0
+
+
+@pytest.mark.parametrize(
+    "route, request_data, expected",
+    [
+        ("/mcp-rest/tools/list", {}, True),
+        ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, True),
+        ("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call"}, False),
+        ("/mcp-rest/tools/call", {}, False),
+    ],
+)
+def test_should_skip_budget_checks_spares_only_zero_spend_mcp_discovery(
+    route: str, request_data: dict[str, object], expected: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _should_skip_budget_checks
+
+    assert (
+        _should_skip_budget_checks(request_data=request_data, route=route, request=None, llm_router=None) is expected
+    )
+
+
+def _request_whose_body_must_not_be_read(
+    api_key: str, method: str = "POST", path: str = "/v1/chat/completions", declared_bytes: int = 8388608
+) -> Request:
+    async def receive() -> dict[str, object]:
+        raise AssertionError("the body was read before the request was refused")
+
+    return Request(
+        {
+            "type": "http",
+            "method": method,
+            "path": path,
+            "headers": [
+                (b"authorization", f"Bearer {api_key}".encode()),
+                (b"content-length", str(declared_bytes).encode()),
+            ],
+        },
+        receive=receive,
+    )
+
+
+async def _refusal_before_body(
+    cached_key: UserAPIKeyAuth, api_key: str, limiter: PROXY_MaxParallelRequestsHandler_v3 | None
+) -> ProxyException:
+    from litellm.proxy.utils import hash_token
+
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=cached_key,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+        pytest.raises(ProxyException) as exc,
+    ):
+        await user_api_key_auth(request=_request_whose_body_must_not_be_read(api_key), api_key=f"Bearer {api_key}")
+    proxy_logging_obj.post_call_failure_hook.assert_awaited_once()
+    return exc.value
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_cached_key_is_refused_before_the_body_is_read() -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-flooding-key"
+    cached_key: Final = UserAPIKeyAuth(token=hash_token(api_key), rpm_limit=1, models=["gpt-5.6"])
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+
+    refusal: Final = await _refusal_before_body(cached_key, api_key, limiter)
+
+    assert refusal.code == "429", refusal.message
+    assert refusal.headers["rate_limit_type"] == "requests"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, path, declared_bytes, refused",
+    [
+        ("GET", "/v1/models", 0, False),
+        ("GET", "/models", 8388608, False),
+        ("GET", "/v1/mcp/tools", 0, False),
+        ("GET", "/vector_store/list", 0, False),
+        ("POST", "/utils/token_counter", 8388608, False),
+        ("POST", "/utils/transform_request", 8388608, False),
+        ("POST", "/v1beta/models/gemini-3-pro:countTokens", 8388608, False),
+        ("GET", "/v1/batches", 8388608, True),
+    ],
+)
+async def test_exhausted_cached_key_is_only_refused_before_the_body_where_a_metered_route_declares_one(
+    method: str, path: str, declared_bytes: int, refused: bool
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-exhausted-key"
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    user_api_key_cache: Final = DualCache()
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=UserAPIKeyAuth(token=hash_token(api_key), rpm_limit=1, models=["gpt-5.6"]),
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+    ):
+        outcome: Final = await asyncio.gather(
+            _reject_from_headers_before_reading_body(
+                request=_request_whose_body_must_not_be_read(api_key, method, path, declared_bytes),
+                api_key=f"Bearer {api_key}",
+                custom_litellm_key_header=None,
+                route=path,
+            ),
+            return_exceptions=True,
+        )
+
+    assert (outcome[0] is None, getattr(outcome[0], "code", None) == "429") == (not refused, refused)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "team_id, key_rpm_limit, key_team_rpm_limit, team_rpm_limit, cache_order, limited_by",
+    [
+        pytest.param("team-a", None, 1, 1000, ("key", "team"), None, id="team-limit-raised-after-key-cached"),
+        pytest.param("team-a", None, 1000, 1, ("key", "team"), "team", id="team-limit-lowered-after-key-cached"),
+        pytest.param("team-a", None, 1, 1000, ("team", "key"), "team", id="key-cached-after-team"),
+        pytest.param("team-a", None, 1, 1000, ("key",), None, id="team-not-cached"),
+        pytest.param("team-a", None, 1, 1000, ("key", "unreadable_team"), None, id="team-entry-unreadable"),
+        pytest.param("team-a", 1, 1000, 1000, ("key",), "api_key", id="key-limit-with-team-not-cached"),
+        pytest.param("litellm-dashboard", None, 1, 1000, ("key",), "team", id="dashboard-session-key"),
+    ],
+)
+async def test_early_rate_limit_check_uses_the_team_limits_full_auth_would_apply(
+    team_id: str,
+    key_rpm_limit: int | None,
+    key_team_rpm_limit: int,
+    team_rpm_limit: int,
+    cache_order: tuple[str, ...],
+    limited_by: str | None,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _reject_from_headers_before_reading_body
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-team-limited-key"
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    await limiter.async_pre_call_hook(
+        UserAPIKeyAuth(api_key=hash_token(api_key), team_id=team_id, rpm_limit=key_rpm_limit, team_rpm_limit=1000),
+        DualCache(),
+        {"model": "gpt-5.6", "messages": []},
+        "acompletion",
+    )
+    user_api_key_cache: Final = DualCache()
+    writes: Final = MappingProxyType(
+        {
+            "key": partial(
+                cache_key_object,
+                hashed_token=hash_token(api_key),
+                user_api_key_obj=UserAPIKeyAuth(
+                    token=hash_token(api_key),
+                    team_id=team_id,
+                    rpm_limit=key_rpm_limit,
+                    team_rpm_limit=key_team_rpm_limit,
+                    models=["gpt-5.6"],
+                ),
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=None,
+            ),
+            "team": partial(
+                cache_team_object,
+                team_id=team_id,
+                team_table=LiteLLM_TeamTableCachedObj(team_id=team_id, rpm_limit=team_rpm_limit),
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=None,
+            ),
+            "unreadable_team": partial(
+                user_api_key_cache.async_set_cache, key=f"team_id:{team_id}", value="not a team"
+            ),
+        }
+    )
+    for name in cache_order:
+        await writes[name]()
+    proxy_logging_obj: Final = MagicMock()
+    proxy_logging_obj.get_proxy_hook.return_value = limiter
+    proxy_logging_obj.post_call_failure_hook = AsyncMock(return_value=None)
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", user_api_key_cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging_obj),
+    ):
+        outcome: Final = await asyncio.gather(
+            _reject_from_headers_before_reading_body(
+                request=_request_whose_body_must_not_be_read(api_key),
+                api_key=f"Bearer {api_key}",
+                custom_litellm_key_header=None,
+                route="/v1/chat/completions",
+            ),
+            return_exceptions=True,
+        )
+
+    rejection: Final = outcome[0]
+    assert (
+        rejection is None,
+        getattr(rejection, "code", None),
+        f"Rate limit exceeded for {limited_by}:" in str(getattr(rejection, "message", "")),
+    ) == ((True, None, False) if limited_by is None else (False, "429", True))
+
+
+@pytest.mark.asyncio
+async def test_blocked_cached_key_is_refused_before_the_body_is_read() -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-blocked-key"
+    cached_key: Final = UserAPIKeyAuth(token=hash_token(api_key), blocked=True, models=["gpt-5.6"])
+
+    refusal: Final = await _refusal_before_body(cached_key, api_key, None)
+
+    assert refusal.code == "401", refusal.message
+    assert "Key is blocked" in refusal.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_mode", ("small-json", "large-unread", "stalled", "laya", "bespoke"))
+@pytest.mark.parametrize("blocked", (True, False), ids=("blocked", "rate-limited"))
+async def test_preflight_rejection_preserves_failure_logging_context(body_mode: str, blocked: bool) -> None:
+    from litellm.proxy.utils import hash_token
+
+    api_key: Final = "sk-preflight-logging"
+    cache: Final = DualCache()
+    identity: Final = UserAPIKeyAuth(
+        token=hash_token(api_key),
+        blocked=blocked,
+        rpm_limit=1,
+        metadata={
+            "logging": [{"callback_name": "langfuse", "callback_type": "success_and_failure", "callback_vars": {}}]
+        },
+    )
+    await cache_key_object(
+        hashed_token=hash_token(api_key),
+        user_api_key_obj=identity,
+        user_api_key_cache=cache,
+        proxy_logging_obj=None,
+    )
+    limiter: Final = PROXY_MaxParallelRequestsHandler_v3(internal_usage_cache=InternalUsageCache(DualCache()))
+    if not blocked:
+        await limiter.async_pre_call_hook(
+            UserAPIKeyAuth(api_key=hash_token(api_key), rpm_limit=1),
+            DualCache(),
+            {"model": "requested-model", "messages": []},
+            "acompletion",
+        )
+    body: Final = json.dumps(
+        {
+            "model": "requested-model",
+            "metadata": {
+                "tags": ["caller-tag"],
+                "session_id": "caller-session",
+                "trace_user_id": "caller-user",
+            },
+            "failure_callback": ["untrusted-callback"],
+        }
+    ).encode()
+
+    upload: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+    upload.put_nowait({"type": "http.request", "body": b"{", "more_body": True})
+
+    async def receive() -> dict[str, object]:
+        assert body_mode in ("small-json", "stalled"), "large refused bodies must not be read"
+        if body_mode == "stalled":
+            return await upload.get()
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": f"/{body_mode}/v1/systemone" if body_mode in ("laya", "bespoke") else "/v1/chat/completions",
+            "headers": [
+                (b"content-type", b"application/json"),
+                (
+                    b"content-length",
+                    str(len(body) if body_mode == "small-json" else 2 if body_mode == "stalled" else 8388608).encode(),
+                ),
+                (b"x-litellm-call-id", b"caller-call-id"),
+            ],
+        },
+        receive=receive,
+    )
+    logging_obj: Final = MagicMock(post_call_failure_hook=AsyncMock(return_value=None))
+    logging_obj.get_proxy_hook.return_value = limiter
+    with (
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.master_key", "sk-master"),
+        patch("litellm.proxy.proxy_server.open_telemetry_logger", None),
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj),
+        pytest.raises(ProxyException) as failure,
+    ):
+        await asyncio.wait_for(user_api_key_auth(request=request, api_key=f"Bearer {api_key}"), timeout=3)
+    assert failure.value.code == ("401" if blocked else "429")
+    logging_obj.post_call_failure_hook.assert_awaited_once()
+    data: Final = logging_obj.post_call_failure_hook.call_args.kwargs["request_data"]
+    assert data["litellm_call_id"] == "caller-call-id"
+    assert data["failure_callback"] == ["langfuse"]
+    if body_mode not in ("laya", "bespoke"):
+        assert data["call_type"] == "acompletion"
+    if body_mode == "small-json":
+        assert data["model"] == "requested-model"
+        assert data["metadata"]["tags"] == ["caller-tag"]
+        assert data["metadata"]["session_id"] == "caller-session"
+        assert data["metadata"]["trace_user_id"] == "caller-user"
+    else:
+        assert "model" not in data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers,body,reads",
+    (
+        ((), b"{}", 0),
+        (((b"content-length", b"2"), (b"transfer-encoding", b"chunked")), b"{}", 0),
+        (((b"content-length", b"2"), (b"content-type", b"text/plain")), b"{}", 0),
+        (((b"content-length", b"bad"),), b"{}", 0),
+        (((b"content-length", b"10"),), b"{invalid", 1),
+        (((b"content-length", b"2"),), b"[]", 1),
+        (((b"content-length", b"2"),), b"x" * (64 * 1024 + 1), 1),
+    ),
+    ids=("no-length", "chunked", "not-json", "invalid-length", "invalid-json", "not-object", "actual-over-cap"),
+)
+async def test_preflight_logging_drops_unsafe_or_unparsable_bodies(
+    headers: tuple[tuple[bytes, bytes], ...], body: bytes, reads: int
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _small_preflight_failure_json
+
+    receive: Final = AsyncMock(
+        return_value={
+            "type": "http.request",
+            "body": body,
+            "more_body": len(body) > 64 * 1024,
+        }
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "headers": [
+                *headers,
+                *(
+                    ()
+                    if any(name == b"content-type" for name, _ in headers)
+                    else ((b"content-type", b"application/json"),)
+                ),
+            ],
+        },
+        receive=receive,
+    )
+    assert await _small_preflight_failure_json(request) == {}
+    assert receive.await_count == reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("post_checks", "common_checks", "enforce_key_models", "requested_model", "expect_denied"),
+    [
+        (False, True, None, "gpt-4o", True),
+        (False, True, True, "gpt-4o", True),
+        (False, True, True, "gpt-3.5-turbo", False),
+        (False, True, False, "gpt-4o", False),
+        (False, False, True, "gpt-4o", False),
+        (True, True, None, "gpt-4o", True),
+        (True, True, True, "gpt-4o", True),
+        (True, True, False, "gpt-4o", False),
+    ],
+)
+async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    post_checks: bool,
+    common_checks: bool,
+    enforce_key_models: bool | None,
+    requested_model: str,
+    expect_denied: bool,
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+
+    monkeypatch.setattr(litellm, "enable_post_custom_auth_checks", post_checks, raising=False)
+    settings: Final[dict[str, object]] = {
+        "disable_budget_reservation": True,
+        "custom_auth_run_common_checks": common_checks,
+        **({"custom_auth_enforce_key_models": enforce_key_models} if enforce_key_models is not None else {}),
+    }
+    for name, value in {
+        "prisma_client": None,
+        "proxy_logging_obj": MagicMock(post_call_failure_hook=AsyncMock(return_value=None)),
+        "general_settings": settings,
+        "llm_model_list": [{"model_name": "gpt-3.5-turbo"}, {"model_name": "gpt-4o"}],
+        "llm_router": None,
+        "user_model": None,
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "query_string": b"",
+            "headers": [],
+        }
+    )
+    request_data: Final[dict[str, object]] = {"model": requested_model}
+    token: Final = UserAPIKeyAuth(
+        api_key="test-custom-auth-token",
+        user_id="user-1",
+        models=["gpt-3.5-turbo"],
+    )
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_custom_auth", AsyncMock(return_value=token))
+    check: Final = user_api_key_auth_builder(
+        request=request,
+        api_key="test-custom-auth-token",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data=request_data,
+    )
+    if expect_denied:
+        with pytest.raises(ProxyException) as exc_info:
+            await check
+        assert exc_info.value.code == "403"
+        assert "not available for this API key" in exc_info.value.message
+        return
+    assert (await check).user_id == "user-1"
+
+
+async def _oauth2_proxy_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: BaseException | None = None,
+    email_row: LiteLLM_UserTable | None = None,
+    database_connected: bool = True,
+    settings: Mapping[str, object] = MappingProxyType({}),
+) -> tuple[UserAPIKeyAuth, list[str]]:
+    from starlette.datastructures import URL
+
+    import litellm.proxy.proxy_server as _proxy_server_mod
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth_builder
+
+    lookups: Final[list[str]] = []
+
+    async def lookup(*, user_id: str, **kwargs: object) -> LiteLLM_UserTable | None:
+        lookups.append(user_id)
+        if lookup_error is not None:
+            raise lookup_error
+        return user_row
+
+    prisma: Final = MagicMock()
+    prisma.db.litellm_usertable.find_first = AsyncMock(return_value=email_row)
+    prisma.db.litellm_usertable.create = AsyncMock(return_value=None)
+    monkeypatch.setattr("litellm.proxy.auth.user_api_key_auth.get_user_object", lookup)
+    proxy_attrs: Final = _proxy_attrs_for_db_lookup()
+    proxy_attrs["proxy_logging_obj"].service_logging_obj.async_service_success_hook = AsyncMock()
+    for name, value in proxy_attrs.items():
+        monkeypatch.setattr(_proxy_server_mod, name, value)
+    monkeypatch.setattr(_proxy_server_mod, "prisma_client", prisma if database_connected else None)
+    monkeypatch.setattr(
+        _proxy_server_mod,
+        "general_settings",
+        {
+            "enable_oauth2_proxy_auth": True,
+            "trusted_proxy_ranges": ["10.0.0.0/24"],
+            "oauth2_config_mappings": {"user_id": "X-User", "user_email": "X-Email"},
+            **settings,
+        },
+    )
+    request: Final = Request(
+        scope={
+            "type": "http",
+            "method": "GET",
+            "headers": [(name.lower().encode(), value.encode()) for name, value in headers.items()],
+            "client": ("10.0.0.8", 12345),
+        }
+    )
+    request._url = URL(url="/v1/models")
+    result: Final = await user_api_key_auth_builder(
+        request=request,
+        api_key="",
+        azure_api_key_header="",
+        anthropic_api_key_header=None,
+        google_ai_studio_api_key_header=None,
+        azure_apim_header=None,
+        request_data={},
+    )
+    prisma.db.litellm_usertable.find_first.assert_not_awaited()
+    prisma.db.litellm_usertable.create.assert_not_called()
+    return result, lookups
+
+
+def _oauth2_user_row(user_id: str, role: LitellmUserRoles | str | None) -> LiteLLM_UserTable:
+    role_value: Final = role.value if isinstance(role, LitellmUserRoles) else role
+    return LiteLLM_UserTable(user_id=user_id, user_email="shared@x.io", user_role=role_value)
+
+
+def _signed_in(user_id: str) -> Mapping[str, str]:
+    return {"X-User": user_id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("headers", "user_row", "lookup_error", "database_connected", "settings", "expected_role", "looked_up"),
+    [
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, role, True)
+            for role in (LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
+        ),
+        (_signed_in("u-null"), _oauth2_user_row("u-null", None), None, True, {}, LitellmUserRoles.INTERNAL_USER, True),
+        (_signed_in("u-empty-role"), _oauth2_user_row("u-empty-role", ""), None, True, {}, None, True),
+        (
+            _signed_in("u-unknown-role"),
+            _oauth2_user_row("u-unknown-role", "custom_unknown_role"),
+            None,
+            True,
+            {},
+            None,
+            True,
+        ),
+        *(
+            (_signed_in(f"u-{role.value}"), _oauth2_user_row(f"u-{role.value}", role), None, True, {}, None, True)
+            for role in LitellmUserRoles
+            if not role.is_internal_user_role
+        ),
+        (_signed_in("u-no-row"), None, None, True, {}, None, True),
+        (
+            _signed_in("u-sso-alias"),
+            _oauth2_user_row("u-real-owner", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {},
+            None,
+            True,
+        ),
+        (
+            _signed_in("u-db-down"),
+            _oauth2_user_row("u-db-down", LitellmUserRoles.INTERNAL_USER),
+            RuntimeError("db down"),
+            True,
+            {},
+            None,
+            True,
+        ),
+        (_signed_in("u-no-db"), None, None, False, {}, None, False),
+        (
+            {"X-Email": "shared@x.io"},
+            _oauth2_user_row("u-email", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-off"),
+            _oauth2_user_row("u-setting-off", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": False},
+            None,
+            False,
+        ),
+        (
+            _signed_in("u-setting-on"),
+            _oauth2_user_row("u-setting-on", LitellmUserRoles.INTERNAL_USER),
+            None,
+            True,
+            {"oauth2_proxy_resolve_user_role": True},
+            LitellmUserRoles.INTERNAL_USER,
+            True,
+        ),
+    ],
+)
+async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
+    monkeypatch: pytest.MonkeyPatch,
+    headers: Mapping[str, str],
+    user_row: LiteLLM_UserTable | None,
+    lookup_error: Exception | None,
+    database_connected: bool,
+    settings: Mapping[str, object],
+    expected_role: LitellmUserRoles | None,
+    looked_up: bool,
+) -> None:
+    result, lookups = await _oauth2_proxy_identity(
+        monkeypatch,
+        headers=headers,
+        user_row=user_row,
+        lookup_error=lookup_error,
+        email_row=user_row,
+        database_connected=database_connected,
+        settings=settings,
+    )
+
+    assert result == UserAPIKeyAuth(
+        user_id=headers.get("X-User"), user_email=headers.get("X-Email"), user_role=expected_role
+    )
+    assert len(lookups) == (1 if looked_up and database_connected else 0)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_oauth2_proxy_role_lookup_is_not_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(asyncio.CancelledError):
+        await _oauth2_proxy_identity(
+            monkeypatch, headers=_signed_in("u-cancelled"), user_row=None, lookup_error=asyncio.CancelledError()
+        )

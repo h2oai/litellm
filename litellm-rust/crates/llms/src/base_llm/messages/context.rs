@@ -32,6 +32,10 @@ pub struct MessagesModelCapabilities {
     #[serde(default)]
     pub thinking_always_on: bool,
     #[serde(default)]
+    pub supports_between_tools_thinking: bool,
+    #[serde(default)]
+    pub thinking_on_by_default: bool,
+    #[serde(default)]
     pub supports_legacy_thinking: bool,
     #[serde(default)]
     pub supports_output_config: bool,
@@ -39,6 +43,8 @@ pub struct MessagesModelCapabilities {
     pub supports_sampling_params: bool,
     #[serde(default)]
     pub supports_speed: bool,
+    #[serde(default)]
+    pub supports_mid_conversation_system: bool,
     #[serde(default)]
     pub effort_tiers: SupportedEffortTiers,
 }
@@ -53,10 +59,13 @@ impl Default for MessagesModelCapabilities {
             supports_reasoning: false,
             supports_adaptive_thinking: false,
             thinking_always_on: false,
+            supports_between_tools_thinking: false,
+            thinking_on_by_default: false,
             supports_legacy_thinking: false,
             supports_output_config: false,
             supports_sampling_params: true,
             supports_speed: false,
+            supports_mid_conversation_system: false,
             effort_tiers: SupportedEffortTiers::default(),
         }
     }
@@ -107,11 +116,14 @@ impl ThinkingBudgets {
 pub struct ThinkingContext {
     pub capabilities: MessagesModelCapabilities,
     pub budgets: ThinkingBudgets,
+    pub drop_params: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
     pub thinking: ThinkingContext,
     pub drop_params: bool,
+    pub claude_base_model: bool,
+    pub keeps_unsigned_thinking: bool,
 }
 impl MessagesTransformContext {
     pub fn new(capabilities: MessagesModelCapabilities, drop_params: bool) -> Self {
@@ -127,8 +139,11 @@ impl MessagesTransformContext {
             thinking: ThinkingContext {
                 capabilities,
                 budgets: ThinkingBudgets::from_lookup(env),
+                drop_params,
             },
             drop_params,
+            claude_base_model: false,
+            keeps_unsigned_thinking: false,
         }
     }
 }

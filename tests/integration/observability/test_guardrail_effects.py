@@ -1,10 +1,9 @@
 import asyncio
 import json
-import os
 import re
-import signal
 import socket
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -14,19 +13,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit
 
 import anthropic
 import httpx
-import psutil
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
 from integration._support.mcp import mcp_peer, register_mcp, tool_names
-from integration._support.process import OwnedProxy, group_members, owned_proxy, owned_proxy_process
+from integration._support.process import OwnedProxy, OwnedState, owned_proxy, owned_proxy_process
 from integration._support.wire import Reply, Request, Wire, wire_server
+from integration._support.ports import allocate_port
 from openai import AsyncOpenAI, OpenAI
-from pydantic import JsonValue
+from pydantic import BaseModel, JsonValue
 
 
 @pytest.mark.covers("other.observability.guardrails.rewrite_reaches_correct_anthropic_positions")
@@ -950,13 +950,7 @@ def test_bedrock_passthrough_converse_guardrail_ignores_denied_term_in_tool_defi
             assert [json.loads(request.body)["texts"] for request in policy.drain()] == [[allowed], [denied]]
 
 
-@pytest.mark.covers("other.observability.guardrails.bedrock_post_call_scans_streamed_anthropic_messages_tool_use")
-def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_builder_500(
-    gateway: Gateway, tmp_path: Path
-) -> None:
-    identity: Final = "guardrail" + uuid.uuid4().hex
-    guardrail_id: Final = "synthetic" + uuid.uuid4().hex[:8]
-    spoken: Final = "Checking the forecast"
+def _anthropic_tool_call_frames(spoken: str) -> tuple[bytes, ...]:
     frames: Final = (
         'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_synthetic", "type": "message", '
         '"role": "assistant", "model": "claude-sonnet-4-5-20250929", "content": [], "stop_reason": null, '
@@ -975,6 +969,17 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
         '"stop_sequence": null}, "usage": {"output_tokens": 9}}\n\n',
         'event: message_stop\ndata: {"type": "message_stop"}\n\n',
     )
+    return tuple(frame.encode() for frame in frames)
+
+
+@pytest.mark.covers("other.observability.guardrails.bedrock_post_call_scans_streamed_anthropic_messages_tool_use")
+def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_builder_500(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    guardrail_id: Final = "synthetic" + uuid.uuid4().hex[:8]
+    spoken: Final = "Checking the forecast"
+    frames: Final = _anthropic_tool_call_frames(spoken)
     tools: Final = [
         {
             "name": "lookup_weather",
@@ -995,7 +1000,7 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
         body: Final = json.loads(request.body)
         assert body["stream"] is True, body
         assert body["tools"] == tools, body
-        return Reply(content_type="text/event-stream", chunks=tuple(frame.encode() for frame in frames))
+        return Reply(content_type="text/event-stream", chunks=frames)
 
     with wire_server(guardrail) as policy, wire_server(provider) as upstream:
         config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
@@ -1050,7 +1055,7 @@ def test_bedrock_guardrail_streams_anthropic_messages_tool_use_instead_of_chunk_
                     "usage": {"input_tokens": 11, "output_tokens": 1},
                 },
             }, response.text
-            assert tail == "".join(frames[1:]), response.text
+            assert tail == b"".join(frames[1:]).decode(), response.text
             assert len(policy.drain()) == len(upstream.drain()) == 1
 
 
@@ -1288,10 +1293,7 @@ def _blocked_stream_events(text: str) -> tuple[dict[str, object], ...]:
 
 
 def _dead_api_base() -> str:
-    with socket.socket() as reserve:
-        reserve.bind(("127.0.0.1", 0))
-        port: Final = reserve.getsockname()[1]
-    return f"http://127.0.0.1:{port}/v1"
+    return f"http://127.0.0.1:{allocate_port()}/v1"
 
 
 @pytest.mark.covers("other.observability.guardrails.responses_pre_call_denial_openai_sdk_streams_typed_message")
@@ -1661,6 +1663,203 @@ def test_chat_pre_call_denial_returns_content_filter(gateway: Gateway, tmp_path:
         ) == (0, 0, 0), body["usage"]
 
 
+def _refusing_provider(request: Request) -> Reply:
+    raise AssertionError(f"denied text completion reached the provider: {request!r}")
+
+
+_STRING_REJECTION: Final = "__DENIAL__"
+_STRING_REJECTER_MODULE: Final = """from litellm.integrations.custom_guardrail import CustomGuardrail
+
+
+class StringRejecter(CustomGuardrail):
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        return "__DENIAL__"
+"""
+
+
+class _TextCompletionChoice(BaseModel):
+    text: str
+
+
+class _TextCompletionResponse(BaseModel):
+    object: str
+    choices: list[_TextCompletionChoice]
+
+
+class _TextCompletionStreamChoice(BaseModel):
+    text: str | None = None
+
+
+class _TextCompletionStreamFrame(BaseModel):
+    object: str
+    choices: list[_TextCompletionStreamChoice]
+
+
+def _string_rejection_config(tmp_path: Path, identity: str) -> Path:
+    module: Final = "string_rejecter_" + uuid.uuid4().hex
+    (tmp_path / f"{module}.py").write_text(_STRING_REJECTER_MODULE)
+    config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+    config["guardrails"] = [
+        {
+            "guardrail_name": identity,
+            "litellm_params": {"guardrail": f"{module}.StringRejecter", "mode": "pre_call"},
+        }
+    ]
+    path: Final = tmp_path / "string-rejection.yaml"
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+def test_text_completion_pre_call_denial_returns_text_completion_without_upstream(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    config: Final = _responses_denial_config(tmp_path, identity)
+    with (
+        wire_server(_refusing_provider) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(model="openai/gpt-3.5-turbo-instruct", api_base=wire.url)
+        key: Final = scenario.key(models=[model])
+        with OpenAI(
+            api_key=key,
+            base_url=str(candidate.client.base_url).rstrip("/") + "/v1",
+            max_retries=0,
+            http_client=httpx.Client(timeout=15, trust_env=False),
+        ) as client:
+            completion: Final = client.completions.create(
+                model=model, prompt="say hi", extra_body={"guardrails": [identity]}
+            )
+        assert completion.object == "text_completion", completion
+        assert [choice.text for choice in completion.choices] == [_RESPONSES_DENIAL], completion
+        assert wire.drain() == (), completion
+
+
+def test_text_completion_pre_call_denial_streams_text_completion_without_upstream(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    pytest.skip("BUG: a streamed /v1/completions pre_call denial sends one frame with no text and no [DONE]")
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    config: Final = _responses_denial_config(tmp_path, identity)
+    with (
+        wire_server(_refusing_provider) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(model="openai/gpt-3.5-turbo-instruct", api_base=wire.url)
+        key: Final = scenario.key(models=[model])
+        raw: Final = candidate.request(
+            "POST",
+            "/v1/completions",
+            {"model": model, "prompt": "say hi", "stream": True, "guardrails": [identity]},
+            key=key,
+        )
+        with OpenAI(
+            api_key=key,
+            base_url=str(candidate.client.base_url).rstrip("/") + "/v1",
+            max_retries=0,
+            http_client=httpx.Client(timeout=15, trust_env=False),
+        ) as client:
+            chunks: Final = list(
+                client.completions.create(
+                    model=model, prompt="say hi", stream=True, extra_body={"guardrails": [identity]}
+                )
+            )
+        assert {chunk.object for chunk in chunks} == {"text_completion"}, chunks
+        assert "".join(choice.text or "" for chunk in chunks for choice in chunk.choices) == _RESPONSES_DENIAL, chunks
+        assert raw.headers["content-type"].startswith("text/event-stream"), raw.text
+        lines: Final = tuple(line for line in raw.text.split("\n") if line.startswith("data: "))
+        assert lines[-1] == "data: [DONE]", raw.text
+        frames: Final = tuple(json.loads(line.removeprefix("data: ")) for line in lines[:-1])
+        assert {frame["object"] for frame in frames} == {"text_completion"}, raw.text
+        assert "".join(choice.get("text") or "" for frame in frames for choice in frame["choices"]) == _RESPONSES_DENIAL
+        assert wire.drain() == (), raw.text
+
+
+def test_text_completion_pre_call_string_rejection_returns_text_completion_without_upstream(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    pytest.skip("BUG: /v1/completions pre_call string rejection returns HTTP 400 instead of a text_completion response")
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    config: Final = _string_rejection_config(tmp_path, identity)
+    with (
+        wire_server(_refusing_provider) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(model="openai/gpt-3.5-turbo-instruct", api_base=wire.url)
+        key: Final = scenario.key(models=[model])
+        raw: Final = candidate.request(
+            "POST",
+            "/v1/completions",
+            {"model": model, "prompt": "say hi", "guardrails": [identity]},
+            key=key,
+        )
+        assert raw.status_code == 200, raw.text
+        payload: Final = _TextCompletionResponse.model_validate_json(raw.content)
+        assert payload.object == "text_completion", raw.text
+        assert [choice.text for choice in payload.choices] == [_STRING_REJECTION], raw.text
+        with OpenAI(
+            api_key=key,
+            base_url=str(candidate.client.base_url).rstrip("/") + "/v1",
+            max_retries=0,
+            http_client=httpx.Client(timeout=15, trust_env=False),
+        ) as client:
+            completion: Final = client.completions.create(
+                model=model, prompt="say hi", extra_body={"guardrails": [identity]}
+            )
+        assert completion.object == "text_completion", completion
+        assert [choice.text for choice in completion.choices] == [_STRING_REJECTION], completion
+        assert wire.drain() == (), raw.text
+
+
+def test_text_completion_pre_call_string_rejection_streams_text_completion_without_upstream(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    pytest.skip(
+        "BUG: /v1/completions pre_call string rejection returns HTTP 400 JSON instead of a text/event-stream denial"
+    )
+    identity: Final = "guardrail" + uuid.uuid4().hex
+    config: Final = _string_rejection_config(tmp_path, identity)
+    with (
+        wire_server(_refusing_provider) as wire,
+        owned_proxy(gateway, tmp_path, {}, config=config) as candidate,
+        candidate.scenario() as scenario,
+    ):
+        model: Final = scenario.model(model="openai/gpt-3.5-turbo-instruct", api_base=wire.url)
+        key: Final = scenario.key(models=[model])
+        raw: Final = candidate.request(
+            "POST",
+            "/v1/completions",
+            {"model": model, "prompt": "say hi", "stream": True, "guardrails": [identity]},
+            key=key,
+        )
+        assert raw.status_code == 200, raw.text
+        assert raw.headers["content-type"].startswith("text/event-stream"), raw.text
+        lines: Final = tuple(line for line in raw.text.split("\n") if line.startswith("data: "))
+        assert lines[-1] == "data: [DONE]", raw.text
+        frames: Final = tuple(
+            _TextCompletionStreamFrame.model_validate_json(line.removeprefix("data: ")) for line in lines[:-1]
+        )
+        assert tuple(frame.object for frame in frames) == ("text_completion",) * len(frames), raw.text
+        assert "".join(choice.text or "" for frame in frames for choice in frame.choices) == _STRING_REJECTION, raw.text
+        with OpenAI(
+            api_key=key,
+            base_url=str(candidate.client.base_url).rstrip("/") + "/v1",
+            max_retries=0,
+            http_client=httpx.Client(timeout=15, trust_env=False),
+        ) as client:
+            chunks: Final = tuple(
+                client.completions.create(
+                    model=model, prompt="say hi", stream=True, extra_body={"guardrails": [identity]}
+                )
+            )
+        assert tuple(chunk.object for chunk in chunks) == ("text_completion",) * len(chunks), chunks
+        assert "".join(choice.text or "" for chunk in chunks for choice in chunk.choices) == _STRING_REJECTION, chunks
+        assert wire.drain() == (), raw.text
+
+
 @pytest.mark.covers("other.observability.guardrails.messages_pre_call_denial_returns_message")
 def test_messages_pre_call_denial_returns_message(gateway: Gateway, tmp_path: Path) -> None:
     identity: Final = "guardrail" + uuid.uuid4().hex
@@ -1772,27 +1971,9 @@ def test_responses_pre_call_denial_stream_survives_worker_kill(gateway: Gateway,
         candidate: Final = owned.gateway
         with candidate.scenario() as scenario:
             model: Final = scenario.model(api_base=_dead_api_base())
-            members: Final = tuple(
-                member for member in group_members(owned.process.pid) if member.pid != owned.process.pid
-            )
-            children: Final = tuple(member.pid for member in members)
-            workers: Final = tuple(
-                member.pid for member in members if any("spawn_main" in part for part in member.cmdline())
-            )
+            workers: Final = owned.worker_pids()
             assert len(workers) >= 2, workers
-            os.kill(workers[0], signal.SIGKILL)
-            expected: Final = len(children)
-            eventually(
-                lambda: tuple(
-                    member.pid
-                    for member in group_members(owned.process.pid)
-                    if member.pid != owned.process.pid
-                    and member.is_running()
-                    and member.status() != psutil.STATUS_ZOMBIE
-                ),
-                lambda pids: len(pids) >= expected and any(pid not in children for pid in pids),
-                seconds=30,
-            )
+            owned.kill_worker(min(workers))
 
             def burst(index: int) -> httpx.Response:
                 return candidate.request(
@@ -2025,7 +2206,7 @@ def _chat_completion_body(secret: str) -> bytes:
     ).encode()
 
 
-def _responses_tool_call_frames(secret: str, *, with_text: bool) -> tuple[bytes, ...]:
+def _responses_tool_call_frames(secret: str, *, with_text: bool, completed: bool = True) -> tuple[bytes, ...]:
     identity: Final = "resp_" + uuid.uuid4().hex
     arguments: Final = json.dumps({"query": secret})
     pending: Final = {"type": "function_call", "id": "fc_" + identity, "call_id": "call_" + identity, "name": "lookup"}
@@ -2063,11 +2244,174 @@ def _responses_tool_call_frames(secret: str, *, with_text: bool) -> tuple[bytes,
             "delta": arguments,
         },
         {"type": "response.output_item.done", "output_index": tool_index, "item": finished},
-        {"type": "response.completed", "response": {**envelope, "status": "completed", "output": output}},
     )
-    encoded: Final = tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in events)
-    released_through: Final = len(events) - 1 if with_text else 3
+    completion: Final = (
+        ({"type": "response.completed", "response": {**envelope, "status": "completed", "output": output}},)
+        if completed
+        else ()
+    )
+    encoded: Final = tuple(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (*events, *completion)
+    )
+    released_through: Final = len(events) if with_text else 3
     return (b"".join(encoded[:released_through]), b"".join(encoded[released_through:]))
+
+
+@pytest.mark.parametrize(
+    ("route", "deployment", "request_fields", "finish_event", "completed"),
+    [
+        pytest.param(
+            "/v1/messages",
+            "anthropic/claude-sonnet-4-5-20250929",
+            {"messages": [{"role": "user", "content": "check the forecast"}], "max_tokens": 64},
+            "message_stop",
+            True,
+            id="anthropic",
+        ),
+        pytest.param(
+            "/v1/responses",
+            "openai/responses/gpt-4o-mini",
+            {"input": "check the forecast"},
+            "response.completed",
+            True,
+            id="responses",
+        ),
+        pytest.param(
+            "/v1/responses",
+            "openai/responses/gpt-4o-mini",
+            {"input": "check the forecast"},
+            "response.output_item.done",
+            False,
+            id="responses-without-completion",
+        ),
+    ],
+)
+def test_custom_code_reads_plain_streamed_tool_calls(
+    session_gateway: Gateway,
+    tmp_path: Path,
+    route: str,
+    deployment: str,
+    request_fields: dict[str, JsonValue],
+    finish_event: str,
+    completed: bool,
+) -> None:
+    spoken: Final = "Checking the forecast"
+    marker: Final = "Weather update redacted"
+    finish_upstream: Final = threading.Event()
+
+    def provider(request: Request) -> Reply:
+        if request.method == "GET" and request.target == "/v1/models":
+            return Reply(body=b'{"object":"list","data":[]}')
+        assert request.target == route, request.target
+        assert json.loads(request.body)["stream"] is True
+        frames: Final = (
+            _anthropic_tool_call_frames(spoken)
+            if route == "/v1/messages"
+            else _responses_tool_call_frames(spoken, with_text=True, completed=completed)
+        )
+        return Reply(
+            content_type="text/event-stream",
+            chunks=frames,
+            gate_after_first=None if completed else finish_upstream,
+        )
+
+    verdict: Final = "Tool fields were plain"
+    expected_tool: Final = "lookup_weather" if route == "/v1/messages" else "lookup"
+    missing_tool: Final = "    if not tools:\n        return block('Expected a tool call')\n" if completed else ""
+    code: Final = (
+        "def apply_guardrail(inputs, request_data, input_type):\n"
+        "    tools = inputs.get('tool_calls', [])\n"
+        f"{missing_tool}"
+        "    for tool in tools:\n"
+        "        if 'function' not in list(tool) or 'arguments' not in list(tool['function']):\n"
+        "            return block('Expected plain tool fields')\n"
+        f"        if tool['function']['name'] != {expected_tool!r}:\n"
+        "            return block('Unexpected tool name')\n"
+        "    if inputs.get('texts'):\n"
+        f"        inputs['texts'][0] = {marker!r}\n"
+        "    if tools:\n"
+        f"        return flag({verdict!r})\n"
+        "    return allow()\n"
+    )
+    with wire_server(provider) as upstream:
+        config: Final = tmp_path / "plain-stream-values.yaml"
+        config.write_text(
+            yaml.safe_dump(
+                {
+                    "model_list": [
+                        {
+                            "model_name": "weather",
+                            "litellm_params": {
+                                "model": deployment,
+                                "api_key": "sk-test-fake-key",
+                                "api_base": upstream.url if route == "/v1/messages" else upstream.url + "/v1",
+                            },
+                        }
+                    ],
+                    "general_settings": {"master_key": session_gateway.key},
+                    "guardrails": [
+                        {
+                            "guardrail_name": "plain-stream-values",
+                            "litellm_params": {
+                                "guardrail": "custom_code",
+                                "mode": "post_call",
+                                "default_on": not completed,
+                                "streaming_end_of_stream_only": True,
+                                "streaming_buffer_until_moderated": completed,
+                                "custom_code": code,
+                            },
+                        }
+                    ],
+                    **(
+                        {
+                            "policies": {"weather": _detect_only_pipeline_policy("plain-stream-values")},
+                            "policy_attachments": [{"policy": "weather", "scope": "*"}],
+                        }
+                        if completed
+                        else {}
+                    ),
+                }
+            )
+        )
+        with owned_proxy_process(
+            session_gateway, tmp_path, {"LITELLM_LOG": "INFO"}, config=config, state=OwnedState.PRIVATE
+        ) as owned:
+            candidate: Final = owned.gateway
+            body: Final = {"model": "weather", "stream": True, **request_fields}
+            headers: Final = {"Authorization": f"Bearer {candidate.key}", "Content-Type": "application/json"}
+            lines: Final = []
+            try:
+                with candidate.client.stream("POST", route, json=body, headers=headers) as response:
+                    assert response.status_code == 200, response.read()
+                    for line in response.iter_lines():
+                        lines.append(line)
+                        if (
+                            not completed
+                            and line.startswith("data: {")
+                            and json.loads(line[6:])["type"] == finish_event
+                        ):
+                            break
+                policy_log: Final = eventually(
+                    owned.log.read_text, lambda log: f"Flagging response - {verdict}" in log, seconds=5
+                )
+            finally:
+                finish_upstream.set()
+    assert f"Flagging response - {verdict}" in policy_log, policy_log
+    transcript: Final = "\n".join(lines)
+    events: Final = tuple(json.loads(line[6:]) for line in transcript.splitlines() if line.startswith("data: {"))
+    assert events[-1]["type"] == finish_event, transcript
+    if not completed:
+        assert events[-1]["item"]["name"] == "lookup", transcript
+    text_deltas: Final = (
+        tuple(
+            event["delta"]["text"]
+            for event in events
+            if event["type"] == "content_block_delta" and event["delta"]["type"] == "text_delta"
+        )
+        if route == "/v1/messages"
+        else tuple(event["delta"] for event in events if event["type"] == "response.output_text.delta")
+    )
+    assert text_deltas == ((marker,) if completed else (spoken,)), transcript
 
 
 def _responses_stream_frames(secret: str) -> tuple[bytes, ...]:
@@ -2164,8 +2508,21 @@ def _failing_response_scans(reply: Reply) -> Callable[[Request], Reply]:
     return guardrail
 
 
+def _detect_only_pipeline_policy(identity: str) -> dict[str, JsonValue]:
+    return {
+        "guardrails": {"add": [identity]},
+        "pipeline": {"mode": "post_call", "steps": [{"guardrail": identity, "on_pass": "allow", "on_fail": "next"}]},
+    }
+
+
 def _post_call_config(
-    tmp_path: Path, identity: str, policy_url: str, params: Mapping[str, JsonValue], default_on: bool
+    tmp_path: Path,
+    identity: str,
+    policy_url: str,
+    params: Mapping[str, JsonValue],
+    default_on: bool,
+    *,
+    pipeline: bool = False,
 ) -> Path:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     config["guardrails"] = [
@@ -2181,6 +2538,9 @@ def _post_call_config(
             },
         }
     ]
+    if pipeline:
+        config["policies"] = {f"{identity}-pipeline": _detect_only_pipeline_policy(identity)}
+        config["policy_attachments"] = [{"policy": f"{identity}-pipeline", "scope": "*"}]
     path: Final = tmp_path / f"{identity}.yaml"
     path.write_text(yaml.safe_dump(config))
     return path
@@ -2232,6 +2592,7 @@ def _disconnect_rig(
     shape: str = "text",
     default_on: bool = True,
     workers: int = 1,
+    pipeline: bool = False,
 ) -> Iterator[_DisconnectRig]:
     identity: Final = "guardrail" + uuid.uuid4().hex
     gate: Final = threading.Event()
@@ -2239,7 +2600,7 @@ def _disconnect_rig(
         wire_server(guardrail) as policy,
         wire_server(_scripted_provider(gate if gated else None, pause, shape)) as upstream,
     ):
-        config: Final = _post_call_config(tmp_path, identity, policy.url, params, default_on)
+        config: Final = _post_call_config(tmp_path, identity, policy.url, params, default_on, pipeline=pipeline)
         try:
             with (
                 owned_proxy_process(gateway, tmp_path, {}, config=config, workers=workers) as owned,
@@ -2381,9 +2742,15 @@ def _scanned_while_upstream_is_held(
         rig.gate.set()
 
 
-def _post_call_statuses(rig: _DisconnectRig, model: str, rows: int = 1) -> tuple[tuple[str, ...], ...]:
+def _post_call_rows(
+    rig: _DisconnectRig, model: str, rows: int = 1, call_types: frozenset[str] | None = None
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
     found: Final = eventually(
-        lambda: read_rows('SELECT metadata FROM "LiteLLM_SpendLogs" WHERE model_group=%s', (model,)),
+        lambda: tuple(
+            row
+            for row in read_rows('SELECT call_type, metadata FROM "LiteLLM_SpendLogs" WHERE model_group=%s', (model,))
+            if call_types is None or row["call_type"] in call_types
+        ),
         lambda values: len(values) == rows,
         seconds=70,
     )
@@ -2398,7 +2765,11 @@ def _post_call_statuses(rig: _DisconnectRig, model: str, rows: int = 1) -> tuple
         )
         return tuple(str(entry["guardrail_status"]) for entry in post_call)
 
-    return tuple(statuses(row["metadata"]) for row in found)
+    return tuple((str(row["call_type"]), statuses(row["metadata"])) for row in found)
+
+
+def _post_call_statuses(rig: _DisconnectRig, model: str, rows: int = 1) -> tuple[tuple[str, ...], ...]:
+    return tuple(statuses for _, statuses in _post_call_rows(rig, model, rows))
 
 
 _ENDPOINT_CLIENTS: Final = (
@@ -2431,7 +2802,7 @@ def test_client_disconnect_mid_stream_still_scans_the_content_it_already_receive
     (
         pytest.param(_chat_httpx, id="chat-httpx"),
         pytest.param(_chat_async_openai_sdk, id="chat-async-openai-sdk"),
-        pytest.param(_responses_httpx, id="responses-httpx", marks=_NO_DISCONNECT_ROW_LIT_8603),
+        pytest.param(_responses_httpx, id="responses-httpx"),
         pytest.param(_messages_anthropic_sdk, id="messages-anthropic-sdk", marks=_NO_DISCONNECT_ROW_LIT_8603),
         pytest.param(
             _gemini_httpx,
@@ -2607,28 +2978,60 @@ def test_client_disconnect_mid_stream_scans_for_a_guardrail_the_request_opted_in
         assert _post_call_statuses(rig, rig.model) == (("success",),)
 
 
+_LIVE_DETECT_ONLY_PIPELINE: Final = MappingProxyType({"streaming_buffer_until_moderated": False})
+
+
+@pytest.mark.parametrize(
+    "disconnect",
+    (
+        pytest.param(_chat_httpx, id="chat-httpx"),
+        pytest.param(_responses_httpx, id="responses-httpx"),
+        pytest.param(_messages_httpx, id="messages-httpx"),
+    ),
+)
+def test_live_detect_only_pipeline_releases_chunks_before_the_scan_and_scans_what_a_disconnected_client_received(
+    gateway: Gateway, tmp_path: Path, disconnect: Callable[[_DisconnectRig, int], str]
+) -> None:
+    with _disconnect_rig(
+        gateway, tmp_path, params=_LIVE_DETECT_ONLY_PIPELINE, default_on=False, pipeline=True
+    ) as rig:
+        scans: Final = _scanned_while_upstream_is_held(rig, disconnect)
+        assert len(scans) == 1, scans
+
+
+def test_live_detect_only_pipeline_records_the_verdict_of_a_disconnected_stream_on_the_spend_row(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    with _disconnect_rig(
+        gateway, tmp_path, params=_LIVE_DETECT_ONLY_PIPELINE, default_on=False, pipeline=True
+    ) as rig:
+        _scanned_while_upstream_is_held(rig, _chat_httpx)
+        assert _post_call_statuses(rig, rig.model) == (("success",),)
+
+
 def test_client_disconnect_before_any_content_sends_no_response_scan(gateway: Gateway, tmp_path: Path) -> None:
     with _disconnect_rig(gateway, tmp_path, shape="empty") as rig:
         try:
             _stream_and_close(rig, "/v1/chat/completions", _chat_body(rig, 0), "data: ")
+            rows: Final = _post_call_statuses(rig, rig.model)
         finally:
             rig.gate.set()
-        rows: Final = _post_call_statuses(rig, rig.model)
         assert rig.scans.response_scans(rig.secret()) == (), rig.scans.seen
         assert len(rows) == 1 and "success" not in rows[0], rows
 
 
 @pytest.mark.parametrize(
-    "params",
+    ("params", "pipeline"),
     (
-        pytest.param(dict(_END_OF_STREAM_ONLY), id="end-of-stream-only"),
-        pytest.param({"streaming_buffer_until_moderated": True}, id="buffered"),
+        pytest.param(dict(_END_OF_STREAM_ONLY), False, id="end-of-stream-only"),
+        pytest.param({"streaming_buffer_until_moderated": True}, False, id="buffered"),
+        pytest.param(dict(_LIVE_DETECT_ONLY_PIPELINE), True, id="live-detect-only-pipeline"),
     ),
 )
 def test_a_fully_read_stream_is_scanned_exactly_once(
-    gateway: Gateway, tmp_path: Path, params: dict[str, JsonValue]
+    gateway: Gateway, tmp_path: Path, params: dict[str, JsonValue], pipeline: bool
 ) -> None:
-    with _disconnect_rig(gateway, tmp_path, params=params, gated=False) as rig:
+    with _disconnect_rig(gateway, tmp_path, params=params, gated=False, default_on=not pipeline, pipeline=pipeline) as rig:
         response: Final = rig.candidate.request("POST", "/v1/chat/completions", _chat_body(rig, 0))
         assert response.status_code == 200, response.text
         assert rig.secret() in response.text and "[DONE]" in response.text, response.text
@@ -2680,23 +3083,79 @@ def test_concurrent_disconnects_during_a_guardrail_outage_each_record_exactly_on
             seconds=20,
         )
         assert scanned == (1,) * 30, scanned
-        chat_rows: Final = _post_call_statuses(rig, rig.model, rows=10)
-        assert sorted(chat_rows) == sorted(
-            ("guardrail_failed_to_respond",) if index % 3 == 0 else ("success",) for index in range(0, 30, 3)
-        ), chat_rows
+        rows: Final = _post_call_rows(rig, rig.model, rows=20, call_types=frozenset({"acompletion", "aresponses"}))
+        assert sorted(rows) == sorted(
+            (("acompletion", ("guardrail_failed_to_respond",)),) * 10 + (("aresponses", ("success",)),) * 10
+        ), rows
 
 
 def test_disconnect_scans_keep_recording_after_a_worker_is_killed(gateway: Gateway, tmp_path: Path) -> None:
     with _disconnect_rig(gateway, tmp_path, gated=False, pause=3, workers=2) as rig:
-        members: Final = tuple(
-            member for member in group_members(rig.owned.process.pid) if member.pid != rig.owned.process.pid
-        )
-        workers: Final = tuple(member for member in members if any("spawn_main" in part for part in member.cmdline()))
-        assert len(workers) >= 2, members
-        workers[0].send_signal(signal.SIGKILL)
-        psutil.wait_procs((workers[0],), timeout=10)
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        workers: Final = rig.owned.worker_pids()
+        assert len(workers) >= 2, workers
+        with rig.owned.replacing_worker(min(workers)) as kill, ThreadPoolExecutor(max_workers=8) as pool:
+            kill()
             received: Final = tuple(pool.map(lambda index: _chat_httpx(rig, index), range(8)))
         assert all(rig.secret(index) in line for index, line in enumerate(received)), received
         assert _post_call_statuses(rig, rig.model, rows=8) == (("success",),) * 8
         assert rig.owned.process.poll() is None
+
+
+def _openai_upstream(request: Request) -> Reply:
+    if request.target.endswith("/vector_stores"):
+        return Reply(body=json.dumps({"id": "vs_" + uuid.uuid4().hex, "object": "vector_store", "name": None}).encode())
+    return Reply(body=_chat_completion_body("control-reply"))
+
+
+def _post_half_of_the_body_then_hang_up(gateway: Gateway, path: str, body: bytes) -> None:
+    address: Final = urlsplit(str(gateway.client.base_url))
+    assert address.hostname is not None and address.port is not None, address
+    head: Final = (
+        f"POST {path} HTTP/1.1\r\nHost: {address.netloc}\r\nAuthorization: Bearer {gateway.key}\r\n"
+        f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+    ).encode()
+    with socket.create_connection((address.hostname, address.port)) as connection:
+        connection.sendall(head + body[: len(body) // 2])
+        time.sleep(0.5)
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    (
+        pytest.param(
+            "/v1/chat/completions",
+            b'{"model": "MODEL", "messages": [{"role": "user", "content": "Say OK"}], "max_tokens": 16}',
+            id="chat-completions-where-an-empty-body-is-invalid",
+        ),
+        pytest.param(
+            "/v1/vector_stores",
+            b'{"name": "integration-store", "metadata": {"owner": "integration", "purpose": "half upload"}}',
+            id="vector-stores-where-an-empty-body-is-valid",
+        ),
+    ),
+)
+def test_client_disconnect_during_the_body_upload_runs_no_endpoint_and_writes_no_spend_row(
+    gateway: Gateway, tmp_path: Path, path: str, body: bytes
+) -> None:
+    with (
+        wire_server(_openai_upstream) as upstream,
+        owned_proxy_process(
+            gateway,
+            tmp_path,
+            {"OPENAI_BASE_URL": upstream.url + "/v1", "OPENAI_API_KEY": "synthetic-openai-key"},
+            state=OwnedState.PRIVATE,
+        ) as owned,
+        owned.gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=upstream.url + "/v1", api_key="synthetic-openai-key")
+        _post_half_of_the_body_then_hang_up(owned.gateway, path, body.replace(b"MODEL", model.encode()))
+        control: Final = owned.gateway.chat(model)
+        rows: Final = eventually(
+            lambda: owned.gateway.rows('SELECT request_id, call_type, status FROM "LiteLLM_SpendLogs"', ()),
+            lambda values: any(row["request_id"] == control["id"] for row in values),
+            seconds=70,
+        )
+        assert [(row["call_type"], row["status"]) for row in rows] == [("acompletion", "success")], rows
+        assert [request.target for request in upstream.drain()] == ["/v1/chat/completions"], (
+            "the half-uploaded request must never reach the provider"
+        )

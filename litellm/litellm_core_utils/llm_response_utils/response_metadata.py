@@ -2,6 +2,7 @@ import datetime
 from collections.abc import Mapping
 from functools import reduce
 from typing import Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
@@ -10,6 +11,7 @@ from litellm.constants import LITELLM_DETAILED_TIMING
 from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs, process_response_headers
 from litellm.litellm_core_utils.llm_response_utils.get_api_base import get_api_base
 from litellm.litellm_core_utils.logging_utils import LiteLLMLoggingObject
+from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
 from litellm.types.utils import (
     EmbeddingResponse,
     HiddenParams,
@@ -128,6 +130,35 @@ def _provider_response_model(result: object) -> str | None:
     return model if isinstance(model, str) and model else None
 
 
+def _origin(url: str) -> str:
+    parts: Final = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+
+
+def _called_bedrock_url(logging_obj: LiteLLMLoggingObject) -> str | None:
+    if getattr(logging_obj, "custom_llm_provider", None) != "bedrock":
+        return None
+    litellm_params: Final[object] = logging_obj.model_call_details.get("litellm_params")
+    called: Final[object] = _hidden_params_mapping(litellm_params).get("api_base")
+    return called if isinstance(called, str) and called else None
+
+
+def _reported_api_base(configured: str | None, logging_obj: LiteLLMLoggingObject) -> str | None:
+    called: Final = _called_bedrock_url(logging_obj)
+    if configured is None or called is None or _origin(called) == _origin(configured):
+        return configured
+    return _origin(called)
+
+
+def _defer_fresh_stream_cost(result: object, cache_hit: bool | None) -> None:
+    if (
+        isinstance(result, CustomStreamWrapper)
+        and cache_hit is not True
+        and result.hidden_params.get("response_cost") is None
+    ):
+        result.defer_response_cost_to_stream_end()
+
+
 class ResponseMetadata:
     """
     Handles setting and managing `_hidden_params`, `response_time_ms`, and `litellm_overhead_time_ms` for LiteLLM responses
@@ -142,18 +173,33 @@ class ResponseMetadata:
         """Check if response type supports timing metrics"""
         return isinstance(self.result, (ModelResponse, EmbeddingResponse, TranscriptionResponse))
 
-    def set_hidden_params(self, logging_obj: LiteLLMLoggingObject, model: str | None, kwargs: dict) -> None:
-        """Set hidden parameters on the response"""
+    def set_hidden_params(
+        self,
+        logging_obj: LiteLLMLoggingObject,
+        model: str | None,
+        kwargs: dict,
+        cache_hit: bool | None = None,
+    ) -> None:
+        """Set hidden parameters on the response.
 
+        ``cache_hit`` is passed for a response served from the cache: ``logging_obj`` only
+        learns of the hit later, in the success handler, so its cost calculator would
+        otherwise price the cached response as a fresh call.
+        """
+
+        _defer_fresh_stream_cost(self.result, cache_hit)
         ## ADD OTHER HIDDEN PARAMS
         model_info: Final = kwargs.get("model_info", {}) or {}
         model_id: Final = model_info.get("id", None)
         new_params: Final = {
             "litellm_call_id": getattr(logging_obj, "litellm_call_id", None),
-            "api_base": get_api_base(model=model or "", optional_params=kwargs),
+            "api_base": _reported_api_base(get_api_base(model=model or "", optional_params=kwargs), logging_obj),
             "model_id": model_id,
             "response_cost": logging_obj.response_cost_calculator(
-                result=self.result, litellm_model_name=model, router_model_id=model_id
+                result=self.result,
+                litellm_model_name=model,
+                router_model_id=model_id,
+                cache_hit=cache_hit,
             ),
             "additional_headers": process_response_headers(
                 self._get_additional_headers_from_hidden_params() or {},
@@ -219,7 +265,7 @@ class ResponseMetadata:
         #########################################################
         # 3. Detailed per-phase timing (opt-in via env var)
         #########################################################
-        llm_api_duration_ms: Final = logging_obj.model_call_details.get("llm_api_duration_ms")
+        llm_api_duration_ms: Final[float | None] = logging_obj.model_call_details.get("llm_api_duration_ms")
         if LITELLM_DETAILED_TIMING and llm_api_duration_ms is not None:
             detailed: Final[dict[str, float]] = {
                 "timing_llm_api_ms": round(llm_api_duration_ms, 4),
@@ -257,6 +303,7 @@ def update_response_metadata(
     start_time: datetime.datetime,
     end_time: datetime.datetime,
     include_overhead: bool = True,
+    cache_hit: bool | None = None,
 ) -> None:
     """
     Updates response metadata including hidden params and timing metrics
@@ -281,5 +328,5 @@ def update_response_metadata(
 
     metadata: Final = ResponseMetadata(result)
     metadata.set_timing_metrics(start_time, end_time, logging_obj, include_overhead)
-    metadata.set_hidden_params(logging_obj, model, kwargs)
+    metadata.set_hidden_params(logging_obj, model, kwargs, cache_hit=cache_hit)
     metadata.apply()
