@@ -2,7 +2,7 @@ from collections.abc import Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from typing import Final
 
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, Response
 from pydantic import TypeAdapter
 from starlette.types import Message
@@ -38,7 +38,7 @@ async def complete(
     from litellm.proxy import proxy_server
     from litellm.proxy.proxy_server import llm_router, proxy_config, proxy_logging_obj, version
 
-    payload: Final = orjson.dumps(data)
+    payload: Final = meteorjson.dumps(data)
     client_ip: Final = IPAddressUtils.get_mcp_client_ip(incoming)
 
     body: Final[Message] = {

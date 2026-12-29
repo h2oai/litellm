@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Final, NamedTuple, Protocol, Union, cast
 
 import fastapi
-import orjson
+import meteorjson
 from fastapi import HTTPException, Request, WebSocket, status
 from fastapi.security.api_key import APIKeyHeader
 from starlette.exceptions import WebSocketException
@@ -510,7 +510,7 @@ async def _check_key_model_budget_with_fallback(
         request_data["model"] = fallback_model
         safe_set_request_parsed_body(request=request, parsed_body=request_data)
         request._json = request_data  # pyright: ignore[reportPrivateUsage]  # Starlette JSON cache
-        request._body = orjson.dumps(request_data)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
+        request._body = meteorjson.dumps(request_data)  # pyright: ignore[reportPrivateUsage]  # Starlette body cache
         path_params: Final = request.scope.get("path_params")
         if isinstance(path_params, dict) and "model" in path_params:
             path_params["model"] = fallback_model

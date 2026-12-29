@@ -5,7 +5,7 @@ Tests for the proxy OCR endpoint helpers that select the response format
 
 from unittest.mock import AsyncMock, MagicMock
 
-import orjson
+import meteorjson
 import pytest
 from fastapi import HTTPException
 
@@ -26,7 +26,7 @@ AZURE_NATIVE_OPERATION = {
 def _json_request(body: dict, headers: dict[str, str]) -> MagicMock:
     request = MagicMock()
     request.headers = {"content-type": "application/json", **headers}
-    request.body = AsyncMock(return_value=orjson.dumps(body))
+    request.body = AsyncMock(return_value=meteorjson.dumps(body))
     request._form = None
     return request
 
@@ -103,7 +103,7 @@ def test_should_return_native_payload_with_litellm_response_headers():
     native = _native_response(_ocr_response(AZURE_NATIVE_OPERATION), fastapi_response)
 
     assert native is not None
-    assert orjson.loads(native.body) == AZURE_NATIVE_OPERATION
+    assert meteorjson.loads(native.body) == AZURE_NATIVE_OPERATION
     assert native.headers["x-litellm-response-cost"] == "0.0015"
 
 
