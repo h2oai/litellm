@@ -116,14 +116,15 @@ def _is_inline_credentials_json(credentials: str) -> bool:
     return credentials.lstrip(_INLINE_JSON_LEADING_NOISE).startswith("{")
 
 
-def _is_base64_encoded_json(credentials: str) -> bool:
+def _decode_base64_json(credentials: str) -> Mapping[str, object] | None:
     encoded: Final = "".join(credentials.split()).strip("\"'").removeprefix(_BASE64_PREFIX)
     standard_alphabet: Final = encoded.replace("-", "+").replace("_", "/")
     try:
         decoded: Final = base64.b64decode(standard_alphabet + "=" * (-len(encoded) % 4), validate=True)
     except ValueError:
-        return False
-    return isinstance(_parse_json_object(decoded), Mapping)
+        return None
+    parsed: Final = _parse_json_object(decoded)
+    return parsed if isinstance(parsed, Mapping) else None
 
 
 def _load_inline_credentials(credentials: str) -> VertexCredentialsSource:
@@ -154,8 +155,10 @@ def load_vertex_credentials_source(credentials: str) -> VertexCredentialsSource:
     )
     if inline_first:
         return _load_inline_credentials(credentials)
-    if _is_base64_encoded_json(credentials):
-        return VertexCredentialsUnusable("is base64-encoded JSON, not the JSON itself")
+    # h2o: upstream refuses base64-encoded JSON here; h2oGPT deployments configure their key that way
+    decoded: Final = _decode_base64_json(credentials)
+    if decoded is not None:
+        return VertexCredentialsJson(decoded, None)
     return _read_json_file(credentials)
 
 
