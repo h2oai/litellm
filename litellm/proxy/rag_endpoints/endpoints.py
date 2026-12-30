@@ -12,9 +12,9 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
-import orjson
+import meteorjson
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import ORJSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from starlette.datastructures import UploadFile
 
 import litellm
@@ -29,6 +29,7 @@ from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_au
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
     open_sse_before_first_byte,
+    refuse_s3_media_the_key_may_not_read,
     ttft_keepalive_interval,
 )
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # legacy module exports
@@ -38,6 +39,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     read_request_body,
     safe_get_request_headers,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.rag_endpoints.upload_security import (
     MAX_UPLOAD_SIZE_BYTES,
     EicarTestMalwareScanner,
@@ -443,7 +445,7 @@ async def parse_rag_ingest_request(
         # Parse JSON from 'request' form field (contains full request body as JSON)
         request_json_str: Final[str | bytes | None] = form_data.get("request")
         if request_json_str:
-            request_data: Final = orjson.loads(request_json_str)
+            request_data: Final = meteorjson.loads(request_json_str)
             ingest_options = request_data.get("ingest_options", {})
             file_url = request_data.get("file_url")
             file_id = request_data.get("file_id")
@@ -530,13 +532,13 @@ async def parse_rag_ingest_request(
 @router.post(
     "/v1/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/ingest",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_ingest(
@@ -701,13 +703,13 @@ async def rag_ingest(
 @router.post(
     "/v1/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 @router.post(
     "/rag/query",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["rag"],
 )
 async def rag_query(
@@ -766,6 +768,7 @@ async def rag_query(
         general_settings,
         llm_router,
         proxy_config,
+        proxy_logging_obj,
         select_data_generator,
         version,
     )
@@ -827,6 +830,10 @@ async def rag_query(
             **retrieval_config,
             **store_data,
         }
+
+        await refuse_s3_media_the_key_may_not_read(
+            data, user_api_key_dict, general_settings, proxy_logging_obj.get_proxy_hook("managed_files")
+        )
 
         # Add litellm data
         request_data: dict[str, object] = {}

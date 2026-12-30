@@ -1,18 +1,25 @@
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final
 
+import httpx
+from pydantic import TypeAdapter
+
 import litellm
 from litellm._logging import verbose_router_logger
+from litellm.cost_calculator import BaseTokenUsageProcessor
+from litellm.exceptions import UnknownPreviousResponseError, UnresolvablePreviousResponseError
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs, safe_deep_copy
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
+from litellm.litellm_core_utils.litellm_logging import Logging, configured_callbacks
 from litellm.litellm_core_utils.sensitive_data_masker import mask_sensitive_structure
+from litellm.llms.gemini.empty_image_response import IMAGE_ANSWER_ERRORS
 from litellm.router_utils.add_retry_fallback_headers import (
     add_fallback_headers_to_response,
     get_fallback_error_info,
@@ -21,14 +28,22 @@ from litellm.router_utils.batch_utils import get_router_metadata_variable_name
 from litellm.router_utils.cooldown_handlers import (
     _first_present,  # pyright: ignore[reportPrivateUsage] - shared internal helper, used across router_utils
     cast_exception_status_to_int,
-    is_advisor_orchestration_failure,
+    is_caller_scoped_auth_failure,
     is_caller_timeout_408,
+    is_failure_outside_selected_deployment,
     set_cooldown_deployments,
 )
 from litellm.router_utils.router_callbacks.track_deployment_metrics import (
     increment_deployment_failures_for_current_minute,
 )
-from litellm.types.router import LiteLLMParamsTypedDict, reject_server_owned_wif_params
+from litellm.types.router import (
+    FallbackSkipReason,
+    LiteLLMParamsTypedDict,
+    SkippedFallbackTarget,
+    reject_server_owned_wif_params,
+)
+from litellm.types.utils import Usage
+from litellm.utils import register_dynamic_callbacks
 
 if TYPE_CHECKING:
     from litellm.router import Router as _Router
@@ -41,6 +56,92 @@ else:
 # (e.g. a nonexistent file/batch/thread id), independent of the selected deployment's health.
 _REQUEST_SCOPED_STATUS_CODES: Final = frozenset((404,))
 _NO_MODEL_CALL_DETAILS: Final[Mapping[str, object]] = MappingProxyType({})
+_CALLBACK_SETUP_FIELDS: Final = frozenset({"callbacks", "success_callback", "failure_callback"})
+ATTEMPT_FIELDS: Final = TypeAdapter(dict[str, object])
+
+
+@dataclass(frozen=True, slots=True)
+class _FailedAttemptSpend:
+    usage: Usage
+    response_cost: float
+
+
+def _failure_logged_in_background(logging_obj: Logging) -> bool:
+    return logging_obj.model_call_details.get("stream") is True
+
+
+def _router_counted_the_failed_attempt(litellm_router: LitellmRouter, logging_obj: Logging) -> bool:
+    return logging_obj.logs_each_attempt and logging_obj.should_run_callback(
+        callback=litellm_router.deployment_callback_on_failure,
+        litellm_params=logging_obj.model_call_details.get("litellm_params", {}),
+        event_hook="failure_handler",
+    )
+
+
+def _set_aside_failed_attempt_spend(logging_obj: Logging | None) -> _FailedAttemptSpend | None:
+    if logging_obj is None or _failure_logged_in_background(logging_obj):
+        return None
+    usage: Final = logging_obj.model_call_details.get("combined_usage_object")
+    if not isinstance(usage, Usage):
+        return None
+    response_cost: Final = logging_obj.model_call_details.get("response_cost")
+    logging_obj.model_call_details.pop("combined_usage_object")
+    logging_obj.model_call_details.pop("response_cost", None)
+    spend: Final = _FailedAttemptSpend(usage, _known_cost(response_cost))
+    logging_obj.owe_failed_attempt_on_success(spend.usage, spend.response_cost)
+    return spend
+
+
+def _known_cost(response_cost: object) -> float:
+    return float(response_cost) if isinstance(response_cost, (int, float)) else 0.0
+
+
+def _restore_failed_attempt_spend(logging_obj: Logging | None, spend: _FailedAttemptSpend | None) -> None:
+    if spend is None or logging_obj is None:
+        return
+    logging_obj.withdraw_failed_attempt_owed_on_success()
+    later_usage: Final = logging_obj.model_call_details.get("combined_usage_object")
+    if not isinstance(later_usage, Usage):
+        logging_obj.record_partial_usage_for_failure(spend.usage, spend.response_cost)
+        return
+    logging_obj.record_partial_usage_for_failure(
+        BaseTokenUsageProcessor.combine_usage_objects(usage_objects=[later_usage, spend.usage]),
+        _known_cost(logging_obj.model_call_details.get("response_cost")) + spend.response_cost,
+    )
+
+
+@dataclass(slots=True)
+class RetriedAttemptsSpend:
+    logging_obj: Logging | None
+    set_aside: tuple[_FailedAttemptSpend, ...] = ()
+
+    @classmethod
+    def from_kwargs(cls, kwargs: Mapping[str, object]) -> "RetriedAttemptsSpend":
+        logging_obj: Final = kwargs.get("litellm_logging_obj")
+        return cls(logging_obj if isinstance(logging_obj, Logging) else None)
+
+    def set_aside_last_attempt(self) -> None:
+        spend: Final = _set_aside_failed_attempt_spend(self.logging_obj)
+        if spend is not None:
+            self.set_aside = (*self.set_aside, spend)
+
+    def restore(self) -> None:
+        for spend in reversed(self.set_aside):
+            _restore_failed_attempt_spend(self.logging_obj, spend)
+        self.set_aside = ()
+
+
+def deployment_fields_for_shared_logging(
+    deployment_fields: Mapping[str, object], request_fields: Mapping[str, object]
+) -> Mapping[str, object]:
+    logging_obj: Final = request_fields.get("litellm_logging_obj")
+    if not isinstance(logging_obj, Logging):
+        return deployment_fields
+    deployment_callbacks: Final = configured_callbacks(deployment_fields.get("callbacks"))
+    if deployment_callbacks is not None:
+        register_dynamic_callbacks(deployment_callbacks)
+    logging_obj.follow_attempt_callback_settings({**deployment_fields, **request_fields})
+    return {key: value for key, value in deployment_fields.items() if key not in _CALLBACK_SETUP_FIELDS}
 
 
 def _trigger_cooldown_for_failed_deployment(
@@ -58,10 +159,15 @@ def _trigger_cooldown_for_failed_deployment(
     fallback deployment is evaluated for cooldown regardless.
     """
     try:
-        if is_advisor_orchestration_failure(exception):
+        if is_failure_outside_selected_deployment(exception):
             verbose_router_logger.debug(
-                "Not triggering cooldown for fallback deployment: failure originated "
-                "from advisor orchestration, not the selected deployment."
+                "Not triggering cooldown for fallback deployment: failure did not come from the selected deployment."
+            )
+            return
+
+        if isinstance(exception, IMAGE_ANSWER_ERRORS):
+            verbose_router_logger.debug(
+                "Not triggering cooldown for fallback deployment: it answered without an image."
             )
             return
 
@@ -108,6 +214,14 @@ def _trigger_cooldown_for_failed_deployment(
             verbose_router_logger.debug("Cannot trigger cooldown for fallback: no failed_deployment_id on exception")
             return
 
+        deployment: Final = litellm_router.get_deployment(model_id=deployment_id)
+        if is_caller_scoped_auth_failure(deployment, exception_status):
+            verbose_router_logger.debug(
+                "Not triggering cooldown for fallback deployment %s: caller-scoped OAuth authentication failure.",
+                deployment_id,
+            )
+            return
+
         # Priority: deployment config > response header > router default, matching
         # Router.deployment_callback_on_failure's precedence for the primary path.
         deployment_dict: Final = litellm_router.get_model_info(id=deployment_id)
@@ -118,8 +232,8 @@ def _trigger_cooldown_for_failed_deployment(
             if deployment_dict is not None
             else None
         )
-        exception_headers: Final = litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(
-            original_exception=exception
+        exception_headers: Final[httpx.Headers | None] = (
+            litellm.litellm_core_utils.exception_mapping_utils._get_response_headers(original_exception=exception)
         )
         _get_retry_after: Final = (
             litellm.utils._get_retry_after_from_exception_header  # pyright: ignore[reportPrivateUsage] - as router.py
@@ -147,6 +261,7 @@ def _trigger_cooldown_for_failed_deployment(
             original_exception=exception,
             deployment=deployment_id,
             time_to_cooldown=time_to_cooldown,
+            request_kwargs=kwargs,
         )
 
         verbose_router_logger.debug("Triggered cooldown for fallback deployment %s", deployment_id)
@@ -192,12 +307,27 @@ class AttemptedFallbackTargets:
     """
 
     keys: frozenset[str] = frozenset()
+    _skip_reasons: dict[str, FallbackSkipReason] = field(default_factory=dict)  # mutable-ok: O(1) per caller-sized list
 
     def __contains__(self, key: str) -> bool:
         return key in self.keys
 
     def record(self, key: str) -> None:
         self.keys = self.keys | frozenset((key,))
+
+    @property
+    def skipped(self) -> tuple[SkippedFallbackTarget, ...]:
+        return tuple(
+            SkippedFallbackTarget(target=target, reason=reason) for target, reason in self._skip_reasons.items()
+        )
+
+    def record_skip(self, target: str, reason: FallbackSkipReason) -> None:
+        self._skip_reasons.setdefault(target, reason)
+
+
+def attempted_fallback_targets_from(kwargs: Mapping[str, object]) -> AttemptedFallbackTargets:
+    carried_targets: Final[object] = kwargs.get("attempted_targets")
+    return carried_targets if isinstance(carried_targets, AttemptedFallbackTargets) else AttemptedFallbackTargets()
 
 
 def has_unattempted_fallback_target(
@@ -210,6 +340,19 @@ def has_unattempted_fallback_target(
     if not isinstance(attempted, AttemptedFallbackTargets):
         return True
     return any((key := fallback_attempt_key(target)) is None or key not in attempted for target in fallback_model_group)
+
+
+def is_bad_request_without_fallback(exception: Exception, fallback_on_unsupported_params: bool) -> bool:
+    if fallback_on_unsupported_params or not isinstance(exception, litellm.BadRequestError):
+        return False
+    if isinstance(exception, litellm.UnsupportedParamsError):
+        return True
+    if isinstance(
+        exception,
+        (litellm.ContextWindowExceededError, litellm.ContentPolicyViolationError, UnresolvablePreviousResponseError),
+    ):
+        return False
+    return exception.status_code == 400 and bool(getattr(exception, "llm_provider", ""))
 
 
 def _check_stripped_model_group(model_group: str, fallback_key: str) -> bool:
@@ -504,7 +647,7 @@ def fallback_lookup_groups(kwargs: Mapping[str, object], model_group: str | None
 
 
 def _resolved_a_specific_chain(
-    fallbacks: list[Any],  # mutable-ok: mirrors get_fallback_model_group's contract
+    fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: mirrors the fallbacks config shape
     result: tuple[list[str] | None, int | None],  # mutable-ok: mirrors get_fallback_model_group's contract
 ) -> bool:
     resolved, generic_idx = result
@@ -514,7 +657,7 @@ def _resolved_a_specific_chain(
 
 
 def get_fallback_model_group_for_lookup_groups(
-    fallbacks: list[Any],  # mutable-ok: mirrors get_fallback_model_group's contract
+    fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: mirrors the fallbacks config shape
     lookup_groups: tuple[str, ...],
 ) -> tuple[list[str] | None, int | None]:  # mutable-ok: mirrors get_fallback_model_group's contract
     """
@@ -528,7 +671,10 @@ def get_fallback_model_group_for_lookup_groups(
     return next((result for result in results if result[0] is not None), (None, None))
 
 
-def get_fallback_model_group(fallbacks: list[Any], model_group: str) -> tuple[list[str] | None, int | None]:
+def get_fallback_model_group(
+    fallbacks: Sequence[Mapping[str, list[str]]],  # mutable-ok: mirrors the fallbacks config shape
+    model_group: str,
+) -> tuple[list[str] | None, int | None]:  # mutable-ok: mirrors get_fallback_model_group's contract
     """
     Returns:
     - fallback_model_group: List[str] of fallback model groups. example: ["gpt-4", "gpt-3.5-turbo"]
@@ -597,6 +743,8 @@ async def _is_fallback_target_authorized(
     fallback_entry: str | Mapping[str, object],
     original_model_group: str,
     kwargs: Mapping[str, object],
+    *,
+    attempted: AttemptedFallbackTargets,
 ) -> bool:
     access_check: Final = litellm_router.fallback_access_check
     target: Final = _get_fallback_target_model_group(fallback_entry)
@@ -613,6 +761,7 @@ async def _is_fallback_target_authorized(
         "Skipping fallback to model_group = %s: caller is not authorized to call it",
         mask_sensitive_structure(fallback_entry),
     )
+    attempted.record_skip(target, FallbackSkipReason.NOT_AUTHORIZED)
     return False
 
 
@@ -621,6 +770,8 @@ async def _is_fallback_target_within_budget(
     fallback_entry: str | Mapping[str, object],
     original_model_group: str,
     kwargs: Mapping[str, object],
+    *,
+    attempted: AttemptedFallbackTargets,
 ) -> bool:
     budget_check: Final = litellm_router.fallback_budget_check
     target: Final = _get_fallback_target_model_group(fallback_entry)
@@ -632,6 +783,7 @@ async def _is_fallback_target_within_budget(
         "Skipping fallback to model_group = %s: caller is over budget",
         mask_sensitive_structure(fallback_entry),
     )
+    attempted.record_skip(target, FallbackSkipReason.OVER_BUDGET)
     return False
 
 
@@ -720,13 +872,7 @@ async def run_async_fallback(
     same_model_group_only: Final = references_provider_scoped_resource(kwargs) or creates_provider_scoped_resource(
         kwargs
     )
-    # Read out of kwargs and narrowed here rather than declared as a parameter: every caller
-    # reaches this function by spreading a loosely-typed kwargs dict, so a declared parameter
-    # would carry an annotation that no call site can actually be checked against.
-    carried_targets: Final = kwargs.get("attempted_targets")
-    attempted: Final = (
-        carried_targets if isinstance(carried_targets, AttemptedFallbackTargets) else AttemptedFallbackTargets()
-    )
+    attempted: Final = attempted_fallback_targets_from(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # keep legacy kwargs untyped
     failed_model_group: Final = get_pre_routing_selection(kwargs) or original_model_group
     attempted.record(failed_model_group)
 
@@ -748,9 +894,13 @@ async def run_async_fallback(
                 original_model_group,
             )
             continue
-        if not await _is_fallback_target_authorized(litellm_router, mg, original_model_group, kwargs):
+        if not await _is_fallback_target_authorized(
+            litellm_router, mg, original_model_group, kwargs, attempted=attempted
+        ):
             continue
-        if not await _is_fallback_target_within_budget(litellm_router, mg, original_model_group, kwargs):
+        if not await _is_fallback_target_within_budget(
+            litellm_router, mg, original_model_group, kwargs, attempted=attempted
+        ):
             continue
         attempt_key = fallback_attempt_key(mg)
         if attempt_key is not None:
@@ -761,6 +911,9 @@ async def run_async_fallback(
                 )
                 continue
             attempted.record(attempt_key)
+        logging_obj = kwargs.get("litellm_logging_obj")
+        billing_logging_obj = logging_obj if isinstance(logging_obj, Logging) else None
+        failed_attempt_spend = _set_aside_failed_attempt_spend(billing_logging_obj)
         try:
             # LOGGING
             kwargs = litellm_router.log_retry(kwargs=kwargs, e=original_exception)
@@ -798,7 +951,10 @@ async def run_async_fallback(
                 original_exception=original_exception,
             )
             return response
+        except UnknownPreviousResponseError:
+            raise
         except Exception as e:
+            _restore_failed_attempt_spend(billing_logging_obj, failed_attempt_spend)
             error_from_fallbacks = e
             fallback_errors = fallback_errors + (get_fallback_error_info(e),)
             await log_failure_fallback_event(
@@ -806,13 +962,16 @@ async def run_async_fallback(
                 kwargs=kwargs,
                 original_exception=original_exception,
             )
-            logging_obj = kwargs.get("litellm_logging_obj")
-            if logging_obj is not None and logging_obj.model_call_details.get("has_logged_async_failure", False):
+            if (
+                billing_logging_obj is not None
+                and billing_logging_obj.model_call_details.get("has_logged_async_failure", False)
+                and not _router_counted_the_failed_attempt(litellm_router, billing_logging_obj)
+            ):
                 _trigger_cooldown_for_failed_deployment(
                     litellm_router=litellm_router,
                     kwargs=kwargs,
                     exception=e,
-                    model_call_details=logging_obj.model_call_details,
+                    model_call_details=billing_logging_obj.model_call_details,
                 )
     raise error_from_fallbacks
 

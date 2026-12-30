@@ -1,6 +1,7 @@
 import asyncio
+import base64
 import json
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,15 +12,35 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 import litellm
-from litellm.constants import REALTIME_SESSION_FAILURE_LOGGED_KEY, REALTIME_SESSION_SUCCESS_LOGGED_KEY
+from litellm.constants import (
+    BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY,
+    REALTIME_METERED_USAGE_KEY,
+    REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY,
+    REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_SUCCESS_LOGGED_KEY,
+)
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.realtime_streaming import (
     RealTimeStreaming,
     client_sent_openai_beta_realtime_header,
 )
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.realtime.transformation import BaseRealtimeConfig, RealtimeBackend
+from litellm.llms.elevenlabs.common_utils import ElevenLabsException
+from litellm.llms.elevenlabs.realtime.transformation import ElevenLabsRealtimeConfig
+from litellm.llms.gemini.realtime.transformation import GeminiRealtimeConfig
+from litellm.types.llms.elevenlabs import ElevenLabsRealtimeOptions
 from litellm.llms.xai.realtime.transformation import XAIRealtimeNormalizer
+from litellm.llms.xai.realtime.usage_meter import XAIRealtimeUsageMeter
 from litellm.types.guardrails import GuardrailEventHooks
+from litellm.types.llms.xai import RealtimeMeteredUsage
+from litellm.types.realtime import RealtimeResponseTransformInput, RealtimeResponseTypedDict
+from litellm.llms.base_llm.realtime.transcription_protocol import RealtimeTranscriptionProtocolError
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+
+def _mock_logging() -> MagicMock:
+    return MagicMock(dispatch_success_handlers=AsyncMock(), dispatch_failure_handlers=AsyncMock())
 
 
 def _make_transcript_event(text: str, item_id: str = "item_x") -> bytes:
@@ -36,7 +57,7 @@ def test_realtime_streaming_store_message():
     # Setup
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     # Test 1: Session created event (string input)
@@ -109,7 +130,7 @@ def test_make_disable_auto_response_message_produces_ga_shape():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     raw = streaming._make_disable_auto_response_message()
@@ -132,7 +153,7 @@ def test_make_disable_auto_response_message_produces_beta_shape_for_beta_clients
     websocket = MagicMock()
     websocket.scope = {"headers": [(b"openai-beta", b"realtime=v1")]}
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     raw = streaming._make_disable_auto_response_message()
@@ -154,7 +175,7 @@ async def test_backend_to_client_send_text_receives_str_not_bytes():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     logging_obj.dispatch_success_handlers = AsyncMock()
@@ -179,7 +200,7 @@ async def test_backend_to_client_skips_non_utf8_binary_frames():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -195,7 +216,7 @@ def _xai_streaming(client_ws=None, backend_ws=None, logging_obj=None):
     return RealTimeStreaming(
         client_ws or MagicMock(),
         backend_ws or MagicMock(),
-        logging_obj or MagicMock(),
+        logging_obj or _mock_logging(),
         event_normalizer=XAIRealtimeNormalizer(),
     )
 
@@ -414,7 +435,7 @@ async def test_backend_to_client_drops_ping_events():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = _xai_streaming(client_ws, backend_ws, logging_obj)
@@ -449,7 +470,7 @@ async def test_backend_to_client_normalizes_empty_response_usage():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = _xai_streaming(client_ws, backend_ws, logging_obj)
@@ -482,7 +503,7 @@ async def test_backend_to_client_beta_receives_normalized_events():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = _xai_streaming(client_ws, backend_ws, logging_obj)
@@ -517,7 +538,7 @@ async def test_backend_to_client_stores_normalized_events_for_logging():
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = _xai_streaming(client_ws, backend_ws, logging_obj)
@@ -527,6 +548,32 @@ async def test_backend_to_client_stores_normalized_events_for_logging():
     sent = json.loads(client_ws.send_text.call_args_list[0].args[0])
     assert sent["response"]["usage"]["total_tokens"] == 0
     assert streaming.messages[0]["response"]["usage"]["total_tokens"] == 0
+
+
+@pytest.mark.asyncio
+async def test_client_ack_messages_replays_the_opening_message_a_refused_bedrock_stream_left():
+    opening_message: Final = json.dumps(
+        {
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "What is 17 * 3?"}]},
+        }
+    )
+    next_message: Final = json.dumps({"type": "response.create"})
+    client_ws = MagicMock()
+    client_ws.scope = {"headers": [], BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY: opening_message}
+    client_ws.receive_text = AsyncMock(side_effect=[next_message, Exception("connection closed")])
+    backend_ws = MagicMock()
+    backend_ws.send = AsyncMock()
+    logging_obj: Final = _mock_logging()
+    logging_obj.pre_call = MagicMock()
+    streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
+
+    await streaming.client_ack_messages()
+
+    sent_types: Final = [json.loads(call.args[0])["type"] for call in backend_ws.send.call_args_list]
+    assert sent_types == ["conversation.item.create", "response.create"]
+    assert json.loads(backend_ws.send.call_args_list[0].args[0])["item"]["content"][0]["text"] == "What is 17 * 3?"
+    assert BEDROCK_REALTIME_PENDING_OPENING_MESSAGE_SCOPE_KEY not in client_ws.scope
 
 
 @pytest.mark.asyncio
@@ -551,7 +598,7 @@ async def test_client_ack_messages_keeps_beta_session_shape_for_beta_clients():
     )
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
 
@@ -588,7 +635,7 @@ async def test_client_ack_messages_keeps_beta_session_shape_for_beta_backend():
     )
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj, backend_uses_beta_protocol=True)
 
@@ -622,7 +669,7 @@ async def test_provider_config_path_translates_ga_events_for_beta_clients():
     client_ws.scope = {"headers": [(b"openai-beta", b"realtime=v1")]}
     client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     provider_config = MagicMock()
     provider_config.transform_realtime_response = MagicMock(
@@ -676,7 +723,7 @@ def test_collect_user_input_from_text_conversation_item():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     msg = json.dumps(
@@ -701,7 +748,7 @@ def test_collect_user_input_from_session_update_instructions():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     msg = json.dumps(
@@ -724,7 +771,7 @@ def test_collect_user_input_from_transcription_event():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     event_obj = {
@@ -745,7 +792,7 @@ def test_collect_user_input_ignores_irrelevant_events():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     # input_audio_buffer.append should not be collected
@@ -765,7 +812,7 @@ def test_collect_user_input_empty_transcript_not_collected():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     event_obj = {
@@ -778,13 +825,67 @@ def test_collect_user_input_empty_transcript_not_collected():
 
 
 @pytest.mark.asyncio
+async def test_usage_meter_snapshot_stored_in_model_call_details():
+    """xAI metered usage from raw client/backend frames reaches the spend log."""
+    client_ws = MagicMock()
+    client_ws.send_text = AsyncMock()
+    backend_ws = MagicMock()
+    backend_ws.send = AsyncMock()
+    backend_ws.recv = AsyncMock(
+        side_effect=[
+            json.dumps(
+                {"type": "session.created", "session": {"turn_detection": {"type": None}}}
+            ).encode(),
+            json.dumps(
+                {"type": "response.output_audio.delta", "delta": base64.b64encode(b"x" * 24000).decode()}
+            ).encode(),
+            ConnectionClosed(None, None),
+        ]
+    )
+    logging_obj: Final = _mock_logging()
+    logging_obj.model_call_details = {}
+    logging_obj.async_success_handler = AsyncMock()
+    logging_obj.success_handler = MagicMock()
+    logging_obj.dispatch_success_handlers = AsyncMock()
+    streaming = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging_obj,
+        event_normalizer=XAIRealtimeNormalizer(),
+        usage_meter=XAIRealtimeUsageMeter(),
+    )
+
+    await streaming._send_to_backend(json.dumps({"type": "session.update", "session": {"turn_detection": None}}))
+    await streaming._send_to_backend(
+        json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(b"y" * 48000).decode()})
+    )
+    await streaming._send_to_backend(
+        json.dumps(
+            {
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            }
+        )
+    )
+    await streaming.backend_to_client_send_messages()
+    await streaming.log_messages()
+
+    metered = logging_obj.model_call_details[REALTIME_METERED_USAGE_KEY]
+    assert isinstance(metered, RealtimeMeteredUsage)
+    assert metered.push_to_talk is True
+    assert metered.audio_seconds_sent == 1.0
+    assert metered.audio_seconds_received == 0.5
+    assert metered.text_messages == 1
+
+
+@pytest.mark.asyncio
 async def test_log_messages_sets_input_messages_on_logging_obj():
     """
     Test that log_messages() sets input_messages on the logging object's model_call_details.
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.model_call_details = {"messages": "default-message-value"}
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -830,7 +931,7 @@ async def test_transcription_captured_in_backend_to_client():
     )
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.model_call_details = {"messages": "default-message-value"}
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -876,7 +977,7 @@ async def test_transcription_session_captures_usage_and_skips_response_create():
     backend_ws.recv = AsyncMock(side_effect=[session_created, completed, ConnectionClosed(None, None)])
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.model_call_details = {}
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -903,37 +1004,75 @@ async def test_transcription_session_captures_usage_and_skips_response_create():
     )
 
 
-@pytest.mark.asyncio
-async def test_non_transcription_completed_event_still_triggers_response_create():
-    """
-    Regression guard: a normal (non-transcription) session with no guardrails must
-    keep triggering response.create on a completed transcription event.
-    """
-    client_ws = MagicMock()
-    client_ws.send_text = AsyncMock()
+class _PassthroughRealtimeConfig(BaseRealtimeConfig):
+    def validate_environment(self, headers: dict, model: str, api_key: str | None = None) -> dict:
+        return headers
 
-    completed = json.dumps(
-        {
-            "type": "conversation.item.input_audio_transcription.completed",
-            "transcript": "hi",
-            "item_id": "item_1",
+    def get_complete_url(self, api_base: str | None, model: str, api_key: str | None = None) -> str:
+        return api_base or ""
+
+    def transform_realtime_request(
+        self, message: str, model: str, session_configuration_request: str | None = None
+    ) -> Sequence[str | bytes]:
+        return (message,)
+
+    def transform_realtime_response(
+        self,
+        message: str | bytes,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+    ) -> RealtimeResponseTypedDict:
+        return {
+            "response": [json.loads(message)],
+            "current_output_item_id": realtime_response_transform_input["current_output_item_id"],
+            "current_response_id": realtime_response_transform_input["current_response_id"],
+            "current_delta_chunks": realtime_response_transform_input["current_delta_chunks"],
+            "current_conversation_id": realtime_response_transform_input["current_conversation_id"],
+            "current_item_chunks": realtime_response_transform_input["current_item_chunks"],
+            "current_delta_type": realtime_response_transform_input["current_delta_type"],
+            "session_configuration_request": realtime_response_transform_input["session_configuration_request"],
         }
-    ).encode()
 
-    backend_ws = MagicMock()
-    backend_ws.recv = AsyncMock(side_effect=[completed, ConnectionClosed(None, None)])
-    backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
-    logging_obj.async_success_handler = AsyncMock()
-    logging_obj.success_handler = MagicMock()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_provider_config", [False, True], ids=["raw", "provider_config"])
+@pytest.mark.parametrize(
+    "event_hook,expected_response_creates",
+    [
+        (None, 0),
+        (GuardrailEventHooks.pre_call, 0),
+        (GuardrailEventHooks.post_call, 0),
+        (GuardrailEventHooks.realtime_input_transcription, 1),
+    ],
+    ids=["no_guardrail", "pre_call", "post_call", "realtime_input_transcription"],
+)
+async def test_transcript_triggers_response_create_only_when_a_transcript_guardrail_owns_the_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    through_provider_config: bool,
+    event_hook: GuardrailEventHooks | None,
+    expected_response_creates: int,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_transcription_guardrail(event_hook)] if event_hook else [])
+    completed: Final = _make_transcript_event("what are the opening hours tomorrow")
+    backend_ws: Final = MagicMock(
+        recv=AsyncMock(side_effect=[completed, ConnectionClosed(None, None)]),
+        send=AsyncMock(),
+    )
+    client_ws: Final = MagicMock(send_text=AsyncMock())
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=_PassthroughRealtimeConfig() if through_provider_config else None,
+    )
 
-    streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
     await streaming.backend_to_client_send_messages()
 
-    assert streaming._is_transcription_session is False
-    sent_to_backend = [json.loads(c.args[0]) for c in backend_ws.send.call_args_list if c.args]
-    assert any(e.get("type") == "response.create" for e in sent_to_backend)
+    assert [json.loads(call.args[0]) for call in backend_ws.send.await_args_list] == [
+        {"type": "response.create"}
+    ] * expected_response_creates
+    assert [json.loads(call.args[0]) for call in client_ws.send_text.await_args_list] == [json.loads(completed)]
 
 
 def test_client_session_update_does_not_mark_transcription_session():
@@ -1115,7 +1254,7 @@ def test_capture_transcription_usage_deduplicates_when_already_stored():
 async def test_client_ack_caches_setup_to_prevent_duplicate_session_update_setup():
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
 
     # Two session.update messages arrive before setupComplete round-trip.
@@ -1162,7 +1301,7 @@ async def test_failed_content_send_does_not_block_later_setup():
     even though the backend never received any content."""
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     provider_config = MagicMock()
     provider_config.transform_realtime_request = MagicMock(side_effect=lambda m, *a, **k: [m])
@@ -1200,7 +1339,7 @@ def test_collect_session_tools_from_session_update():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
 
     msg = json.dumps(
@@ -1237,7 +1376,7 @@ def test_collect_tool_calls_from_response_done():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
     streaming.logged_real_time_event_types = "*"
 
@@ -1272,7 +1411,7 @@ def test_tool_calls_not_collected_from_non_function_call_output():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(websocket, backend_ws, logging_obj)
     streaming.logged_real_time_event_types = "*"
 
@@ -1303,7 +1442,7 @@ async def test_log_messages_includes_tools_in_model_call_details():
     """
     websocket = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.model_call_details = {"messages": "default-message-value"}
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -1373,7 +1512,7 @@ async def test_realtime_guardrail_blocks_prompt_injection(monkeypatch: pytest.Mo
     )
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1449,7 +1588,7 @@ async def test_realtime_guardrail_allows_clean_transcript(monkeypatch: pytest.Mo
     )
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1499,7 +1638,7 @@ async def test_realtime_text_input_guardrail_blocks_and_returns_error(monkeypatc
     backend_ws.send = AsyncMock()
     backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
 
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1592,7 +1731,7 @@ async def test_realtime_function_call_output_guardrail_blocks_and_returns_error(
     backend_ws.send = AsyncMock()
     backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
 
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1670,7 +1809,7 @@ async def test_realtime_function_call_output_guardrail_allows_clean_output(monke
     backend_ws.send = AsyncMock()
     backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.pre_call = MagicMock()
 
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1729,7 +1868,7 @@ async def test_realtime_text_input_guardrail_uses_pre_call_mode(monkeypatch: pyt
 
     client_ws = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
 
     assert streaming._has_realtime_guardrails() is True, (
@@ -1773,7 +1912,7 @@ async def test_realtime_session_created_injects_session_update_for_audio_guardra
     backend_ws.recv = AsyncMock(side_effect=[session_created_event, ConnectionClosed(None, None)])
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
 
@@ -1829,7 +1968,7 @@ async def test_realtime_session_created_does_not_inject_session_update_for_pre_c
     backend_ws.recv = AsyncMock(side_effect=[session_created_event, ConnectionClosed(None, None)])
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
 
@@ -1871,7 +2010,7 @@ async def test_pre_call_and_post_call_guardrails_do_not_disable_server_vad(monke
 
     client_ws = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(
         client_ws,
         backend_ws,
@@ -1926,7 +2065,7 @@ async def test_end_session_after_n_fails_closes_connection(monkeypatch: pytest.M
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1971,7 +2110,7 @@ async def test_on_violation_end_session_closes_on_first_fail(monkeypatch: pytest
     backend_ws.send = AsyncMock()
     backend_ws.close = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -1991,6 +2130,7 @@ async def test_provider_path_suppresses_duplicate_session_created_after_syntheti
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -2010,7 +2150,7 @@ async def test_provider_path_suppresses_duplicate_session_created_after_syntheti
         }
     )
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2043,6 +2183,7 @@ async def test_duplicate_session_created_still_triggers_guardrail_turn_detection
     backend_ws.send = AsyncMock()
 
     provider_config = MagicMock()
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response = MagicMock(
         return_value={
             "response": [
@@ -2062,7 +2203,7 @@ async def test_duplicate_session_created_still_triggers_guardrail_turn_detection
         }
     )
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2098,7 +2239,7 @@ async def test_guardrail_update_respects_idempotency_flag():
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2147,7 +2288,7 @@ async def test_guardrail_turn_detection_injected_into_first_session_update_defer
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2213,7 +2354,7 @@ async def test_guardrail_turn_detection_injection_tolerates_non_dict_value(
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2276,7 +2417,7 @@ async def test_subsequent_session_update_cannot_reenable_vad_when_guardrails_act
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_1"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2330,7 +2471,7 @@ async def test_follow_up_setup_updates_cached_session_configuration_request():
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
 
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
 
@@ -2379,7 +2520,7 @@ async def test_deferred_setup_buffers_audio_until_backend_setup_complete(monkeyp
     client_ws.receive_text = AsyncMock(side_effect=[audio_msg, ConnectionClosed(None, None)])
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     config = GeminiRealtimeConfig()
     streaming = RealTimeStreaming(
@@ -2413,7 +2554,7 @@ async def test_deferred_setup_sends_session_update_before_buffered_audio(monkeyp
     client_ws.receive_text = AsyncMock(side_effect=[audio_msg, session_update, ConnectionClosed(None, None)])
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     config = GeminiRealtimeConfig()
 
     streaming = RealTimeStreaming(
@@ -2434,6 +2575,29 @@ async def test_deferred_setup_sends_session_update_before_buffered_audio(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_deferred_transcription_update_configures_backend_after_early_audio():
+    client_ws: Final = MagicMock()
+    audio: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAAA"})
+    update: Final = json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}})
+    client_ws.receive_text = AsyncMock(side_effect=[audio, update, ConnectionClosed(None, None)])
+    backend_ws: Final = MagicMock(spec=RealtimeBackend)
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _mock_logging(),
+        provider_config=ElevenLabsRealtimeConfig(),
+        model="scribe_v2_realtime",
+    )
+
+    await streaming.client_ack_messages()
+
+    sent: Final = [json.loads(call.args[0]) for call in backend_ws.send.await_args_list]
+    assert len(sent) == 1
+    assert sent[0]["kind"] == "configure"
+
+
+@pytest.mark.asyncio
 async def test_deferred_setup_flush_buffers_audio_received_during_flush():
     import asyncio
 
@@ -2442,7 +2606,7 @@ async def test_deferred_setup_flush_buffers_audio_received_during_flush():
     new_audio_msg = json.dumps({"type": "input_audio_buffer.append", "audio": "new-audio"})
     client_ws.receive_text = AsyncMock(side_effect=[new_audio_msg, ConnectionClosed(None, None)])
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     provider_config = MagicMock()
     provider_config.requires_session_configuration = MagicMock(return_value=False)
@@ -2505,7 +2669,7 @@ async def test_deferred_setup_flush_buffers_audio_received_during_flush():
 async def test_deferred_setup_flush_retains_unsent_messages_after_send_failure():
     client_ws = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
     buffered_messages = [
         json.dumps({"type": "input_audio_buffer.append", "audio": "AA=="}),
@@ -2547,7 +2711,7 @@ async def test_deferred_setup_flushes_audio_on_backend_session_created(monkeypat
             ConnectionClosed(None, None),
         ]
     )
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.litellm_trace_id = "trace_defer"
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
@@ -2586,7 +2750,7 @@ async def test_deferred_setup_caps_non_audio_buffered_messages(monkeypatch):
     )
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     streaming = RealTimeStreaming(
         client_ws,
@@ -2615,9 +2779,10 @@ async def test_deferred_setup_caps_non_audio_buffered_bytes(monkeypatch):
 
     client_ws = MagicMock()
     client_ws.receive_text = AsyncMock(side_effect=[audio_msg, big_non_audio, ConnectionClosed(None, None)])
+    client_ws.send_text = AsyncMock()
     backend_ws = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     streaming = RealTimeStreaming(
         client_ws,
@@ -2649,7 +2814,7 @@ def _ga_client_ws():
 
 def _streaming_with(client_ws):
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     return RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2711,7 +2876,7 @@ async def test_beta_client_receives_translated_audio_delta():
     frame = json.dumps({"type": "response.output_audio.delta", "delta": "QUJD", "event_id": "e1"})
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[frame.encode(), ConnectionClosed(None, None)])
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2730,7 +2895,7 @@ async def test_ga_client_receives_raw_passthrough():
     frame = json.dumps({"type": "response.output_audio.delta", "delta": "QUJD", "event_id": "e1"})
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[frame.encode(), ConnectionClosed(None, None)])
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2750,7 +2915,7 @@ async def test_beta_client_non_translated_event_forwarded_raw():
     frame = json.dumps({"type": "error", "error": {"message": "boom"}})
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[frame.encode(), ConnectionClosed(None, None)])
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2767,7 +2932,7 @@ async def test_beta_client_drops_conversation_item_done():
     frame = json.dumps({"type": "conversation.item.done", "item": {"id": "i1"}})
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[frame.encode(), ConnectionClosed(None, None)])
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2793,7 +2958,7 @@ async def test_audio_delta_frame_parsed_at_most_once():
     frame = json.dumps({"type": "response.output_audio.delta", "delta": "QUJD", "event_id": "e1"})
     backend_ws = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[frame.encode(), ConnectionClosed(None, None)])
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
@@ -2829,7 +2994,7 @@ def test_collapse_buffered_audio_messages_applies_clear_semantics():
 async def test_deferred_setup_clear_drops_buffered_appends_on_flush():
     client_ws = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
 
     old_audio = json.dumps({"type": "input_audio_buffer.append", "audio": "old"})
@@ -2851,7 +3016,7 @@ async def test_deferred_setup_clear_drops_buffered_appends_on_flush():
 async def test_deferred_setup_clear_drops_appends_when_buffered():
     client_ws = MagicMock()
     backend_ws = MagicMock()
-    logging_obj = MagicMock()
+    logging_obj: Final = _mock_logging()
     streaming = RealTimeStreaming(client_ws, backend_ws, logging_obj)
 
     old_audio = json.dumps({"type": "input_audio_buffer.append", "audio": "old"})
@@ -2865,10 +3030,10 @@ async def test_deferred_setup_clear_drops_appends_when_buffered():
     assert streaming._pending_messages_until_setup == [new_audio]
 
 
-def _transcription_guardrail():
-    """A minimal real CustomGuardrail registered for the realtime transcript hook."""
-    from litellm.integrations.custom_guardrail import CustomGuardrail
-    from litellm.types.guardrails import GuardrailEventHooks
+def _transcription_guardrail(
+    event_hook: GuardrailEventHooks = GuardrailEventHooks.realtime_input_transcription,
+) -> CustomGuardrail:
+    """A minimal real CustomGuardrail registered for one realtime event hook."""
 
     class _TranscriptionGuardrail(CustomGuardrail):
         async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
@@ -2876,7 +3041,7 @@ def _transcription_guardrail():
 
     return _TranscriptionGuardrail(
         guardrail_name="test_transcription_guard",
-        event_hook=GuardrailEventHooks.realtime_input_transcription,
+        event_hook=event_hook,
         default_on=True,
     )
 
@@ -2962,7 +3127,7 @@ async def test_provider_config_path_captures_transcription_usage():
     client_ws.send_text = AsyncMock()
     backend_ws: Final = MagicMock()
     backend_ws.send = AsyncMock()
-    logging_obj: Final = MagicMock()
+    logging_obj: Final = _mock_logging()
 
     usage: Final[RealtimeInputAudioTranscriptionUsage] = {
         "type": "tokens",
@@ -3025,7 +3190,7 @@ async def test_session_close_flushes_unbilled_transcription_usage():
     client_ws.send_text = AsyncMock()
     backend_ws: Final = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[b'{"serverContent": {}}', ConnectionClosed(None, None)])
-    logging_obj: Final = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     logging_obj.dispatch_success_handlers = AsyncMock()
@@ -3056,6 +3221,8 @@ async def test_session_close_flushes_unbilled_transcription_usage():
     provider_config: Final = MagicMock()
     provider_config.transform_realtime_response = MagicMock(return_value=transcript_frame)
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=usage)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
+    provider_config.session_refusal = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
         client_ws,
@@ -3101,13 +3268,14 @@ async def test_session_close_flush_noop_without_unbilled_usage():
     client_ws.send_text = AsyncMock()
     backend_ws: Final = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=ConnectionClosed(None, None))
-    logging_obj: Final = MagicMock()
+    logging_obj: Final = _mock_logging()
     logging_obj.async_success_handler = AsyncMock()
     logging_obj.success_handler = MagicMock()
     logging_obj.dispatch_success_handlers = AsyncMock()
 
     provider_config: Final = MagicMock()
     provider_config.unbilled_usage_on_session_close = MagicMock(return_value=None)
+    provider_config.unbilled_response_on_session_close = MagicMock(return_value=None)
 
     streaming: Final = RealTimeStreaming(
         client_ws,
@@ -3142,6 +3310,7 @@ class _InlineLoggingWorker:
 
 class _RecordingLogging:
     def __init__(self) -> None:
+        self.litellm_trace_id: str = "trace_recording"
         self.model_call_details: dict[str, object] = {}
         self.logged_sessions: tuple[tuple[dict, ...], ...] = ()
         self.logged_failures: tuple[Exception, ...] = ()
@@ -3189,10 +3358,14 @@ def _backend_ws_closing_with(*frames: bytes | Exception) -> MagicMock:
     return backend_ws
 
 
-def _relay_session(client_ws: MagicMock, backend_ws: MagicMock) -> _RelaySession:
+def _relay_session(
+    client_ws: MagicMock, backend_ws: MagicMock, provider_config: BaseRealtimeConfig | None = None
+) -> _RelaySession:
     logging: Final = _RecordingLogging()
     worker: Final = _InlineLoggingWorker()
-    streaming: Final = RealTimeStreaming(client_ws, backend_ws, logging, model="gpt-realtime", logging_worker=worker)
+    streaming: Final = RealTimeStreaming(
+        client_ws, backend_ws, logging, provider_config=provider_config, model="gpt-realtime", logging_worker=worker
+    )
     return _RelaySession(streaming=streaming, logging=logging, worker=worker)
 
 
@@ -3254,6 +3427,57 @@ async def test_bidirectional_forward_maps_abnormal_upstream_close_to_internal_er
     assert client_ws.close.await_args.kwargs["code"] == 1011
 
 
+class _TranscriptionConfigRejectingSessionUpdates(_PassthroughRealtimeConfig):
+    def __init__(self, *, defers_setup: bool) -> None:
+        self._defers_setup: Final = defers_setup
+
+    def requires_session_configuration(self) -> bool:
+        return not self._defers_setup
+
+    def transform_realtime_request(
+        self, message: str, model: str, session_configuration_request: str | None = None
+    ) -> Sequence[str | bytes]:
+        if json.loads(message).get("type") == "session.update":
+            raise RealtimeTranscriptionProtocolError("requires pcm16 input audio")
+        return (message,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defers_setup,client_frames_read,audio_reaches_backend",
+    ((True, 1, False), (False, 3, True)),
+    ids=["deferred_setup_session_ends", "eager_setup_session_continues"],
+)
+async def test_a_rejected_transcription_session_update_sends_an_error_and_ends_only_a_deferred_setup_session(
+    defers_setup: bool, client_frames_read: int, audio_reaches_backend: bool
+):
+    append: Final = json.dumps({"type": "input_audio_buffer.append", "audio": "AAE="})
+    client_ws: Final = MagicMock()
+    client_ws.headers = {}
+    client_ws.receive_text = AsyncMock(
+        side_effect=[json.dumps({"type": "session.update", "session": {"type": "transcription"}}), append, RuntimeError]
+    )
+    client_ws.send_text = AsyncMock()
+    backend_ws: Final = MagicMock()
+    backend_ws.send = AsyncMock()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        _RecordingLogging(),
+        provider_config=_TranscriptionConfigRejectingSessionUpdates(defers_setup=defers_setup),
+        model="chirp_3",
+        logging_worker=_InlineLoggingWorker(),
+    )
+
+    await asyncio.wait_for(streaming.client_ack_messages(), timeout=2)
+
+    assert _error_events_sent_to(client_ws) == [
+        {"type": "error", "error": {"type": "invalid_request_error", "message": "requires pcm16 input audio"}}
+    ]
+    assert client_ws.receive_text.await_count == client_frames_read
+    assert (append in [call.args[0] for call in backend_ws.send.await_args_list]) is audio_reaches_backend
+
+
 @pytest.mark.asyncio
 async def test_bidirectional_forward_relays_normal_upstream_close_without_error_event():
     client_ws: Final = _client_ws_that_never_sends()
@@ -3266,6 +3490,55 @@ async def test_bidirectional_forward_relays_normal_upstream_close_without_error_
     assert client_ws.close.await_args.kwargs["code"] == 1000
 
 
+_GEMINI_TURN_LEFT_IN_PROGRESS: Final = (
+    {
+        "serverContent": {
+            "outputTranscription": {"text": "Let me think."},
+            "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm", "data": "QUJD"}}]},
+        }
+    },
+    {"serverContent": {"generationComplete": True}},
+    {
+        "serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"},
+        "usageMetadata": {
+            "promptTokenCount": 143,
+            "responseTokenCount": 53,
+            "totalTokenCount": 503,
+            "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 75}],
+            "responseTokensDetails": [{"modality": "AUDIO", "tokenCount": 53}],
+            "thoughtsTokenCount": 391,
+        },
+    },
+)
+
+
+@pytest.mark.asyncio
+async def test_gemini_session_closed_mid_interaction_logs_the_in_progress_turn_usage_once() -> None:
+    client_ws: Final = _client_ws_that_never_sends()
+    backend_ws: Final = _backend_ws_closing_with(
+        *(json.dumps(frame).encode() for frame in _GEMINI_TURN_LEFT_IN_PROGRESS), ConnectionClosed(None, None)
+    )
+    logging: Final = _RecordingLogging()
+    worker: Final = _InlineLoggingWorker()
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        backend_ws,
+        logging,
+        provider_config=GeminiRealtimeConfig(),
+        model="gemini-2.5-flash-native-audio",
+        logging_worker=worker,
+    )
+
+    await streaming.backend_to_client_send_messages()
+    await worker.drain()
+
+    sent_types: Final = [json.loads(call.args[0])["type"] for call in client_ws.send_text.await_args_list]
+    assert (sent_types.count("response.created"), sent_types.count("response.done")) == (1, 0)
+    (logged_session,) = logging.logged_sessions
+    logged_done: Final = [message for message in logged_session if message.get("type") == "response.done"]
+    assert [done["response"]["usage"]["input_tokens"] for done in logged_done] == [143]
+
+
 @pytest.mark.asyncio
 async def test_upstream_refusal_before_any_frame_logs_a_failure_not_a_success():
     upstream_close: Final = ConnectionClosed(Close(1008, _UPSTREAM_REFUSAL), None)
@@ -3275,6 +3548,54 @@ async def test_upstream_refusal_before_any_frame_logs_a_failure_not_a_success():
 
     assert session.logging.logged_failures == (upstream_close,)
     assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_error_before_session_started_logs_a_failure_and_no_success():
+    provider_config: Final = ElevenLabsRealtimeConfig()
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "auth_error", "error": "Invalid API key"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    (failure,) = session.logging.logged_failures
+    assert isinstance(failure, ElevenLabsException)
+    assert (failure.status_code, failure.message) == (401, "ElevenLabs realtime transcription failed: auth_error")
+    assert session.logging.logged_sessions == ()
+
+
+@pytest.mark.asyncio
+async def test_an_elevenlabs_keyterm_session_records_its_priced_addon_for_cost_tracking():
+    provider_config: Final = ElevenLabsRealtimeConfig(options=ElevenLabsRealtimeOptions(keyterms=("LiteLLM",)))
+    provider_config.transform_realtime_request(
+        json.dumps({"type": "transcription_session.update", "session": {"type": "transcription"}}),
+        "scribe_v2_realtime",
+    )
+    session: Final = _relay_session(
+        _client_ws_that_never_sends(),
+        _backend_ws_closing_with(
+            json.dumps({"message_type": "session_started", "session_id": "el_sess_1"}).encode(),
+            ConnectionClosed(Close(1000, ""), None),
+        ),
+        provider_config,
+    )
+
+    await session.run()
+
+    addons: Final = session.logging.model_call_details[REALTIME_TRANSCRIPTION_ADDON_MODELS_KEY]
+    assert len(session.logging.logged_sessions) == 1
+    assert isinstance(addons, tuple) and len(addons) == 1
+    assert (litellm.get_model_info(addons[0])["input_cost_per_second"] or 0) > 0
 
 
 @pytest.mark.asyncio
@@ -3468,6 +3789,44 @@ async def test_transformed_transcription_completion_never_sends_response_create(
 
 
 @pytest.mark.asyncio
+async def test_a_client_disconnect_before_the_completed_event_still_logs_its_usage():
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = [
+        {"type": "conversation.item.input_audio_transcription.delta", "item_id": "turn_1", "delta": "Hello"},
+        {"type": "input_audio_buffer.speech_stopped", "item_id": "turn_1"},
+        {"type": "conversation.item.input_audio_transcription.completed", "item_id": "turn_1", "transcript": "Hello.", "usage": usage},
+    ]
+    provider_config: Final = MagicMock()
+    provider_config.requires_session_configuration.return_value = True
+    provider_config.transform_realtime_response.return_value = {
+        "response": batch,
+        "current_output_item_id": None,
+        "current_response_id": None,
+        "current_delta_chunks": None,
+        "current_conversation_id": None,
+        "current_item_chunks": None,
+        "current_delta_type": None,
+        "session_configuration_request": None,
+    }
+    client_ws: Final = MagicMock()
+    client_ws.send_text = AsyncMock(side_effect=asyncio.CancelledError)
+    streaming: Final = RealTimeStreaming(
+        client_ws,
+        MagicMock(),
+        MagicMock(),
+        provider_config=provider_config,
+        model="scribe_v2_realtime",
+        force_transcription_model="scribe_v2_realtime",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await streaming._handle_provider_config_message("{}")
+
+    logged: Final = [dict(message) for message in streaming.messages]
+    assert {"type": "conversation.item.input_audio_transcription.completed", "usage": usage} in logged
+
+
+@pytest.mark.asyncio
 async def test_transcription_session_still_runs_transcription_guardrail(monkeypatch: pytest.MonkeyPatch):
     class BlockingGuardrail(CustomGuardrail):
         async def apply_guardrail(self, inputs, request_data, input_type, logging_obj=None):
@@ -3627,6 +3986,7 @@ async def test_transcription_guardrail_sends_no_session_update_after_transcripti
     provider_config: Final = MagicMock() if uses_provider_config else None
     if provider_config is not None:
         provider_config.requires_session_configuration.return_value = True
+        provider_config.unbilled_response_on_session_close.return_value = None
         provider_config.transform_realtime_response.return_value = {
             "response": session_created,
             "current_output_item_id": None,
@@ -3645,7 +4005,7 @@ async def test_transcription_guardrail_sends_no_session_update_after_transcripti
     streaming: Final = RealTimeStreaming(
         client_ws,
         backend_ws,
-        MagicMock(),
+        _mock_logging(),
         provider_config=provider_config,
         model="gpt-4o-transcribe",
         force_transcription_model="gpt-4o-transcribe",
@@ -3666,6 +4026,7 @@ async def test_provider_transcription_session_created_flags_session_without_inte
     session_created: Final = {"type": "session.created", "session": {"id": "sess_1", "type": "transcription"}}
     provider_config: Final = MagicMock()
     provider_config.requires_session_configuration.return_value = False
+    provider_config.unbilled_response_on_session_close.return_value = None
     provider_config.transform_realtime_response.return_value = {
         "response": session_created,
         "current_output_item_id": None,
@@ -3680,7 +4041,9 @@ async def test_provider_transcription_session_created_flags_session_without_inte
     backend_ws: Final = MagicMock()
     backend_ws.recv = AsyncMock(side_effect=[json.dumps(session_created).encode(), ConnectionClosed(None, None)])
     backend_ws.send = AsyncMock()
-    streaming: Final = RealTimeStreaming(client_ws, backend_ws, MagicMock(), provider_config=provider_config, model="m")
+    streaming: Final = RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=provider_config, model="m"
+    )
 
     await streaming.backend_to_client_send_messages()
 
@@ -3742,6 +4105,7 @@ def _passthrough_transcription_config() -> MagicMock:
     provider_config.requires_session_configuration.return_value = False
     provider_config.transform_realtime_response.side_effect = transform_response
     provider_config.transform_realtime_request.side_effect = transform_request
+    provider_config.unbilled_response_on_session_close.return_value = None
     return provider_config
 
 
@@ -3799,7 +4163,7 @@ async def test_transcription_session_guardrail_block_only_reports_violation(
     streaming: Final = RealTimeStreaming(
         client_ws,
         backend_ws,
-        MagicMock(),
+        _mock_logging(),
         provider_config=_passthrough_transcription_config() if uses_provider_config else None,
         model="gpt-4o-transcribe",
         force_transcription_model="gpt-4o-transcribe",
@@ -3819,3 +4183,61 @@ async def test_transcription_session_guardrail_block_only_reports_violation(
     sent_to_backend: Final = [call.args[0] for call in backend_ws.send.await_args_list]
     assert sent_to_backend == [], sent_to_backend
     assert backend_ws.close.await_count == (1 if expect_session_closed else 0)
+
+
+def _transcription_completed(usage: Mapping[str, object]) -> str:
+    return json.dumps(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "item_1",
+            "content_index": 0,
+            "transcript": "hello",
+            "usage": dict(usage),
+        }
+    )
+
+
+class _BatchRealtimeConfig(_PassthroughRealtimeConfig):
+    def transform_realtime_response(
+        self,
+        message: str | bytes,
+        model: str,
+        logging_obj: LiteLLMLoggingObj,
+        realtime_response_transform_input: RealtimeResponseTransformInput,
+    ) -> RealtimeResponseTypedDict:
+        passthrough: Final = super().transform_realtime_response(
+            message, model, logging_obj, realtime_response_transform_input
+        )
+        return {**passthrough, "response": json.loads(message)}
+
+
+def _billed_transcriptions(streaming: RealTimeStreaming) -> tuple[object, ...]:
+    return tuple(
+        message
+        for message in streaming.messages
+        if isinstance(message, dict)
+        and message.get("type") == "conversation.item.input_audio_transcription.completed"
+        and "usage" in message
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_drops_mid_batch_still_has_the_batch_transcription_billed() -> None:
+    usage: Final = {"type": "duration", "seconds": 90.0}
+    batch: Final = json.dumps(
+        [
+            {"type": "input_audio_buffer.speech_stopped", "item_id": "item_1", "audio_end_ms": 0},
+            json.loads(_transcription_completed(usage)),
+        ]
+    )
+    client_ws: Final = _ga_client_ws()
+    client_ws.send_text = AsyncMock(side_effect=RuntimeError("client went away"))
+    backend_ws: Final = MagicMock(send=AsyncMock(), close=AsyncMock())
+    backend_ws.recv = AsyncMock(side_effect=[batch, ConnectionClosed(None, None)])
+    streaming: Final = RealTimeStreaming(
+        client_ws, backend_ws, _mock_logging(), provider_config=_BatchRealtimeConfig(), model="scribe_v2_realtime"
+    )
+
+    await streaming.backend_to_client_send_messages()
+
+    assert [message["usage"] for message in _billed_transcriptions(streaming)] == [usage]

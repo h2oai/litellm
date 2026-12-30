@@ -3,23 +3,40 @@ Calling + translation logic for anthropic's `/v1/messages` endpoint
 """
 
 import copy
+import io
 import json
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Awaitable, Callable, Mapping
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Union, cast
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
+from litellm._logging import verbose_logger
 from litellm.anthropic_beta_headers_manager import (
     update_request_with_filtered_beta,
 )
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import with_provider_reply
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.json_fragment_accumulator import JSONFragmentAccumulator
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import is_str_keyed_dict
+from litellm.llms.base_llm.base_utils import (
+    RESPONSE_FORMAT_ENVELOPE_NAME_KEYS,
+    ResponseFormatSchema,
+    answer_json_text,
+    decoded_answer_object,
+    names_a_response_format_property,
+    partial_response_format_answer,
+    response_format_envelope_contents,
+    split_response_format_answer,
+)
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
@@ -56,17 +73,155 @@ from litellm.types.utils import (
 )
 
 from ...base import BaseLLM
-from ..common_utils import AnthropicError, process_anthropic_headers
-from .transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY, AnthropicConfig
+from ..common_utils import (
+    AnthropicError,
+    is_anthropic_tool_use_id_pattern_error,
+    messages_with_renamed_tool_use_ids,
+    process_anthropic_headers,
+    refusal_provider_specific_fields,
+)
+from .transformation import (
+    ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY,
+    AnthropicConfig,
+    JsonModeRequest,
+    with_extra_body_fields,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.llms.base_llm.chat.transformation import BaseConfig
 
+_THINKING_BLOCK_TYPES: Final = frozenset({"thinking", "redacted_thinking"})
+_STR_KEYED_MAPPING: Final = TypeAdapter(Mapping[str, object])
 
-def _loads_stream_chunk(payload: str) -> dict[str, object]:
-    return json.loads(payload)
+
+def _loads_stream_chunk(payload: str) -> dict[str, object] | None:
+    if not payload.lstrip().startswith("{"):
+        verbose_logger.debug("Skipping an Anthropic stream data line that is not a JSON object: %.100s", payload)
+        return None
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(payload))
+    except json.JSONDecodeError:
+        raise
+    except (ValueError, RecursionError):
+        verbose_logger.debug("Skipping an Anthropic stream data line that cannot be decoded: %.100s", payload)
+        return None
+    return decoded if is_str_keyed_dict(decoded) else None
+
+
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+_EnvelopeVerdict = Literal["undecided", "pass_through", "hold"]
+_FIRST_OBJECT_KEY: Final = re.compile(r'^\s*\{\s*"((?:[^"\\]|\\.)*)"\s*:')
+_OBJECT_KEY_PREFIX: Final = re.compile(r'^\s*(?:\{\s*(?:"(?:[^"\\]|\\.)*\\?(?:"\s*)?)?)?$')
+_ENVELOPE_NAME_KEY_PATTERN: Final = "|".join(sorted(RESPONSE_FORMAT_ENVELOPE_NAME_KEYS))
+_FIRST_NAME_VALUE: Final = re.compile(r'^\s*\{\s*"(?:' + _ENVELOPE_NAME_KEY_PATTERN + r')"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_NAME_VALUE_PREFIX: Final = re.compile(
+    r'^\s*\{\s*"(?:' + _ENVELOPE_NAME_KEY_PATTERN + r')"\s*:\s*(?:"(?:[^"\\]|\\.)*\\?)?$'
+)
+_STRING_VALUE_THEN_KEY: Final = re.compile(r'^"(?:[^"\\]|\\.)*"\s*,\s*"((?:[^"\\]|\\.)*)"\s*:')
+_LABEL_THEN_KEY: Final = re.compile(r'"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"\s*:\s*')
+_LEADING_LABELS: Final = re.compile(r'(?:"(?:[^"\\]|\\.)*"\s*,\s*"(?:[^"\\]|\\.)*"\s*:\s*)*')
+_CLOSED_STRING: Final = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_UNDECIDED_PREFIX_LIMIT: Final = 4096
+
+
+def _key_after_a_string_verdict(string_value_start: str, schema: ResponseFormatSchema) -> _EnvelopeVerdict:
+    next_key: Final = _STRING_VALUE_THEN_KEY.match(string_value_start)
+    if next_key is None:
+        return "undecided"
+    return "pass_through" if next_key.group(1) in schema.property_names else "hold"
+
+
+def _is_a_label(text: str, schema: ResponseFormatSchema, tool_name: str) -> bool:
+    return text in schema.property_names or text == tool_name
+
+
+def _label_verdict(label: str, next_key: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    if _is_a_label(label, schema, tool_name):
+        return "hold"
+    return "pass_through" if next_key in schema.property_names else "undecided"
+
+
+def _leading_labels_verdict(string_value_start: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    last_value_start: Final = _LEADING_LABELS.sub("", string_value_start, count=1)
+    labelled: Final = string_value_start[: len(string_value_start) - len(last_value_start)]
+    verdicts: Final[tuple[_EnvelopeVerdict, ...]] = tuple(
+        _label_verdict(pair.group(1), pair.group(2), schema, tool_name) for pair in _LABEL_THEN_KEY.finditer(labelled)
+    )
+    decided: Final[_EnvelopeVerdict | None] = next((verdict for verdict in verdicts if verdict != "undecided"), None)
+    if decided is not None:
+        return decided
+    last_label: Final = _CLOSED_STRING.match(last_value_start)
+    if last_label is not None and _is_a_label(last_label.group(1), schema, tool_name):
+        return "hold"
+    return "undecided" if not last_value_start or last_value_start.startswith('"') else "pass_through"
+
+
+def _string_value_verdict(string_value_start: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    if schema.required_names:
+        return _key_after_a_string_verdict(string_value_start, schema)
+    return _leading_labels_verdict(string_value_start, schema, tool_name)
+
+
+def _first_value_verdict(after_first_key: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    value_start: Final = after_first_key.lstrip()
+    if not value_start:
+        return "undecided"
+    if value_start.startswith('"'):
+        return _string_value_verdict(value_start, schema, tool_name)
+    if value_start.startswith("{") and not schema.accepts_a_lone_undeclared_key:
+        return "hold"
+    return "pass_through"
+
+
+def _prefix_verdict(buffered_json: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    first_key: Final = _FIRST_OBJECT_KEY.match(buffered_json)
+    if first_key is None:
+        return "undecided" if _OBJECT_KEY_PREFIX.match(buffered_json) else "pass_through"
+    if first_key.group(1) in RESPONSE_FORMAT_ENVELOPE_NAME_KEYS:
+        first_value: Final = _FIRST_NAME_VALUE.match(buffered_json)
+        if first_value is not None and first_value.group(1) == tool_name:
+            return "hold"
+        if first_value is None and _NAME_VALUE_PREFIX.match(buffered_json):
+            return "undecided"
+    if first_key.group(1) == "values" and "values" not in schema.property_names:
+        return "hold"
+    if first_key.group(1) in schema.property_names or not schema.property_names:
+        return "pass_through"
+    return _first_value_verdict(buffered_json[first_key.end() :], schema, tool_name)
+
+
+def _unwrapped_values_answer(arguments: str) -> str:
+    payload_object: Final = decoded_answer_object(arguments)
+    values: Final = None if payload_object is None else payload_object.get("values")
+    return arguments if values is None else answer_json_text(values, ensure_ascii=True)
+
+
+def _held_answer(held: str, schema: ResponseFormatSchema) -> str:
+    payload_object: Final = decoded_answer_object(held)
+    contents: Final = (
+        None
+        if payload_object is None
+        else response_format_envelope_contents(payload_object, schema, RESPONSE_FORMAT_TOOL_NAME)
+    )
+    return held if contents is None else answer_json_text(contents, ensure_ascii=True)
+
+
+def _split_answer_text(blocks: tuple[str, ...], schema: ResponseFormatSchema) -> str:
+    answer: Final = split_response_format_answer(blocks, schema)
+    if answer is not None:
+        return answer_json_text(answer, ensure_ascii=True)
+    return "".join(_held_answer(block, schema) for block in blocks)
+
+
+def _envelope_verdict(buffered_json: str, schema: ResponseFormatSchema, tool_name: str) -> _EnvelopeVerdict:
+    verdict: Final = _prefix_verdict(buffered_json, schema, tool_name)
+    if verdict == "undecided" and len(buffered_json) > _UNDECIDED_PREFIX_LIMIT:
+        return "hold"
+    return verdict
 
 
 async def make_call(
@@ -81,6 +236,7 @@ async def make_call(
     json_mode: bool,
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
+    response_format_schema: ResponseFormatSchema | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_aclient
@@ -99,10 +255,13 @@ async def make_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
-        raise AnthropicError(
-            status_code=e.response.status_code,
-            message=await e.response.aread(),
-            headers=error_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=e.response.status_code,
+                message=await e.response.aread(),
+                headers=error_headers,
+            ),
+            e.response,
         )
     except Exception as e:
         for exception in litellm.LITELLM_EXCEPTION_TYPES:
@@ -116,6 +275,8 @@ async def make_call(
         json_mode=json_mode,
         speed=speed,
         tool_name_reverse_map=tool_name_reverse_map,
+        response_format_schema=response_format_schema,
+        response=response,
     )
 
     # LOGGING
@@ -141,6 +302,7 @@ def make_sync_call(
     json_mode: bool,
     speed: str | None = None,
     tool_name_reverse_map: dict[str, str] | None = None,
+    response_format_schema: ResponseFormatSchema | None = None,
 ) -> tuple["ModelResponseIterator", httpx.Headers]:
     if client is None:
         client = litellm.module_level_client  # re-use a module level client
@@ -159,10 +321,13 @@ def make_sync_call(
         error_response: Final[object] = getattr(e, "response", None)
         if error_headers is None and error_response:
             error_headers = getattr(error_response, "headers", None)
-        raise AnthropicError(
-            status_code=e.response.status_code,
-            message=e.response.read(),
-            headers=error_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=e.response.status_code,
+                message=e.response.read(),
+                headers=error_headers,
+            ),
+            e.response,
         )
     except Exception as e:
         for exception in litellm.LITELLM_EXCEPTION_TYPES:
@@ -172,10 +337,13 @@ def make_sync_call(
 
     if response.status_code != 200:
         response_headers: Final = getattr(response, "headers", None)
-        raise AnthropicError(
-            status_code=response.status_code,
-            message=response.read(),
-            headers=response_headers,
+        raise with_provider_reply(
+            AnthropicError(
+                status_code=response.status_code,
+                message=response.read(),
+                headers=response_headers,
+            ),
+            response,
         )
 
     completion_stream: Final = ModelResponseIterator(
@@ -184,6 +352,8 @@ def make_sync_call(
         json_mode=json_mode,
         speed=speed,
         tool_name_reverse_map=tool_name_reverse_map,
+        response_format_schema=response_format_schema,
+        response=response,
     )
 
     # LOGGING
@@ -195,6 +365,42 @@ def make_sync_call(
     )
 
     return completion_stream, response.headers
+
+
+def _request_with_renamed_tool_use_ids(
+    request: Mapping[str, object], error: AnthropicError
+) -> Mapping[str, object] | None:
+    renamed: Final = (
+        messages_with_renamed_tool_use_ids(request.get("messages"))
+        if error.status_code == 400 and is_anthropic_tool_use_id_pattern_error(str(error))
+        else None
+    )
+    return None if renamed is None else {**request, "messages": list(renamed)}
+
+
+def _send_renaming_rejected_tool_use_ids(
+    send: Callable[[Mapping[str, object]], "ModelResponse | CustomStreamWrapper"], request: Mapping[str, object]
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return send(request)
+    except AnthropicError as error:
+        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
+        if renamed_request is None:
+            raise
+        return send(renamed_request)
+
+
+async def _asend_renaming_rejected_tool_use_ids(
+    send: Callable[[Mapping[str, object]], Awaitable["ModelResponse | CustomStreamWrapper"]],
+    request: Mapping[str, object],
+) -> "ModelResponse | CustomStreamWrapper":
+    try:
+        return await send(request)
+    except AnthropicError as error:
+        renamed_request: Final = _request_with_renamed_tool_use_ids(request, error)
+        if renamed_request is None:
+            raise
+        return await send(renamed_request)
 
 
 class AnthropicChatCompletion(BaseLLM):
@@ -240,6 +446,9 @@ class AnthropicChatCompletion(BaseLLM):
             speed=optional_params.get("speed") if optional_params else None,
             tool_name_reverse_map=(
                 litellm_params.get(ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY) if isinstance(litellm_params, dict) else None
+            ),
+            response_format_schema=(
+                JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode and optional_params else None
             ),
         )
         streamwrapper: Final = CustomStreamWrapper(
@@ -300,10 +509,13 @@ class AnthropicChatCompletion(BaseLLM):
                 error_headers = getattr(error_response, "headers", None)
             if error_response and hasattr(error_response, "text"):
                 error_text = getattr(error_response, "text", error_text)
-            raise AnthropicError(
-                message=error_text,
-                status_code=status_code,
-                headers=error_headers,
+            raise with_provider_reply(
+                AnthropicError(
+                    message=error_text,
+                    status_code=status_code,
+                    headers=error_headers,
+                ),
+                error_response,
             )
 
         return provider_config.transform_response(
@@ -345,7 +557,7 @@ class AnthropicChatCompletion(BaseLLM):
 
         optional_params = copy.deepcopy(optional_params)
         stream: Final = optional_params.pop("stream", None)
-        json_mode: Final[bool] = optional_params.pop("json_mode", False)
+        json_mode: Final = bool(optional_params.pop("json_mode", False))
         is_vertex_request: Final[bool] = optional_params.pop("is_vertex_request", False)
         optional_params.pop("vertex_count_tokens_location", None)
         _is_function_call: Final = False
@@ -355,7 +567,10 @@ class AnthropicChatCompletion(BaseLLM):
             headers=headers,
             model=model,
             messages=messages,
-            optional_params={**optional_params, "is_vertex_request": is_vertex_request},
+            optional_params={
+                **with_extra_body_fields(_STR_KEYED_MAPPING.validate_python(optional_params)),
+                "is_vertex_request": is_vertex_request,
+            },
             litellm_params=litellm_params,
             api_base=api_base,
         )
@@ -394,15 +609,21 @@ class AnthropicChatCompletion(BaseLLM):
 
         async def acompletion_dispatch() -> "ModelResponse | CustomStreamWrapper":
             """Translate then send, so the provider config can inline remote media off the event loop."""
-            request_headers, data = finish_request(
-                await config.async_transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
+            return await _asend_renaming_rejected_tool_use_ids(
+                asend,
+                _STR_KEYED_MAPPING.validate_python(
+                    await config.async_transform_request(
+                        model=model,
+                        messages=messages,
+                        optional_params=transform_params,
+                        litellm_params=litellm_params,
+                        headers=headers,
+                    )
+                ),
             )
+
+        async def asend(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
+            request_headers, data = finish_request(dict(request))
             if (
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
@@ -452,27 +673,16 @@ class AnthropicChatCompletion(BaseLLM):
                 timeout=timeout,
             )
 
-        if acompletion is True:
-            return acompletion_dispatch()
-        else:
-            headers, data = finish_request(
-                config.transform_request(
-                    model=model,
-                    messages=messages,
-                    optional_params=transform_params,
-                    litellm_params=litellm_params,
-                    headers=headers,
-                )
-            )
-            ## COMPLETION CALL
+        def send(request: Mapping[str, object]) -> "ModelResponse | CustomStreamWrapper":
+            request_headers, data = finish_request(dict(request))
             if (
                 stream is True
             ):  # if function call - fake the streaming (need complete blocks for output parsing in openai format)
                 data["stream"] = stream
-                completion_stream, headers = make_sync_call(
+                completion_stream, response_headers = make_sync_call(
                     client=client,
                     api_base=api_base,
-                    headers=headers,
+                    headers=request_headers,
                     data=json.dumps(data),
                     model=model,
                     messages=messages,
@@ -485,56 +695,73 @@ class AnthropicChatCompletion(BaseLLM):
                         if isinstance(litellm_params, dict)
                         else None
                     ),
+                    response_format_schema=(
+                        JsonModeRequest.model_validate(optional_params).tool_schema() if json_mode else None
+                    ),
                 )
                 return CustomStreamWrapper(
                     completion_stream=completion_stream,
                     model=model,
                     custom_llm_provider="anthropic",
                     logging_obj=logging_obj,
-                    _response_headers=process_anthropic_headers(headers),
+                    _response_headers=process_anthropic_headers(response_headers),
                 )
 
-            else:
-                if client is None or not isinstance(client, HTTPHandler):
-                    client = get_httpx_client(params={"timeout": timeout})
-                else:
-                    client = client
-
-                try:
-                    response: Final = client.post(
-                        api_base,
-                        headers=headers,
-                        data=json.dumps(data),
-                        timeout=timeout,
-                        logging_obj=logging_obj,
-                    )
-                except Exception as e:
-                    status_code: Final = getattr(e, "status_code", 500)
-                    error_headers = getattr(e, "headers", None)
-                    error_text = getattr(e, "text", str(e))
-                    error_response: Final[object] = getattr(e, "response", None)
-                    if error_headers is None and error_response:
-                        error_headers = getattr(error_response, "headers", None)
-                    if error_response and hasattr(error_response, "text"):
-                        error_text = getattr(error_response, "text", error_text)
-                    raise AnthropicError(
+            sync_client: Final = (
+                client if isinstance(client, HTTPHandler) else get_httpx_client(params={"timeout": timeout})
+            )
+            try:
+                response: Final = sync_client.post(
+                    api_base,
+                    headers=request_headers,
+                    data=json.dumps(data),
+                    timeout=timeout,
+                    logging_obj=logging_obj,
+                )
+            except Exception as e:
+                status_code: Final = getattr(e, "status_code", 500)
+                error_headers = getattr(e, "headers", None)
+                error_text = getattr(e, "text", str(e))
+                error_response: Final[object] = getattr(e, "response", None)
+                if error_headers is None and error_response:
+                    error_headers = getattr(error_response, "headers", None)
+                if error_response and hasattr(error_response, "text"):
+                    error_text = getattr(error_response, "text", error_text)
+                raise with_provider_reply(
+                    AnthropicError(
                         message=error_text,
                         status_code=status_code,
                         headers=error_headers,
-                    )
+                    ),
+                    error_response,
+                )
+            return config.transform_response(
+                model=model,
+                raw_response=response,
+                model_response=model_response,
+                logging_obj=logging_obj,
+                api_key=api_key,
+                request_data=data,
+                messages=messages,
+                optional_params=optional_params,
+                litellm_params=litellm_params,
+                encoding=encoding,
+                json_mode=json_mode,
+            )
 
-        return config.transform_response(
-            model=model,
-            raw_response=response,
-            model_response=model_response,
-            logging_obj=logging_obj,
-            api_key=api_key,
-            request_data=data,
-            messages=messages,
-            optional_params=optional_params,
-            litellm_params=litellm_params,
-            encoding=encoding,
-            json_mode=json_mode,
+        if acompletion is True:
+            return acompletion_dispatch()
+        return _send_renaming_rejected_tool_use_ids(
+            send,
+            _STR_KEYED_MAPPING.validate_python(
+                config.transform_request(
+                    model=model,
+                    messages=messages,
+                    optional_params=transform_params,
+                    litellm_params=litellm_params,
+                    headers=headers,
+                )
+            ),
         )
 
     def embedding(self):
@@ -550,11 +777,16 @@ class ModelResponseIterator:
         json_mode: bool | None = False,
         speed: str | None = None,
         tool_name_reverse_map: dict[str, str] | None = None,
+        response_format_schema: ResponseFormatSchema | None = None,
+        response: httpx.Response | None = None,
     ):
         self.streaming_response = streaming_response
         self.response_iterator = self.streaming_response
+        self.sync_stream = sync_stream
+        self._response = response
         self.content_blocks: list[ContentBlockDelta] = []
         self.tool_index = -1
+        self.thinking_block_index = -1
         self.json_mode = json_mode
         self.speed = speed
         self._cumulative_usage: Mapping[str, object] = MappingProxyType({})
@@ -573,6 +805,13 @@ class ModelResponseIterator:
         self.is_response_format_tool: bool = False
         # Track if we've converted any response_format tools (affects finish_reason)
         self.converted_response_format_tool: bool = False
+        self.response_format_schema = response_format_schema
+        self._response_format_buffer: io.StringIO = io.StringIO()
+        self._response_format_verdict: _EnvelopeVerdict = "undecided"
+        self._split_answer_blocks: tuple[str, ...] = ()
+        self._withheld_answer_close: str = ""
+        self._streamed_answer_keys: frozenset[str] | None = None
+        self._schemaless_input_started: bool = False
 
         # For handling partial JSON chunks from fragmentation
         # See: https://github.com/BerriAI/litellm/issues/17473
@@ -696,13 +935,18 @@ class ModelResponseIterator:
                     ChatCompletionThinkingBlock(
                         type="thinking",
                         thinking=thinking_content,
+                        index=self.thinking_block_index,
                     )
                 ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
 
             signature: Final = content_block["delta"].get("signature")
             if isinstance(signature, str) and signature:
-                thinking_blocks = [ChatCompletionThinkingBlock(type="thinking", thinking="", signature=signature)]
+                thinking_blocks = [
+                    ChatCompletionThinkingBlock(
+                        type="thinking", thinking="", signature=signature, index=self.thinking_block_index
+                    )
+                ]
                 provider_specific_fields["thinking_blocks"] = thinking_blocks
                 if reasoning_content is None:
                     reasoning_content = ""
@@ -733,6 +977,7 @@ class ModelResponseIterator:
             ChatCompletionRedactedThinkingBlock(
                 type="redacted_thinking",
                 data=content_block_start["content_block"]["data"],
+                index=self.thinking_block_index,
             )
         ]
         provider_specific_fields["thinking_blocks"] = thinking_blocks
@@ -834,8 +1079,10 @@ class ModelResponseIterator:
                 self.content_blocks = []  # reset content blocks when new block starts
                 # Track current content block type for filtering deltas
                 self.current_content_block_type = content_block_start["content_block"]["type"]
+                if self.current_content_block_type in _THINKING_BLOCK_TYPES:
+                    self.thinking_block_index += 1
                 if content_block_start["content_block"]["type"] == "text":
-                    text = content_block_start["content_block"]["text"]
+                    text = self._release_answer_close() + content_block_start["content_block"]["text"]
                 elif (
                     content_block_start["content_block"]["type"] == "tool_use"
                     or content_block_start["content_block"]["type"] == "server_tool_use"
@@ -917,13 +1164,14 @@ class ModelResponseIterator:
                         # Fixes: https://github.com/BerriAI/litellm/issues/18137
                         self.web_search_results.append(content_block_start["content_block"])
                         provider_specific_fields["web_search_results"] = self.web_search_results
-                    elif content_type != "tool_search_tool_result":
-                        # Handle other tool results (code execution, etc.)
-                        # Skip tool_search_tool_result as it's internal metadata
+                    else:
                         self.tool_results.append(content_block_start["content_block"])
                         provider_specific_fields["tool_results"] = self.tool_results
-                        # Convert to provider-neutral code_interpreter_results
-                        provider_specific_fields["code_interpreter_results"] = self._build_code_interpreter_results()
+                        if content_type != "tool_search_tool_result":
+                            # Convert to provider-neutral code_interpreter_results
+                            provider_specific_fields["code_interpreter_results"] = (
+                                self._build_code_interpreter_results()
+                            )
 
             elif type_chunk == "content_block_stop":
                 ContentBlockStop(**chunk)
@@ -955,6 +1203,8 @@ class ModelResponseIterator:
                             except (json.JSONDecodeError, TypeError):
                                 pass
                         self._current_server_tool_id = None
+                if self.is_response_format_tool:
+                    text = self._flush_response_format_buffer()
                 # Reset response_format tool tracking when block stops
                 self.is_response_format_tool = False
                 # Reset current content block type
@@ -964,7 +1214,9 @@ class ModelResponseIterator:
                 # These are automatically handled by Anthropic API, we just pass them through
                 pass
             elif type_chunk == "message_delta":
-                finish_reason, usage, container = self._handle_message_delta(chunk)
+                finish_reason, usage, container, refusal_fields = self._handle_message_delta(chunk)
+                provider_specific_fields.update(refusal_fields)
+                text = self._release_answer_close() + self._drain_split_answer_blocks()
                 if container:
                     provider_specific_fields["container"] = container
                     # Store container_id and re-emit code_interpreter_results
@@ -1031,6 +1283,8 @@ class ModelResponseIterator:
                 id=self.response_id,
                 model=self.served_model,
             )
+            if type_chunk == "message_start":
+                set_hidden_params(returned_chunk, {"anthropic_message_start": True})
 
             return returned_chunk
 
@@ -1071,19 +1325,100 @@ class ModelResponseIterator:
             # (per Anthropic's fine-grained streaming pattern)
             tool_name: Final = tool_use.get("function", {}).get("name", "")
             self.is_response_format_tool = tool_name == RESPONSE_FORMAT_TOOL_NAME
+            if self.is_response_format_tool:
+                self.tool_index -= 1
+
+        if self.is_response_format_tool and self.response_format_schema is not None:
+            self.converted_response_format_tool = True
+            return self._stream_response_format_fragment(tool_use, self.response_format_schema), None
 
         # Convert tool to content if we're tracking a response_format tool
         if self.is_response_format_tool:
-            message: Final = AnthropicConfig.convert_tool_response_to_message(tool_calls=[tool_use])
-            if message is not None:
-                text = message.content or ""
-                tool_use = None
-                # Track that we converted a response_format tool
-                self.converted_response_format_tool = True
+            self.converted_response_format_tool = True
+            return self._stream_schemaless_fragment(tool_use), None
 
         return text, tool_use
 
-    def _handle_message_delta(self, chunk: dict) -> tuple[str, Usage | None, dict[str, Any] | None]:
+    def _stream_schemaless_fragment(self, tool_use: ChatCompletionToolCallChunk) -> str:
+        fragment: Final = tool_use.get("function", {}).get("arguments") or ""
+        if tool_use.get("id") is not None:
+            self._schemaless_input_started = False
+        is_first_piece: Final = not self._schemaless_input_started
+        self._schemaless_input_started = self._schemaless_input_started or bool(fragment.strip())
+        return _unwrapped_values_answer(fragment) if is_first_piece else fragment
+
+    def _stream_response_format_fragment(
+        self, tool_use: ChatCompletionToolCallChunk, schema: ResponseFormatSchema
+    ) -> str:
+        if tool_use.get("id") is not None:
+            self._response_format_buffer = io.StringIO()
+            held_back: Final = self._split_answer_blocks or self._streamed_answer_keys is not None
+            self._response_format_verdict = "hold" if held_back else "undecided"
+            return ""
+        fragment: Final = tool_use.get("function", {}).get("arguments") or ""
+        self._response_format_buffer.write(fragment)
+        if self._response_format_verdict == "pass_through":
+            return self._withhold_answer_close(fragment)
+        if self._response_format_verdict == "hold":
+            return ""
+        buffered: Final = self._response_format_buffer.getvalue()
+        self._response_format_verdict = _envelope_verdict(buffered, schema, RESPONSE_FORMAT_TOOL_NAME)
+        return self._withhold_answer_close(buffered) if self._response_format_verdict == "pass_through" else ""
+
+    def _withhold_answer_close(self, text: str) -> str:
+        pending: Final = self._withheld_answer_close + text
+        body: Final = pending.rstrip()
+        cut: Final = len(body) - 1 if body.endswith("}") else len(pending)
+        self._withheld_answer_close = pending[cut:]
+        return pending[:cut]
+
+    def _release_answer_close(self) -> str:
+        close: Final = self._withheld_answer_close
+        self._withheld_answer_close = ""
+        self._streamed_answer_keys = None
+        return close
+
+    def _join_streamed_answer(self, held: str, schema: ResponseFormatSchema) -> str | None:
+        streamed: Final = self._streamed_answer_keys
+        fields: Final = partial_response_format_answer(held, schema)
+        if streamed is None or fields is None or not streamed.isdisjoint(fields):
+            return None
+        self._streamed_answer_keys = streamed | frozenset(fields)
+        separator: Final = ", " if streamed else ""
+        return f"{separator}{answer_json_text(fields, ensure_ascii=True)[1:-1]}" if fields else ""
+
+    def _flush_response_format_buffer(self) -> str:
+        schema: Final = self.response_format_schema
+        if schema is None:
+            return ""
+        held: Final = self._response_format_buffer.getvalue()
+        verdict: Final = self._response_format_verdict
+        self._response_format_buffer = io.StringIO()
+        self._response_format_verdict = "undecided"
+        if verdict == "pass_through":
+            answer: Final = partial_response_format_answer(held, schema)
+            close: Final = "" if answer is not None else self._release_answer_close()
+            self._streamed_answer_keys = None if answer is None else frozenset(answer)
+            return close
+        joined: Final = self._join_streamed_answer(held, schema)
+        if joined is not None:
+            return joined
+        released: Final = self._release_answer_close()
+        if self._split_answer_blocks or names_a_response_format_property(held, schema):
+            self._split_answer_blocks = (*self._split_answer_blocks, held)
+            return released
+        return released + (_held_answer(held, schema) if held else "")
+
+    def _drain_split_answer_blocks(self) -> str:
+        blocks: Final = self._split_answer_blocks
+        self._split_answer_blocks = ()
+        if self.response_format_schema is None or not blocks:
+            return ""
+        return _split_answer_text(blocks, self.response_format_schema)
+
+    def _handle_message_delta(
+        self, chunk: dict
+    ) -> tuple[str, Usage | None, dict[str, Any] | None, Mapping[str, object]]:
         """
         Handle message_delta event for finish_reason, usage, and container.
 
@@ -1094,16 +1429,18 @@ class ModelResponseIterator:
             Tuple of (finish_reason, usage, container)
         """
         message_delta: Final = MessageBlockDelta(**chunk)
-        finish_reason = map_finish_reason(finish_reason=message_delta["delta"].get("stop_reason", "stop") or "stop")
-        # Override finish_reason to "stop" if we converted response_format tools
-        # (matches OpenAI behavior and non-streaming Anthropic implementation)
-        if self.converted_response_format_tool:
-            finish_reason = "stop"
+        provider_finish_reason: Final = map_finish_reason(
+            finish_reason=message_delta["delta"].get("stop_reason", "stop") or "stop"
+        )
+        called_only_the_response_format_tool: Final = (
+            provider_finish_reason == "tool_calls" and self.converted_response_format_tool and self.tool_index < 0
+        )
+        finish_reason: Final = "stop" if called_only_the_response_format_tool else provider_finish_reason
         usage: Final = (
             self._handle_usage(anthropic_usage_chunk=message_delta["usage"]) if "usage" in message_delta else None
         )
         container: Final = message_delta["delta"].get("container")
-        return finish_reason, usage, container
+        return finish_reason, usage, container, refusal_provider_specific_fields(message_delta["delta"])
 
     def _handle_accumulated_json_chunk(self, data_str: str, is_final: bool = False) -> ModelResponseStream | None:
         """
@@ -1157,13 +1494,29 @@ class ModelResponseIterator:
         # Try to parse as valid JSON first
         try:
             data_json: Final = _loads_stream_chunk(data_str)
-            return self.chunk_parser(chunk=data_json)
+            return None if data_json is None else self.chunk_parser(chunk=data_json)
         except json.JSONDecodeError:
             # Switch to accumulation mode and start accumulating
             self.chunk_type = "accumulated_json"
             return self._handle_accumulated_json_chunk(data_str)
 
     # Sync iterator
+    def close(self) -> None:
+        response: Final = self._response
+        self._response = None
+        if response is not None:
+            response.close()
+
+    async def aclose(self) -> None:
+        response: Final = self._response
+        self._response = None
+        if response is None:
+            return
+        if self.sync_stream:
+            response.close()
+            return
+        await response.aclose()
+
     def __iter__(self):
         return self
 
@@ -1254,7 +1607,7 @@ class ModelResponseIterator:
             except ValueError as e:
                 raise RuntimeError(f"Error parsing chunk: {e},\nReceived chunk: {chunk}")
 
-    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream:
+    def convert_str_chunk_to_generic_chunk(self, chunk: str) -> ModelResponseStream | None:
         """
         Convert a string chunk to a GenericStreamingChunk
 
@@ -1275,6 +1628,6 @@ class ModelResponseIterator:
 
         if str_line.startswith("data:"):
             data_json: Final = _loads_stream_chunk(str_line[5:])
-            return self.chunk_parser(chunk=data_json)
+            return None if data_json is None else self.chunk_parser(chunk=data_json)
         else:
             return ModelResponseStream(id=self.response_id)

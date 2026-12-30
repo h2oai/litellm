@@ -1,5 +1,6 @@
 """``CustomLogger`` adapter on the OpenTelemetry span engine."""
 
+import json
 import sys
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -58,6 +59,7 @@ from litellm.integrations.otel.plumbing.context import (
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
+    request_destinations,
     request_root_http_route,
     request_root_span,
     resolve_internal_call_span_context,
@@ -82,12 +84,13 @@ from litellm.integrations.otel.plumbing.providers import (
     resolve_meter_provider,
 )
 from litellm.integrations.otel.plumbing.routing import TenantTracerCache
+from litellm.types.utils import captures_span_content
 
 if TYPE_CHECKING:
     from opentelemetry.metrics import MeterProvider
 
     from litellm.caching.dual_cache import DualCache
-    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
     from litellm.types.services import ServiceLoggerPayload
     from litellm.types.utils import (
         CallTypesLiteral,
@@ -111,10 +114,17 @@ def _span_error_from_exception(
     failed LLM call does. ``status_code`` pins ``error.code`` to the real response
     status, matching v1's SERVER-span behavior."""
     from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+    from litellm.litellm_core_utils.provider_error_fields import (
+        redact_prompt_fields_from_provider_error,
+    )
 
     info: Final = StandardLoggingPayloadSetup.get_error_information(
         original_exception=exception,
         traceback_str=traceback_str,
+    )
+    provider_fields: Final = info.get("provider_specific_fields")
+    serialized_provider_fields: Final = (
+        json.dumps(redact_prompt_fields_from_provider_error(provider_fields), default=str) if provider_fields else None
     )
     return SpanError(
         error_type=info.get("error_class") or info.get("error_code") or None,
@@ -122,6 +132,7 @@ def _span_error_from_exception(
         code=str(status_code) if status_code is not None else (info.get("error_code") or None),
         stack_trace=info.get("traceback") or None,
         llm_provider=info.get("llm_provider") or None,
+        provider_specific_fields=serialized_provider_fields,
     )
 
 
@@ -254,6 +265,11 @@ class OpenTelemetryV2(CustomLogger):
             return None
         return GenAIEventRecorder(get_event_logger(provider, LITELLM_TRACER_NAME), provider.resource)
 
+    def _capture_span_content(self) -> bool:
+        return self.config.capture_span_content or any(
+            captures_span_content(destination.capture_message_content) for destination in request_destinations()
+        )
+
     # ====================================================================== #
     #  Proxy global registration
     # ====================================================================== #
@@ -285,7 +301,7 @@ class OpenTelemetryV2(CustomLogger):
     #  closed here. See ``log_pre_api_call``.
     # ====================================================================== #
 
-    def log_pre_api_call(self, model, messages, kwargs):
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
         """Open the LLM-call span at the call boundary.
 
         Runs synchronously inside the request task, before the upstream call —
@@ -347,7 +363,13 @@ class OpenTelemetryV2(CustomLogger):
             _LLMCallSpan(span=span, start_time_ns=start_time_ns, provider=route.provider),
         )
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ) -> None:
         if self._emit_mcp_tool_call(kwargs, start_time, end_time):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
@@ -389,7 +411,13 @@ class OpenTelemetryV2(CustomLogger):
         except Exception as exc:
             verbose_logger.debug("OpenTelemetryV2: metric recording failed: %s", exc)
 
-    async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_failure_event(
+        self,
+        kwargs: Mapping[str, object],
+        response_obj: object,
+        start_time: datetime | float | None,
+        end_time: datetime | float | None,
+    ) -> None:
         if self._emit_mcp_tool_call(kwargs, start_time, end_time):
             return
         if self._emit_mcp_list_tools(kwargs, start_time, end_time):
@@ -433,7 +461,7 @@ class OpenTelemetryV2(CustomLogger):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
         data: Final = MCPToolCallSpanData.from_standard_logging_payload(
-            payload, capture_content=self.config.capture_span_content
+            payload, capture_content=self._capture_span_content()
         )
         # A stray LLM carrier from a ``pre_call`` that mis-fired for this id would
         # otherwise linger until evicted; drop it so it's neither leaked nor closed
@@ -477,7 +505,7 @@ class OpenTelemetryV2(CustomLogger):
             return False
         payload: Final = cast("StandardLoggingPayload", raw_payload)
         data: Final = MCPListToolsSpanData.from_standard_logging_payload(
-            payload, capture_content=self.config.capture_span_content
+            payload, capture_content=self._capture_span_content()
         )
         if data.identity.call_id:
             self._release_carrier(self._open_llm_calls.pop(data.identity.call_id, None))
@@ -569,7 +597,7 @@ class OpenTelemetryV2(CustomLogger):
             return None
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
-            capture_content=self.config.capture_span_content,
+            capture_content=self._capture_span_content(),
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             request_route=request_root_http_route(),
             request_purpose=call.purpose,
@@ -771,7 +799,12 @@ class OpenTelemetryV2(CustomLogger):
                 yield span
             except Exception as exc:
                 if is_recordable_span(span):
-                    stamp_error(span, _span_error_from_exception(exc), record_event=False, set_status=False)
+                    stamp_error(
+                        span,
+                        _span_error_from_exception(exc),
+                        record_event=False,
+                        set_status=False,
+                    )
                 raise
 
     def add_phase_event(self, name: str, attributes: Mapping[str, str | int] | None = None) -> None:
@@ -849,7 +882,10 @@ class OpenTelemetryV2(CustomLogger):
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
         if span is None or not is_recordable_span(span):
             return
-        stamp_error(span, _span_error_from_exception(original_exception, traceback_str=traceback_str))
+        stamp_error(
+            span,
+            _span_error_from_exception(original_exception, traceback_str=traceback_str),
+        )
         return
 
     def emit_guardrail_span(self, entry: "StandardLoggingGuardrailInformation") -> None:
@@ -957,10 +993,14 @@ def _excluded_db_systems(logger: "OpenTelemetryV2") -> frozenset[str]:
     callback folds into the preset, whose config is env-only.
     """
     otel_settings: Final = (litellm.callback_settings or {}).get("otel")
-    configured: Final = otel_settings.get("excluded_services") if isinstance(otel_settings, dict) else None
+    configured: Final = _excluded_services_setting(otel_settings) if isinstance(otel_settings, dict) else None
     if configured is None:
         return logger.config.excluded_services
     return excluded_db_systems_from(configured)
+
+
+def _excluded_services_setting(otel_settings: Mapping[str, object]) -> object:
+    return otel_settings.get("excluded_services")
 
 
 def _v2_configs(in_memory_loggers: Sequence[object], logger: "OpenTelemetryV2") -> tuple[OpenTelemetryV2Config, ...]:
@@ -1076,6 +1116,6 @@ def build_otel_v2_logger(
 def _logger_class(config: OpenTelemetryV2Config) -> type[OpenTelemetryV2]:
     if "langfuse" not in config.mapper_names:
         return OpenTelemetryV2
-    from litellm.integrations.otel.langfuse_logger import LangfuseContentOpenTelemetryV2, LangfuseOpenTelemetryV2
+    from litellm.integrations.otel.langfuse_logger import LangfuseContentOpenTelemetryV2
 
-    return LangfuseContentOpenTelemetryV2 if config.capture_span_content else LangfuseOpenTelemetryV2
+    return LangfuseContentOpenTelemetryV2

@@ -1,16 +1,31 @@
 from collections.abc import Iterable, Mapping, Sequence
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, cast, get_type_hints
+from typing import TYPE_CHECKING, Final, cast, get_type_hints
 
 from pydantic import JsonValue
 
+from litellm.exceptions import BadRequestError
 from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
 from litellm.llms.anthropic.common_utils import (
+    AnthropicModelInfo,
+    fill_empty_tool_use_id,
     flatten_unencrypted_web_search_results_in_anthropic_messages,
+    normalize_anthropic_tool_use_id,
     sanitize_tool_use_ids_in_anthropic_messages,
     strip_empty_content_blocks_from_anthropic_messages,
 )
+from litellm.llms.anthropic.pass_through.convertible_blocks import (
+    drop_non_string_system_texts,
+    drop_non_string_texts,
+    reject_emptied_messages,
+    reject_non_string_system_text,
+    reject_non_string_user_text,
+)
+from litellm.llms.anthropic.pass_through.messages.api_versions import serves_anthropic_api_versions
 from litellm.llms.anthropic.pass_through.utils import is_reasoning_auto_summary_enabled
+from litellm.llms.base_llm.anthropic_messages.transformation import BaseAnthropicMessagesConfig
 from litellm.types.llms.anthropic import (
     AnthropicMessagesRequestOptionalParams,
     AnthropicStopDetails,
@@ -19,6 +34,8 @@ from litellm.types.llms.anthropic_messages.anthropic_response import (
     AnthropicMessagesResponse,
 )
 from litellm.types.llms.openai import ChatCompletionSystemMessage
+from litellm.types.utils import LlmProviders, LlmProvidersSet
+from litellm.utils import ProviderConfigManager
 
 if TYPE_CHECKING:
     from litellm.exceptions import ContentPolicyViolationError
@@ -30,7 +47,7 @@ INCOMPLETE_STREAM_ERROR_MESSAGE: Final = (
 )
 
 
-def get_safeguard_refusal_stop_details(response: object) -> Mapping[str, Any] | None:
+def get_safeguard_refusal_stop_details(response: object) -> Mapping[str, object] | None:
     """
     Return the ``stop_details`` of an Anthropic Messages response refused by a
     safeguard (``stop_reason: "refusal"`` carrying ``stop_details``:
@@ -128,6 +145,84 @@ def anthropic_system_to_openai_message(system: object) -> ChatCompletionSystemMe
     return ChatCompletionSystemMessage(role="system", content=system)
 
 
+def normalize_native_messages(
+    messages: Sequence[object], *, rewrites_tool_use_ids: bool = True
+) -> list[dict[str, object]]:
+    """Apply the block rewrites every /v1/messages request gets before it reaches a provider."""
+    stripped: Final = strip_empty_content_blocks_from_anthropic_messages(messages)
+    rename: Final = normalize_anthropic_tool_use_id if rewrites_tool_use_ids else fill_empty_tool_use_id
+    return flatten_unencrypted_web_search_results_in_anthropic_messages(
+        sanitize_tool_use_ids_in_anthropic_messages(stripped, rename)
+    )
+
+
+def provider_messages_config(model: str, custom_llm_provider: str | None) -> BaseAnthropicMessagesConfig | None:
+    return (
+        ProviderConfigManager.get_provider_anthropic_messages_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
+        )
+        if custom_llm_provider is not None and custom_llm_provider in LlmProvidersSet
+        else None
+    )
+
+
+_HOSTS_SERVING_CLAUDE_UNDER_ANY_DEPLOYMENT_NAME: Final = frozenset(
+    {LlmProviders.BEDROCK.value, LlmProviders.AZURE_AI.value}
+)
+
+
+def renames_tool_use_ids_up_front(model: str, custom_llm_provider: str | None, api_base: str | None) -> bool:
+    try:
+        resolved_model, provider = resolve_model_and_provider_for_metadata(model, custom_llm_provider, api_base)
+    except BadRequestError:
+        return True
+    if provider == LlmProviders.ANTHROPIC.value:
+        return serves_anthropic_api_versions(AnthropicModelInfo.get_api_base(api_base))
+    return provider in _HOSTS_SERVING_CLAUDE_UNDER_ANY_DEPLOYMENT_NAME or (
+        provider_messages_config(resolved_model, provider) is not None
+    )
+
+
+def native_messages_to_send(
+    messages: Sequence[object], drop_params: object, *, rewrites_tool_use_ids: bool = True
+) -> list[dict[str, object]]:  # mutable-ok: cache-control injection and token counters take list[dict]
+    return list(
+        drop_non_string_texts(
+            normalize_native_messages(messages, rewrites_tool_use_ids=rewrites_tool_use_ids), drop_params
+        )
+    )
+
+
+def cleaned_native_messages(
+    messages: Sequence[object],
+    drop_params: object,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+    api_base: str | None,
+) -> list[dict[str, object]]:  # mutable-ok: maybe_inject_cache_control takes these messages as list[dict]
+    reject_non_string_user_text(messages, drop_params, model, custom_llm_provider)
+    cleaned: Final = native_messages_to_send(
+        messages,
+        drop_params,
+        rewrites_tool_use_ids=renames_tool_use_ids_up_front(model, custom_llm_provider, api_base),
+    )
+    reject_emptied_messages(messages, cleaned, model, custom_llm_provider)
+    return cleaned
+
+
+def cleaned_native_system(
+    system: str | list[dict[str, JsonValue]] | None,  # mutable-ok: AnthropicMessagesRequest.system is typed list[dict]
+    drop_params: object,
+    *,
+    model: str,
+    custom_llm_provider: str | None,
+) -> str | list[dict[str, JsonValue]] | None:  # mutable-ok: AnthropicMessagesRequest.system is typed list[dict]
+    reject_non_string_system_text(system, drop_params, model, custom_llm_provider)
+    return drop_non_string_system_texts(system, drop_params)
+
+
 def prepare_native_messages(
     messages: list[dict[str, JsonValue]],
     system: str | list[dict[str, JsonValue]] | None,
@@ -139,31 +234,48 @@ def prepare_native_messages(
     api_base: str | None = None,
     presanitized: bool = False,
 ) -> tuple[list[dict[str, JsonValue]], str | list[dict[str, JsonValue]] | None]:
+    from litellm.responses.bridge_check import needs_empty_user_turn_back
+
     normalized: Final = (
         messages
         if presanitized
-        else flatten_unencrypted_web_search_results_in_anthropic_messages(
-            sanitize_tool_use_ids_in_anthropic_messages(strip_empty_content_blocks_from_anthropic_messages(messages))
+        else cleaned_native_messages(
+            messages,
+            kwargs.get("drop_params"),
+            model=model,
+            custom_llm_provider=custom_llm_provider,
+            api_base=api_base,
         )
+    )
+    cleaned_system: Final = (
+        system
+        if presanitized
+        else cleaned_native_system(
+            system, kwargs.get("drop_params"), model=model, custom_llm_provider=custom_llm_provider
+        )
+    )
+    restored: Final = (
+        [*normalized, {"role": "user", "content": ""}]
+        if needs_empty_user_turn_back(
+            messages[-1] if messages else None,
+            normalized,
+            model,
+            custom_llm_provider,
+            {**kwargs, "api_base": api_base},
+        )
+        else normalized
     )
     return cast(  # cast-ok: legacy normalizers and injection preserve the JSON message and system shapes
         tuple[list[dict[str, JsonValue]], str | list[dict[str, JsonValue]] | None],
         AnthropicCacheControlHook.maybe_inject_cache_control(
-            normalized,
-            system,
+            restored,
+            cleaned_system,
             kwargs,
             model=model,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
             api_base=api_base,
         ),
-    )
-
-
-def normalize_native_messages(messages: Sequence[object]) -> list[dict[str, object]]:
-    """Apply the block rewrites every /v1/messages request gets before it reaches a provider."""
-    return flatten_unencrypted_web_search_results_in_anthropic_messages(
-        sanitize_tool_use_ids_in_anthropic_messages(strip_empty_content_blocks_from_anthropic_messages(messages))
     )
 
 
@@ -182,11 +294,12 @@ def anthropic_messages_optional_param_keys() -> frozenset[str]:
 class AnthropicMessagesRequestUtils:
     @staticmethod
     def get_requested_anthropic_messages_optional_param(
-        params: dict[str, Any],
+        params: Mapping[str, object],
         *,
         model: str | None = None,
         drop_params: bool = False,
         custom_llm_provider: str | None = None,
+        additional_drop_params: Iterable[str] = (),
     ) -> AnthropicMessagesRequestOptionalParams:
         """
         Filter parameters to only include those defined in AnthropicMessagesRequestOptionalParams.
@@ -196,20 +309,30 @@ class AnthropicMessagesRequestUtils:
             model: Resolved model id; when set, unsupported params may be dropped
             drop_params: Per-request drop_params flag (also respects litellm.drop_params)
             custom_llm_provider: Routed provider; fast mode is gated to direct Anthropic
+            additional_drop_params: Paths the deployment drops. A listed top-level key is left out
+                before the unsupported-param checks run, so it never raises
 
         Returns:
             AnthropicMessagesRequestOptionalParams instance with only the valid parameters
         """
-        valid_keys: Final = anthropic_messages_optional_param_keys()
+        valid_keys: Final = anthropic_messages_optional_param_keys().difference(additional_drop_params)
         filtered_params: Final = {k: v for k, v in params.items() if k in valid_keys and v is not None}
         if model is not None:
             from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-            from litellm.llms.anthropic.common_utils import AnthropicModelInfo
+            from litellm.llms.anthropic.common_utils import (
+                AnthropicModelInfo,
+                drop_clear_thinking_edits_for_dropped_thinking,
+            )
 
             AnthropicConfig.maybe_drop_speed_param(
                 model=model,
                 optional_params=filtered_params,
                 drop_params=drop_params,
+                custom_llm_provider=custom_llm_provider,
+            )
+            AnthropicConfig.maybe_drop_service_tier_param(
+                model=model,
+                optional_params=filtered_params,
                 custom_llm_provider=custom_llm_provider,
             )
             for param in ("temperature", "top_p", "top_k"):
@@ -222,12 +345,21 @@ class AnthropicMessagesRequestUtils:
                         drop_params=drop_params,
                         output_key=param,
                     )
+            if params.get("thinking") is not None and "thinking" not in valid_keys:
+                drop_clear_thinking_edits_for_dropped_thinking(
+                    filtered_params, model, custom_llm_provider or "anthropic"
+                )
         if is_reasoning_auto_summary_enabled():
             thinking_param: Final = filtered_params.get("thinking")
-            if isinstance(thinking_param, dict) and thinking_param.get("type") != "disabled":
+            thinking_mapping: Final = as_str_mapping(thinking_param)
+            if (
+                isinstance(thinking_param, dict)
+                and thinking_mapping is not None
+                and thinking_mapping.get("type") != "disabled"
+            ):
                 return cast(
                     AnthropicMessagesRequestOptionalParams,
-                    {**filtered_params, "thinking": {**thinking_param, "display": "summarized"}},
+                    {**filtered_params, "thinking": {**thinking_mapping, "display": "summarized"}},
                 )
         return cast(AnthropicMessagesRequestOptionalParams, filtered_params)
 

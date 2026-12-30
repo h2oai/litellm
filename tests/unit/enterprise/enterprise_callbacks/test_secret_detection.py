@@ -26,6 +26,7 @@ from litellm_enterprise.enterprise_callbacks.secret_detection import (
 
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.utils import hash_token
 
 AWS_KEY = "AKIAIOSFODNN7EXAMPLE"
 OPENAI_KEY = "sk-test-abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
@@ -818,6 +819,106 @@ async def test_pre_call_hook_records_mask_with_entity_count():
 
 
 @pytest.mark.asyncio
+async def test_pre_call_hook_redacts_credentials_inside_decisions_json_input():
+    data = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Check the deploy config."},
+                    {"type": "input_json", "data": {"deploy": {"env": f"AWS_ACCESS_KEY_ID={AWS_KEY}"}, "replicas": 2}},
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    await _guardrail().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="adecisions"
+    )
+    assert data["input"][0]["content"][1]["data"] == {"deploy": {"env": "AWS_ACCESS_KEY_ID=[REDACTED]"}, "replicas": 2}
+    assert _recorded(data)["masked_entity_count"] == {"AWS Access Key": 1}
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_redacts_secret_keys_inside_decisions_json_input():
+    data = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Check the key usage."},
+                    {"type": "input_json", "data": {"usage": {AWS_KEY: {"calls": 3}}}},
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    await _guardrail().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="adecisions"
+    )
+    assert data["input"][0]["content"][1]["data"] == {"usage": {"[REDACTED]": {"calls": 3}}}
+    assert _recorded(data)["masked_entity_count"] == {"AWS Access Key": 1}
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_keeps_every_value_when_secret_keys_redact_to_the_same_name():
+    data = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_json",
+                        "data": {AWS_KEYS[0]: {"calls": 3}, AWS_KEYS[1]: {"calls": 5}, "[REDACTED]": {"calls": 7}},
+                    },
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    await _guardrail().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="adecisions"
+    )
+    assert data["input"][0]["content"][0]["data"] == {
+        "[REDACTED] (2)": {"calls": 3},
+        "[REDACTED] (3)": {"calls": 5},
+        "[REDACTED]": {"calls": 7},
+    }
+
+
+@pytest.mark.asyncio
+async def test_pre_call_hook_redacts_keyed_secrets_inside_decisions_json_input():
+    data = {
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Check the service config."},
+                    {
+                        "type": "input_json",
+                        "data": {"db_password": "correcthorsebattery", "clients": [{"api_key": "zq8Rt2xLp0Vw7Ny"}], "replicas": 2},
+                    },
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    await _guardrail().async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="adecisions"
+    )
+    assert data["input"][0]["content"][1]["data"] == {
+        "db_password": "[REDACTED]",
+        "clients": [{"api_key": "[REDACTED]"}],
+        "replicas": 2,
+    }
+    assert _recorded(data)["masked_entity_count"] == {"Credential Keyword": 2}
+
+
+@pytest.mark.asyncio
 async def test_pre_call_hook_clean_request_records_allow():
     """A request with no secrets must be distinguishable from a redacted one."""
     guardrail = _guardrail()
@@ -989,3 +1090,137 @@ async def test_legacy_nameless_instance_records_nothing():
 
     assert data["messages"][0]["content"] == "use [REDACTED] for auth"
     assert "standard_logging_guardrail_information" not in data["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_basic_secret_detection_chat():
+    secret_instance: Final = _ENTERPRISE_SecretDetection()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-98765"))
+    local_cache: Final = DualCache()
+
+    test_data: Final = {
+        "messages": [
+            {
+                "role": "user",
+                "content": "Hey, how's it going, API_KEY = 'sk_1234567890abcdef'",
+            },
+            {
+                "role": "assistant",
+                "content": "Hello! I'm doing well. How can I assist you today?",
+            },
+            {
+                "role": "user",
+                "content": "this is my OPENAI_API_KEY = 'sk_1234567890abcdef'",
+            },
+            {
+                "role": "user",
+                "content": "My hi API Key is sk-Pc4nlxVoMz41290028TbMCxx, does it seem to be in the correct format?",
+            },
+            {"role": "user", "content": "i think it is +1 412-555-5555"},
+        ],
+        "model": "gpt-3.5-turbo",
+    }
+
+    await secret_instance.async_pre_call_hook(
+        cache=local_cache,
+        data=test_data,
+        user_api_key_dict=user_api_key_dict,
+        call_type="completion",
+    )
+
+    assert test_data == {
+        "messages": [
+            {"role": "user", "content": "Hey, how's it going, API_KEY = '[REDACTED]'"},
+            {
+                "role": "assistant",
+                "content": "Hello! I'm doing well. How can I assist you today?",
+            },
+            {"role": "user", "content": "this is my OPENAI_API_KEY = '[REDACTED]'"},
+            {
+                "role": "user",
+                "content": "My hi API Key is [REDACTED], does it seem to be in the correct format?",
+            },
+            {"role": "user", "content": "i think it is +1 412-555-5555"},
+        ],
+        "model": "gpt-3.5-turbo",
+    }, "Expect all API Keys to be masked"
+
+
+@pytest.mark.asyncio
+async def test_basic_secret_detection_text_completion():
+    secret_instance: Final = _ENTERPRISE_SecretDetection()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-98765"))
+    local_cache: Final = DualCache()
+
+    test_data: Final = {
+        "prompt": "Hey, how's it going, API_KEY = 'sk_1234567890abcdef', my OPENAI_API_KEY = 'sk_1234567890abcdef' and i want to know what is the weather",
+        "model": "gpt-3.5-turbo",
+    }
+
+    await secret_instance.async_pre_call_hook(
+        cache=local_cache,
+        data=test_data,
+        user_api_key_dict=user_api_key_dict,
+        call_type="completion",
+    )
+
+    assert test_data == {
+        "prompt": "Hey, how's it going, API_KEY = '[REDACTED]', my OPENAI_API_KEY = '[REDACTED]' and i want to know what is the weather",
+        "model": "gpt-3.5-turbo",
+    }
+
+
+@pytest.mark.asyncio
+async def test_basic_secret_detection_embeddings():
+    secret_instance: Final = _ENTERPRISE_SecretDetection()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-98765"))
+    local_cache: Final = DualCache()
+
+    test_data: Final = {
+        "input": "Hey, how's it going, API_KEY = 'sk_1234567890abcdef', my OPENAI_API_KEY = 'sk_1234567890abcdef' and i want to know what is the weather",
+        "model": "gpt-3.5-turbo",
+    }
+
+    await secret_instance.async_pre_call_hook(
+        cache=local_cache,
+        data=test_data,
+        user_api_key_dict=user_api_key_dict,
+        call_type="embedding",
+    )
+
+    assert test_data == {
+        "input": "Hey, how's it going, API_KEY = '[REDACTED]', my OPENAI_API_KEY = '[REDACTED]' and i want to know what is the weather",
+        "model": "gpt-3.5-turbo",
+    }
+
+
+@pytest.mark.asyncio
+async def test_basic_secret_detection_embeddings_list():
+    secret_instance: Final = _ENTERPRISE_SecretDetection()
+    user_api_key_dict: Final = UserAPIKeyAuth(api_key=hash_token("sk-98765"))
+    local_cache: Final = DualCache()
+
+    test_data: Final = {
+        "input": [
+            "hey",
+            "how's it going, API_KEY = 'sk_1234567890abcdef'",
+            "my OPENAI_API_KEY = 'sk_1234567890abcdef' and i want to know what is the weather",
+        ],
+        "model": "gpt-3.5-turbo",
+    }
+
+    await secret_instance.async_pre_call_hook(
+        cache=local_cache,
+        data=test_data,
+        user_api_key_dict=user_api_key_dict,
+        call_type="embedding",
+    )
+
+    assert test_data == {
+        "input": [
+            "hey",
+            "how's it going, API_KEY = '[REDACTED]'",
+            "my OPENAI_API_KEY = '[REDACTED]' and i want to know what is the weather",
+        ],
+        "model": "gpt-3.5-turbo",
+    }

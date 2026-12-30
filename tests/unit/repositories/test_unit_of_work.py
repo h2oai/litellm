@@ -7,6 +7,7 @@ import pytest
 from litellm.repositories.unit_of_work import (
     LinkedSpendResetWrites,
     budget_cascade_unit_of_work,
+    enduser_spend_reset_unit_of_work,
     spend_reset_unit_of_work,
 )
 
@@ -38,6 +39,9 @@ class FakeBatch:
         self.litellm_projecttable = FakeBatchTable("litellm_projecttable", self.calls)
         self.litellm_endusertable = FakeBatchTable("litellm_endusertable", self.calls)
 
+    def execute_raw(self, query: str, *args: object) -> None:
+        self.calls.append(("execute_raw", {"query": query}, {"args": args}))
+
     async def commit(self) -> None:
         self.commit_count += 1
 
@@ -47,16 +51,24 @@ async def test_updates_across_tables_share_one_batch_and_commit_once():
     reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
 
     async with spend_reset_unit_of_work(lambda: batch) as uow:
-        uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=reset_at, spend_decrement=1.5)
-        uow.users.queue_spend_reset(user_id="user-1", budget_reset_at=reset_at, spend_decrement=2.5)
-        uow.teams.queue_spend_reset(team_id="team-1", budget_reset_at=None, spend_decrement=0.0)
+        uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=reset_at, spend_decrement=1.5, expected_reset_at=None)
+        uow.users.queue_spend_reset(
+            user_id="user-1", budget_reset_at=reset_at, spend_decrement=2.5, expected_reset_at=None
+        )
+        uow.teams.queue_spend_reset(team_id="team-1", budget_reset_at=None, spend_decrement=0.0, expected_reset_at=None)
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
-    assert batch.calls == [
-        ("litellm_verificationtoken", {"token": "tok-1"}, {"spend": {"decrement": 1.5}, "budget_reset_at": reset_at}),
-        ("litellm_usertable", {"user_id": "user-1"}, {"spend": {"decrement": 2.5}, "budget_reset_at": reset_at}),
-        ("litellm_teamtable", {"team_id": "team-1"}, {"spend": {"decrement": 0.0}, "budget_reset_at": None}),
+    assert [call[2]["args"][:4] for call in batch.calls if call[0] == "execute_raw"] == [
+        ("tok-1", "2026-08-03T12:00:00.000000", "1.5", None),
+        ("user-1", "2026-08-03T12:00:00.000000", "2.5", None),
+    ]
+    assert [call for call in batch.calls if call[0] != "execute_raw"] == [
+        (
+            "litellm_teamtable.update_many",
+            {"team_id": "team-1", "budget_reset_at": None},
+            {"spend": {"decrement": 0.0}, "budget_reset_at": None},
+        ),
     ]
 
 
@@ -65,7 +77,7 @@ async def test_raising_inside_block_skips_commit():
 
     async def _blow_up_mid_transaction():
         async with spend_reset_unit_of_work(lambda: batch) as uow:
-            uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=None, spend_decrement=0.0)
+            uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=None, spend_decrement=0.0, expected_reset_at=None)
             raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError, match="boom"):
@@ -96,7 +108,6 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         uow.tags.queue_spend_zero(where=linked)
         uow.model_access_groups.queue_spend_zero(where=linked)
         uow.projects.queue_spend_zero(where=linked)
-        uow.endusers.queue_spend_zero(where={"user_id": {"in": ["enduser-1"]}})
         uow.budgets.queue_window_advance(budget_id="budget-1", budget_reset_at=reset_at)
         assert batch.commit_count == 0
 
@@ -108,8 +119,32 @@ async def test_budget_cascade_dependents_and_window_advance_share_one_batch():
         ("litellm_tagtable.update_many", linked, {"spend": 0}),
         ("litellm_modelaccessgroupbudgettable.update_many", linked, {"spend": 0}),
         ("litellm_projecttable.update_many", linked, {"spend": 0}),
-        ("litellm_endusertable.update_many", {"user_id": {"in": ["enduser-1"]}}, {"spend": 0}),
         ("litellm_budgettable.update_many", {"budget_id": "budget-1"}, {"budget_reset_at": reset_at}),
+    ]
+
+
+async def test_enduser_page_commits_on_its_own_batch():
+    """One tier can gate millions of end users, so a page of them lands in its
+    own transaction instead of riding the cascade's."""
+    batch = FakeBatch()
+
+    async with enduser_spend_reset_unit_of_work(lambda: batch) as writes:
+        writes.queue_spend_zero(where={"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}})
+        writes.queue_spend_decrement(where={"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 5.0}}, amount=5.0)
+        assert batch.commit_count == 0
+
+    assert batch.commit_count == 1
+    assert batch.calls == [
+        (
+            "litellm_endusertable.update_many",
+            {"user_id": {"in": ["enduser-1", "enduser-2"]}, "spend": {"gt": 0}},
+            {"spend": 0},
+        ),
+        (
+            "litellm_endusertable.update_many",
+            {"user_id": {"in": ["enduser-3"]}, "spend": {"gt": 5.0}},
+            {"spend": {"decrement": 5.0}},
+        ),
     ]
 
 

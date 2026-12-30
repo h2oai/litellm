@@ -20,6 +20,7 @@ import litellm
 from litellm._internal_context import current_billing_time, pinned_billing_time
 from litellm._logging import verbose_proxy_logger
 from litellm.cost_calculator import completion_cost
+from litellm.litellm_core_utils.cost_discount import parse_cost_discount_key
 from litellm.proxy._types import (
     CommonProxyErrors,
     CostEstimateRequest,
@@ -28,6 +29,7 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints.prompt_cache_prediction import router as prompt_cache_prediction_router
+from litellm.router_utils.deployment_pricing import deployment_pricing_models
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.utils import (
     CostBreakdown,
@@ -117,9 +119,7 @@ def _resolve_model_for_cost_lookup(model: str) -> ResolvedCostModel:
                 model_info: Final = first_deployment.get("model_info", {})
                 custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
                 provider: Final = str(custom_llm_provider) if custom_llm_provider is not None else None
-                # base_model wins (needed for Azure custom deployment names)
-                base_model: Final = model_info.get("base_model") or litellm_params.get("base_model")
-                resolved_model: Final = base_model or litellm_params.get("model")
+                resolved_model: Final = next(iter(deployment_pricing_models(first_deployment)), None)
                 if resolved_model:
                     verbose_proxy_logger.debug("Resolved model '%s' to '%s' from router", model, resolved_model)
                     custom_cost_per_token: Final = _extract_custom_pricing(
@@ -238,11 +238,14 @@ async def update_cost_discount_config(
 
     Updates the cost_discount_config in litellm_settings.
     Discounts should be between 0 and 1 (e.g., 0.05 = 5% discount).
+    A key may also be <provider>/<model-pattern>, where the pattern is an
+    fnmatch glob matched against the model name.
 
     Example:
     ```json
     {
         "vertex_ai": 0.05,
+        "vertex_ai/claude-*": 0.20,
         "gemini": 0.05,
         "openai": 0.01
     }
@@ -267,10 +270,16 @@ async def update_cost_discount_config(
         )
 
     # Validate that all providers are valid LiteLLM providers
-    invalid_providers: Final = []
-    for provider in cost_discount_config:
-        if provider not in LlmProvidersSet:
-            invalid_providers.append(provider)
+    parsed_keys: Final = tuple((key, parse_cost_discount_key(key)) for key in cost_discount_config)
+    empty_pattern_key: Final = next((key for key, parsed in parsed_keys if parsed.model_pattern == ""), None)
+    if empty_pattern_key is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model pattern for {empty_pattern_key} cannot be empty",
+        )
+    invalid_providers: Final = tuple(
+        parsed.provider for _, parsed in parsed_keys if parsed.provider not in LlmProvidersSet
+    )
 
     if invalid_providers:
         raise HTTPException(

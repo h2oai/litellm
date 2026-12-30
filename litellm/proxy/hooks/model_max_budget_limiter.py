@@ -1,8 +1,9 @@
 import asyncio
 import json
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Final
 
@@ -11,18 +12,25 @@ from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import Span
+from litellm.litellm_core_utils.core_helpers import reconstruct_model_name
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.litellm_core_utils.hidden_params import HIDDEN_PARAMS_ATTR
+from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.llms.azure.ptu_capacity import is_str_keyed_mapping
 from litellm.llms.bedrock.common_utils import get_bedrock_base_model
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_served_model
+from litellm.llms.gemini.empty_image_response import success_cost_without_failed_image_answers
 from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
-from litellm.router_strategy.budget_limiter import RouterBudgetLimiting
+from litellm.router_strategy.budget_limiter import RouterBudgetLimiting, budget_window_seconds
 from litellm.router_utils.batch_utils import batch_charged_once_marker_key, batch_id_to_charge_once
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import BudgetConfig, StandardLoggingPayload
+from litellm.types.utils import BudgetConfig
 
 VIRTUAL_KEY_SPEND_CACHE_KEY_PREFIX: Final = "virtual_key_spend"
 END_USER_SPEND_CACHE_KEY_PREFIX: Final = "end_user_model_spend"
 USER_SPEND_CACHE_KEY_PREFIX: Final = "user_model_spend"
 TEAM_SPEND_CACHE_KEY_PREFIX: Final = "team_model_spend"
+TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX: Final = "team_member_model_spend"
 
 _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
     {
@@ -30,6 +38,7 @@ _SPEND_CACHE_KEY_PREFIXES: Final = MappingProxyType(
         Litellm_EntityType.USER: USER_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.END_USER: END_USER_SPEND_CACHE_KEY_PREFIX,
         Litellm_EntityType.TEAM: TEAM_SPEND_CACHE_KEY_PREFIX,
+        Litellm_EntityType.TEAM_MEMBER: TEAM_MEMBER_SPEND_CACHE_KEY_PREFIX,
     }
 )
 
@@ -37,12 +46,15 @@ _LEGACY_REQUEST_MODEL_SCOPES: Final = frozenset({Litellm_EntityType.KEY, Litellm
 
 _PROCESS_STARTED_AT: Final = time.monotonic()
 
+_LATEST_RESET_AT: Final = datetime(9999, 12, 31, tzinfo=timezone.utc).timestamp()
+
 _BUDGET_START_TIME_KEY_PREFIXES: Final = MappingProxyType(
     {
         Litellm_EntityType.KEY: "virtual_key_budget_start_time",
         Litellm_EntityType.USER: "user_model_budget_start_time",
         Litellm_EntityType.END_USER: "end_user_budget_start_time",
         Litellm_EntityType.TEAM: "team_model_budget_start_time",
+        Litellm_EntityType.TEAM_MEMBER: "team_member_model_budget_start_time",
     }
 )
 
@@ -59,6 +71,10 @@ class ResolvedModelBudget:
 
     budget_model: str
     budget_config: BudgetConfig
+
+
+def team_member_budget_entity_id(user_id: str, team_id: str) -> str:
+    return f"{len(user_id)}:{user_id}:{team_id}"
 
 
 def model_budget_spend_cache_key(
@@ -185,17 +201,29 @@ def _bedrock_candidates(model: str) -> tuple[str, ...]:
     return (base_model, without_vendor) if without_vendor else (base_model,)
 
 
+@dataclass(frozen=True, slots=True)
+class _WindowReading:
+    current_spend: float
+    started_at: float | None
+
+
 async def build_model_max_budget_usage(
     entity_type: Litellm_EntityType,
     entity_id: str | None,
     model_max_budget: Mapping[str, object] | None,
     cache: DualCache | None,
+    now: datetime | None = None,
 ) -> dict[str, dict[str, object]]:
     """Current-window spend per configured budget model, as `/key/info` and `/user/info` report it.
 
     `cache` must be the DualCache the limiter writes the counters to; callers
     read it off the limiter rather than re-deriving it, so a scope that is being
     blocked can never report zero usage.
+
+    `budget_reset_at` is when the open window ends and its spend counter
+    expires, which is the window's start plus its period. It is None when no
+    window is open, because nothing has been charged since the last one ended,
+    and when the window ends after year 9999, so it never resets.
     """
     if cache is None or entity_id is None or not model_max_budget:
         return {}
@@ -208,41 +236,80 @@ async def build_model_max_budget_usage(
     )
     if not budgets:
         return {}
-    spend_keys: Final = tuple(
-        model_budget_spend_cache_key(
-            entity_type=entity_type,
-            entity_id=entity_id,
-            budget_model=budget_model,
-            budget_duration=budget_config.budget_duration,
-        )
-        for budget_model, budget_config in budgets
+    windows: Final = await _read_windows(
+        cache=cache,
+        spend_keys=tuple(
+            model_budget_spend_cache_key(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                budget_model=budget_model,
+                budget_duration=budget_config.budget_duration,
+            )
+            for budget_model, budget_config in budgets
+        ),
+        start_time_keys=tuple(
+            model_budget_start_time_cache_key(
+                entity_type=entity_type,
+                entity_id=entity_id,
+                budget_model=budget_model,
+                budget_duration=budget_config.budget_duration,
+            )
+            for budget_model, budget_config in budgets
+        ),
     )
-    current_spends: Final = await _current_window_spends(cache=cache, spend_keys=spend_keys)
+    current_time: Final = (now or datetime.now(timezone.utc)).timestamp()
     return {
         budget_model: {
-            "current_spend": round(current_spend, 4),
+            "current_spend": round(window.current_spend, 4),
             "budget_limit": budget_config.max_budget,
             "time_period": budget_config.budget_duration,
+            "budget_reset_at": _window_reset_at(
+                started_at=window.started_at,
+                budget_duration=budget_config.budget_duration,
+                now=current_time,
+            ),
         }
-        for (budget_model, budget_config), current_spend in zip(budgets, current_spends, strict=True)
+        for (budget_model, budget_config), window in zip(budgets, windows, strict=True)
     }
 
 
 @with_service_target("model_budgets")
-async def _current_window_spends(cache: DualCache, spend_keys: Sequence[str]) -> tuple[float, ...]:
-    """Redis holds the window total across replicas; the in-memory copy is one replica's share."""
-    keys: Final = list(spend_keys)
+async def _read_windows(
+    cache: DualCache, spend_keys: Sequence[str], start_time_keys: Sequence[str]
+) -> tuple[_WindowReading, ...]:
+    """Every window's spend and start time in one batched read, however many models are budgeted.
+
+    Redis holds the window total across replicas; the in-memory copy is one replica's share.
+    """
+    keys: Final = [*spend_keys, *start_time_keys]
     redis_cache: Final = cache.redis_cache
     if redis_cache is not None:
         shared: Final = await redis_cache.async_batch_get_cache(key_list=keys)
-        return tuple(_as_spend(shared.get(key)) for key in keys)
+        return _readings(tuple(_as_float(shared.get(key)) for key in keys), window_count=len(spend_keys))
     # async_batch_get_cache returns None if it fails internally, and its result is
     # index-aligned with `keys` otherwise. An unusable result reads as a miss,
     # which is what a never-written counter already reads as.
     batched: Final = await cache.async_batch_get_cache(keys=keys)
     if not isinstance(batched, list) or len(batched) != len(keys):
-        return (0.0,) * len(keys)
-    return tuple(_as_spend(current_spend) for current_spend in batched)
+        return tuple(_WindowReading(current_spend=0.0, started_at=None) for _ in spend_keys)
+    return _readings(tuple(_as_float(value) for value in batched), window_count=len(spend_keys))
+
+
+def _readings(values: Sequence[float | None], window_count: int) -> tuple[_WindowReading, ...]:
+    """`values` holds every window's spend followed by every window's start, in the same order."""
+    return tuple(
+        _WindowReading(current_spend=spend or 0.0, started_at=started_at)
+        for spend, started_at in zip(values[:window_count], values[window_count:], strict=True)
+    )
+
+
+def _window_reset_at(started_at: float | None, budget_duration: str | None, now: float) -> str | None:
+    if started_at is None or budget_duration is None:
+        return None
+    ends_at: Final = started_at + budget_window_seconds(started_at, budget_duration)
+    if ends_at <= now or ends_at > _LATEST_RESET_AT:
+        return None
+    return datetime.fromtimestamp(ends_at, tz=timezone.utc).isoformat()
 
 
 def _usable_budget_config(raw_budget_config: object) -> BudgetConfig | None:
@@ -263,6 +330,15 @@ def _as_spend(current_spend: object) -> float:
         return 0.0
 
 
+def _as_float(value: object) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)  # pyright: ignore[reportArgumentType]  # non-numeric falls to the except
+    except (TypeError, ValueError):
+        return None
+
+
 def _resolve_entity_model_budgets(
     model: str,
     entity_budgets: Iterable[tuple[Litellm_EntityType, str | None, object]],
@@ -277,6 +353,30 @@ def _resolve_entity_model_budgets(
     )
 
 
+def _metadata_string_value(metadata: Mapping[str, object], key: str) -> str | None:
+    value: Final = metadata.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _called_firerouter_model(
+    kwargs: Mapping[str, object],
+    payload: Mapping[str, object],
+    response_obj: object,
+    metadata: dict[str, object],
+) -> str | None:
+    """The model a FireRouter call asked for, since the logged model is the one FireRouter served."""
+    called_model: Final = kwargs.get("model")
+    if not isinstance(called_model, str) or kwargs.get("custom_llm_provider") != "fireworks_ai":
+        return None
+    response_hidden_params: Final[object] = getattr(response_obj, HIDDEN_PARAMS_ATTR, None)
+    served_model: Final = get_fireworks_served_model(response_hidden_params) or get_fireworks_served_model(
+        payload.get("hidden_params")
+    )
+    if served_model is None:
+        return None
+    return reconstruct_model_name(called_model, "fireworks_ai", metadata)
+
+
 class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
     """
     Handles budgets for model + virtual key
@@ -284,8 +384,9 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
     Example: key=$LITELLM_API_KEY, model=gpt-4o, max_budget=100, time_period=1d
     """
 
-    def __init__(self, dual_cache: DualCache):
+    def __init__(self, dual_cache: DualCache, clock: Callable[[], float] = time.time):
         self.dual_cache = dual_cache
+        self._clock = clock
         self.redis_increment_operation_queue = []
         self._redis_increment_queue_lock = asyncio.Lock()
         self._redis_increment_flush_lock = asyncio.Lock()
@@ -397,6 +498,24 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             exceeded_message=f"LiteLLM Team: {team_id}, exceeded budget for model={model}",
         )
 
+    @with_service_target("model_budgets")
+    async def is_team_member_within_model_budget(
+        self,
+        user_id: str,
+        team_id: str,
+        team_member_model_max_budget: Mapping[str, object],
+        model: str,
+    ) -> bool:
+        return await self._is_entity_within_model_budget(
+            entity_type=Litellm_EntityType.TEAM_MEMBER,
+            entity_id=team_member_budget_entity_id(user_id=user_id, team_id=team_id),
+            model_max_budget=team_member_model_max_budget,
+            model=model,
+            exceeded_message=(
+                f"LiteLLM Team Member: user={user_id}, team={team_id}, exceeded budget for model={model}"
+            ),
+        )
+
     async def _is_entity_within_model_budget(
         self,
         entity_type: Litellm_EntityType,
@@ -480,23 +599,26 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         return healthy_deployments
 
     @with_service_target("model_budgets")
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         """
         Track spend for virtual key + model in DualCache
 
         Example: key=$LITELLM_API_KEY, model=gpt-4o, max_budget=100, time_period=1d
         """
         verbose_proxy_logger.debug("in RouterBudgetLimiting.async_log_success_event")
-        standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
-        if standard_logging_payload is None:
+        payload: Final = kwargs.get("standard_logging_object")
+        if not is_str_keyed_mapping(payload):
             verbose_proxy_logger.debug(
                 "Skipping _PROXY_VirtualKeyModelMaxBudgetLimiter.async_log_success_event: standard_logging_payload is None"
             )
             return
 
-        _litellm_params: Final[dict] = kwargs.get("litellm_params", {}) or {}
-        _metadata: Final[dict] = _litellm_params.get("metadata", {}) or {}
-        payload_metadata: Final = standard_logging_payload.get("metadata") or {}
+        litellm_params: Final = kwargs.get("litellm_params")
+        metadata: Final = StandardLoggingPayloadSetup.merge_litellm_metadata(
+            litellm_params if is_str_keyed_mapping(litellm_params) else {}
+        )
 
         # Use model_group (the user-facing model alias, e.g. "gpt-4o") when
         # available.  The enforcement path receives the model name from
@@ -504,27 +626,71 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
         # tracking cache key must resolve from the same name.  Falling back to
         # the deployment-level "model" field preserves behaviour for non-proxy
         # or non-router deployments where model_group is None.
-        model: Final = standard_logging_payload.get("model_group") or standard_logging_payload.get("model")
+        model: Final = (
+            _metadata_string_value(payload, "model_group")
+            or _called_firerouter_model(kwargs, payload, response_obj, metadata)
+            or _metadata_string_value(payload, "model")
+        )
         if model is None:
             return
 
-        response_cost: Final[float] = standard_logging_payload.get("response_cost", 0)
-        key_model_max_budget: Final = _metadata.get("user_api_key_model_max_budget")
+        raw_cost: Final = payload.get("response_cost")
+        response_cost: Final = success_cost_without_failed_image_answers(
+            kwargs, raw_cost if isinstance(raw_cost, (int, float)) else 0
+        )
+        identity_metadata: Final = payload.get("metadata")
+        await self.record_model_spend(
+            model=model,
+            response_cost=response_cost,
+            metadata=metadata,
+            identity_metadata=identity_metadata if is_str_keyed_mapping(identity_metadata) else {},
+            end_user_id=_metadata_string_value(payload, "end_user"),
+            batch_id=batch_id_to_charge_once(
+                call_type=kwargs.get("call_type"),
+                response_obj=response_obj,
+                response_cost=response_cost,
+            ),
+        )
+
+    async def record_model_spend(
+        self,
+        *,
+        model: str,
+        response_cost: float,
+        metadata: Mapping[str, object],
+        identity_metadata: Mapping[str, object],
+        end_user_id: str | None = None,
+        batch_id: str | None = None,
+    ) -> None:
+        key_model_max_budget: Final = metadata.get("user_api_key_model_max_budget")
+        team_member_user_id: Final = _metadata_string_value(
+            identity_metadata,
+            "user_api_key_user_id",
+        )
+        team_member_team_id: Final = _metadata_string_value(
+            identity_metadata,
+            "user_api_key_team_id",
+        )
+        team_member_entity_id: Final = (
+            team_member_budget_entity_id(user_id=team_member_user_id, team_id=team_member_team_id)
+            if team_member_user_id is not None and team_member_team_id is not None
+            else None
+        )
         entity_budgets: Final = (
             (
                 Litellm_EntityType.KEY,
-                payload_metadata.get("user_api_key_hash"),
+                _metadata_string_value(identity_metadata, "user_api_key_hash"),
                 key_model_max_budget,
             ),
             (
                 Litellm_EntityType.TEAM,
-                payload_metadata.get("user_api_key_team_id"),
+                team_member_team_id,
                 (
-                    _metadata.get("user_api_key_team_model_max_budget")
+                    metadata.get("user_api_key_team_model_max_budget")
                     if team_model_budget_applies(
                         model=model,
                         key_model_max_budget=(
-                            key_model_max_budget if isinstance(key_model_max_budget, Mapping) else None
+                            key_model_max_budget if is_str_keyed_mapping(key_model_max_budget) else None
                         ),
                     )
                     else None
@@ -532,13 +698,18 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             ),
             (
                 Litellm_EntityType.USER,
-                payload_metadata.get("user_api_key_user_id"),
-                _metadata.get("user_api_key_user_model_max_budget"),
+                team_member_user_id,
+                metadata.get("user_api_key_user_model_max_budget"),
             ),
             (
                 Litellm_EntityType.END_USER,
-                standard_logging_payload.get("end_user") or payload_metadata.get("user_api_key_end_user_id"),
-                _metadata.get("user_api_key_end_user_model_max_budget"),
+                end_user_id or _metadata_string_value(identity_metadata, "user_api_key_end_user_id"),
+                metadata.get("user_api_key_end_user_model_max_budget"),
+            ),
+            (
+                Litellm_EntityType.TEAM_MEMBER,
+                team_member_entity_id,
+                metadata.get("user_api_key_team_member_model_max_budget"),
             ),
         )
 
@@ -551,11 +722,6 @@ class _PROXY_VirtualKeyModelMaxBudgetLimiter(RouterBudgetLimiting):
             )
             return
 
-        batch_id: Final = batch_id_to_charge_once(
-            call_type=kwargs.get("call_type"),
-            response_obj=response_obj,
-            response_cost=response_cost,
-        )
         for entity_type, entity_id, resolved in resolved_budgets:
             await self._charge_entity(
                 entity_type=entity_type,

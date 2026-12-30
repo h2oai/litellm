@@ -35,6 +35,8 @@ import logging
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from collections.abc import Callable
 from typing import Any, Dict, Final, Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -46,6 +48,7 @@ from litellm_enterprise.proxy.hooks.managed_files import PROXY_LiteLLMManagedFil
 import litellm
 import litellm.proxy.batches_endpoints.endpoints as endpoints
 import litellm.proxy.proxy_server as proxy_server
+from litellm.constants import UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -57,7 +60,7 @@ from litellm.types.llms.openai import BatchJobStatus
 from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo
 from litellm.types.utils import CredentialItem, LiteLLMBatch, SpecialEnums
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 
 # --------------------------------------------------------------------------- #
 # Fixtures: distinguishable credentials per model so a wrong/hardcoded model_id
@@ -522,6 +525,29 @@ async def test_create__fallback_explicit_provider_bypasses_not_found_gate(harnes
 
 
 @pytest.mark.asyncio
+async def test_create__fallback_workload_identity_alone_forwards(
+    harness: Harness, no_openai_creds: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    token_file = tmp_path / "subject_token.jwt"
+    token_file.write_text("subject-token-from-file")
+    monkeypatch.setenv("OPENAI_IDENTITY_PROVIDER_ID", "idp_test123")
+    monkeypatch.setenv("OPENAI_SERVICE_ACCOUNT_ID", "user-test456")
+    monkeypatch.setenv("OPENAI_IDENTITY_TOKEN_FILE", str(token_file))
+    set_body(
+        harness,
+        {
+            "input_file_id": "file-plain",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+
+    await call_create(harness)
+
+    assert harness.acreate_kwargs()["custom_llm_provider"] == "openai"
+
+
+@pytest.mark.asyncio
 async def test_create__fallback_env_key_alone_forwards(harness, monkeypatch):
     monkeypatch.setattr(litellm, "api_key", None)
     monkeypatch.setattr(litellm, "openai_key", None)
@@ -837,6 +863,54 @@ async def test_create__unified_executed_provider_runs_inside_litellm(harness, ex
     assert create_kwargs["user_api_key_dict"] is caller
     assert create_kwargs["create_request"]["model"] == "my-vllm"
     assert resp.id == "litellm-executed-batch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_cache_enabled", [True, False], ids=["cache-on", "cache-enabled-after-create"])
+async def test_create__executed_batch_carries_the_callers_resolved_cache_partition(
+    harness, executed_runner, monkeypatch: pytest.MonkeyPatch, response_cache_enabled: bool
+):
+    from litellm.caching.caching import Cache
+    from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
+    from litellm.types.caching import ExactCacheScope
+
+    async def _real_request_setup(**kwargs: Any) -> tuple[dict, MagicMock]:
+        batches_request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/v1/batches",
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": b"",
+                "client": ("127.0.0.1", 1234),
+            }
+        )
+        setup = await add_litellm_data_to_request(
+            data=dict(harness.body["body"]),
+            request=batches_request,
+            general_settings={},
+            **{name: kwargs[name] for name in ("user_api_key_dict", "proxy_config", "version")},
+        )
+        return setup, MagicMock()
+
+    monkeypatch.setattr(litellm, "cache", Cache() if response_cache_enabled else None)
+    harness.pre_call.side_effect = _real_request_setup
+    runner, _ = executed_runner
+    caller: Final = UserAPIKeyAuth(api_key="hashed-key", user_id="user-a", team_id="team-vllm")
+    set_body(
+        harness,
+        {
+            "input_file_id": _managed_input_file_id("my-vllm"),
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+            "litellm_metadata": {"user_api_key_exact_cache_partition": "claimed-partition"},
+        },
+    )
+    await call_create(harness, user=caller)
+
+    expected: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, ExactCacheScope.KEY)
+    assert expected not in ("", "claimed-partition")
+    assert runner.create.call_args.kwargs["cache_partition"] == expected
 
 
 @pytest.mark.asyncio
@@ -1162,6 +1236,34 @@ async def test_create__uses_acreate_batch_route_type(harness, openai_env_creds):
     await call_create(harness)
 
     assert harness.pre_call.call_args.kwargs["route_type"] == "acreate_batch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loadbalancing", [True, False], ids=["load_balanced", "unified_branch"])
+async def test_create__pre_call_ownership_denial_stops_every_dispatch_branch(harness, loadbalancing: bool):
+    set_body(
+        harness,
+        {
+            "input_file_id": "litellm_proxy_unified_id",
+            "model": "vertex-model",
+            "endpoint": "/v1/chat/completions",
+            "completion_window": "24h",
+        },
+    )
+    harness.is_known_model.return_value = True
+    harness.pre_call.side_effect = HTTPException(status_code=403, detail="does not have access to the file")
+
+    with (
+        patch.object(litellm, "enable_loadbalancing_on_batch_endpoints", loadbalancing),
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value="unified-xyz"),
+        patch.object(endpoints, "get_models_from_unified_file_id", return_value=["vertex-model"]),
+        pytest.raises(ProxyException) as exc,
+    ):
+        await call_create(harness)
+
+    assert exc.value.code == "403", exc.value
+    harness.router_acreate.assert_not_called()
+    harness.litellm_acreate.assert_not_called()
 
 
 def install_managed_files_hook(harness: Harness) -> AsyncMock:
@@ -1787,6 +1889,75 @@ async def test_retrieve__db_non_terminal_state_syncs_with_provider(retrieve_harn
     # Provider sync happened despite the DB hit.
     assert retrieve_harness.litellm_aretrieve.call_count == 1
     assert retrieve_harness.update_batch_in_db.call_count == 1
+
+
+def _hook_rewriting_the_batch_id_to(batch_id: str) -> Callable[..., LiteLLMBatch]:
+    def hook(*, response: LiteLLMBatch, **_: object) -> LiteLLMBatch:
+        response.id = batch_id
+        return response
+
+    return hook
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider_endpoint", ["/v1/chat/completions", ""])
+async def test_retrieve__provider_sync_keeps_the_endpoint_the_batch_was_created_for(
+    retrieve_harness: RetrieveHarness, provider_endpoint: str
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": provider_endpoint}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+    retrieve_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "in_progress")
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert retrieve_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
+    assert resp._hidden_params["unified_batch_id"] == UNIFIED_BATCH_ID
+
+
+@pytest.mark.asyncio
+async def test_retrieve__a_saved_batch_without_an_endpoint_keeps_the_providers(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(update={"endpoint": ""})
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress")
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/chat/completions"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_retrieve__an_embeddings_endpoint_from_the_provider_corrects_a_saved_chat_endpoint(
+    retrieve_harness: RetrieveHarness,
+) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="validating").model_copy(
+        update={"endpoint": "/v1/chat/completions"}
+    )
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    retrieve_harness.get_batch_from_db.return_value = (MagicMock(status="validating"), stored)
+    retrieve_harness.router.aretrieve_batch.return_value = provider_batch
+
+    with patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID):
+        resp: Final = await call_retrieve(retrieve_harness, "batch-unified-blob")
+
+    assert resp.endpoint == "/v1/embeddings"
+    assert retrieve_harness.update_batch_in_db.call_args.kwargs["response"].endpoint == "/v1/embeddings"
 
 
 @pytest.mark.asyncio
@@ -2544,6 +2715,32 @@ async def test_cancel__db_write_receives_caller_auth(cancel_harness):
 
 
 @pytest.mark.asyncio
+async def test_cancel__keeps_the_endpoint_the_batch_was_created_for(cancel_harness: CancelHarness) -> None:
+    stored: Final = make_batch(id="batch-unified-blob", status="in_progress").model_copy(
+        update={"endpoint": "/v1/embeddings"}
+    )
+    stored_row: Final = MagicMock(status="in_progress", file_object=stored.model_dump(mode="json"))
+    prisma_client: Final = AsyncMock()
+    prisma_client.db.litellm_managedobjecttable.find_first.return_value = stored_row
+    provider_batch: Final = make_batch(id="batch-raw-xyz", status="cancelling")
+    cancel_harness.router.acancel_batch.return_value = provider_batch
+    cancel_harness.logging.post_call_success_hook.side_effect = _hook_rewriting_the_batch_id_to("batch-unified-blob")
+    cancel_harness.logging.get_proxy_hook.return_value = object()
+
+    with (
+        patch.object(endpoints, "is_base64_encoded_unified_file_id", return_value=UNIFIED_BATCH_ID),
+        patch.object(proxy_server, "prisma_client", prisma_client),
+    ):
+        resp: Final = await call_cancel(cancel_harness, "batch-unified-blob")
+
+    assert (resp.endpoint, resp.status) == ("/v1/embeddings", "cancelling")
+    written: Final = cancel_harness.update_batch_in_db.call_args.kwargs
+    assert (written["response"].endpoint, written["db_batch_object"]) == ("/v1/embeddings", stored_row)
+    assert cancel_harness.logging.post_call_success_hook.call_args.kwargs["response"].endpoint == "/v1/embeddings"
+    assert (provider_batch.id, provider_batch.endpoint) == ("batch-unified-blob", "/v1/embeddings")
+
+
+@pytest.mark.asyncio
 async def test_cancel__unified_missing_model_id_400(cancel_harness):
     # unified id with no model_id segment -> get_model_id returns None -> 400.
     with patch.object(
@@ -3138,12 +3335,26 @@ async def test_retrieve__managed_batch_still_accounts_inline_without_a_poller(re
 
 
 @pytest.mark.asyncio
-async def test_retrieve__raw_batch_id_is_untouched_by_the_poller_handoff(retrieve_harness, openai_env_creds):
-    with patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)):
-        await call_retrieve(retrieve_harness, "batch-raw-xyz")
+@pytest.mark.parametrize(
+    ("poller_owns_it", "left_to_the_poller"),
+    ((True, True), (False, None)),
+    ids=("left_to_the_poller_that_bills_it", "accounted_inline_when_the_poller_does_not_bill_it"),
+)
+async def test_retrieve__unmanaged_batch_defers_cost_only_to_a_poller_that_bills_it(
+    retrieve_harness, poller_owns_it, left_to_the_poller
+):
+    retrieve_harness.litellm_aretrieve.return_value = make_batch(
+        id="batch-raw-xyz", status="completed", output_file_id="gs://bucket/out"
+    )
+    with (
+        patch.object(endpoints, "batch_cost_poller_is_active", MagicMock(return_value=True)),
+        patch.object(endpoints, "batch_cost_poller_owns_unmanaged_batch", AsyncMock(return_value=poller_owns_it)),
+    ):
+        await call_retrieve(retrieve_harness, "batch-raw-xyz", provider="vertex_ai")
 
-    metadata = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
-    assert metadata.get("batch_ignore_default_logging") is None
+    metadata: Final = retrieve_harness.litellm_aretrieve.await_args.kwargs.get("litellm_metadata") or {}
+    assert metadata.get("batch_ignore_default_logging") is left_to_the_poller
+    assert metadata.get(UNMANAGED_BATCH_BILLED_BY_COST_POLLER_METADATA_KEY) is left_to_the_poller
 
 
 def _key_restricted_to(*models: str) -> UserAPIKeyAuth:

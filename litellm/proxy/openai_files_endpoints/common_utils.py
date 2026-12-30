@@ -2,7 +2,7 @@ import base64
 import logging
 import mimetypes
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
@@ -15,9 +15,14 @@ from typing import (
     get_args,
     runtime_checkable,
 )
+from urllib.parse import unquote, urlparse
 
+from pydantic import TypeAdapter
+
+from litellm._logging import verbose_proxy_logger
 from litellm.batches.batch_utils import batch_cost_is_final
 from litellm.constants import MAX_FILE_LIST_LIMIT
+from litellm.llms.vertex_ai.common_utils import GEMINI_FILES_API_V1_URI_PREFIX
 from litellm.proxy._types import ProxyException
 from litellm.repositories.managed_file_repository import ManagedFileRepository
 from litellm.repositories.table_repositories import (
@@ -40,6 +45,7 @@ if TYPE_CHECKING:
 FILE_LIST_CONTINUATION_CHUNK_SIZE: Final = 500
 
 BATCH_CREATE_HIDDEN_PARAM: Final = "batch_create"
+_STORED_BATCH_ADAPTER: Final = TypeAdapter(dict[str, object])
 LITELLM_EXECUTED_BATCH_ID_PREFIX: Final = "litellm_batch_"
 
 
@@ -339,6 +345,51 @@ def get_original_file_id(encoded_id: str) -> str:
         return encoded_id
     except Exception:
         return encoded_id
+
+
+_GEMINI_FILES_HOST: Final = "generativelanguage.googleapis.com"
+
+
+def canonical_provider_file_id(file_id: str) -> str:
+    """The one spelling of a provider file id that ownership rows store and look up, so ``files/abc``,
+    ``files%2Fabc``, ``abc/`` and the Gemini file URL all resolve to the bare ``abc``. Every other URL or URI
+    (``s3://``, ``gs://``, a storage blob URL) is returned unchanged, so an upload whose name happens to contain
+    ``files/<id>`` never indexes someone else's ``<id>``."""
+    decoded: Final = unquote(file_id).strip()
+    is_url: Final = "://" in decoded
+    if is_url and urlparse(decoded).hostname != _GEMINI_FILES_HOST:
+        return file_id
+    path: Final = urlparse(decoded).path if is_url else decoded
+    files_index: Final = path.find("files/")
+    bare: Final = (path[files_index:] if files_index != -1 else path).strip("/").removeprefix("files/").strip("/")
+    return bare or decoded
+
+
+_GEMINI_FILES_URL: Final = "https://generativelanguage.googleapis.com/v1beta/files/"
+
+
+def _gemini_files_tail(file_id: str) -> str:
+    """The id Gemini resolves ``file_id`` to, whatever scheme or case wraps it: the text after its ``files/``."""
+    files_index: Final = file_id.find("files/")
+    return file_id[files_index:].strip("/").removeprefix("files/").strip("/") if files_index != -1 else ""
+
+
+def _iter_stored_forms(bare_ids: Sequence[str]) -> Iterator[str]:
+    for bare_id in bare_ids:
+        yield bare_id
+        yield f"files/{bare_id}"
+        yield f"{_GEMINI_FILES_URL}{bare_id}"
+        yield f"{GEMINI_FILES_API_V1_URI_PREFIX}{bare_id}"
+
+
+def provider_file_id_spellings(file_id: str) -> tuple[str, ...]:
+    """Every spelling an ownership row may hold for ``file_id``: as sent, unwrapped from a model-encoded id and
+    canonicalized, reduced the way Gemini reduces it, plus the ``files/`` and Gemini URL forms that upload rows
+    stored before ids were canonicalized."""
+    original: Final = get_original_file_id(file_id)
+    reductions: Final = (canonical_provider_file_id(original), _gemini_files_tail(unquote(original)))
+    bare_ids: Final = tuple(dict.fromkeys(bare for bare in reductions if bare))
+    return tuple(dict.fromkeys((file_id, *_iter_stored_forms(bare_ids))))
 
 
 def is_model_embedded_id(file_id: str) -> bool:
@@ -658,6 +709,35 @@ def add_deployment_model_info(
     }
 
 
+def _deployment_drop_params(llm_router: "Router", model_id: str) -> bool | str | None:
+    deployment: Final = llm_router.get_credential_deployment(model_id=model_id)
+    return deployment.litellm_params.drop_params if deployment is not None else None
+
+
+def _as_drop_params(drop_params: object) -> Mapping[str, bool | str]:
+    return MappingProxyType({"drop_params": drop_params} if isinstance(drop_params, (bool, str)) else {})
+
+
+def router_default_drop_params(
+    llm_router: Optional["Router"], request: Mapping[str, object]
+) -> Mapping[str, bool | str]:
+    if llm_router is None or request.get("drop_params") is not None:
+        return MappingProxyType({})
+    router_defaults: Final = cast(  # cast-ok: the Router stores default_litellm_params as an untyped dict
+        Mapping[str, object], llm_router.default_litellm_params
+    )
+    return _as_drop_params(router_defaults.get("drop_params"))
+
+
+def configured_drop_params(
+    llm_router: Optional["Router"], model_id: str, request: Mapping[str, object]
+) -> Mapping[str, bool | str]:
+    router_default: Final = router_default_drop_params(llm_router, request)
+    if llm_router is None or request.get("drop_params") is not None or router_default:
+        return router_default
+    return _as_drop_params(_deployment_drop_params(llm_router, model_id))
+
+
 def prepare_data_with_credentials(
     data: dict,
     credentials: dict,
@@ -885,7 +965,10 @@ def is_gemini_supported_mime_type(mime_type: str) -> bool:
     )
 
 
-def get_content_type_from_file_object(file_object: dict | None) -> str:
+_DECODED_JSON: Final = TypeAdapter(object)
+
+
+def get_content_type_from_file_object(file_object: object) -> str:
     """
     Determine content type from file object (from database or API response).
 
@@ -901,15 +984,19 @@ def get_content_type_from_file_object(file_object: dict | None) -> str:
     if not file_object:
         return "application/octet-stream"
 
-    # Handle JSON string
-    if isinstance(file_object, str):
-        import json
+    if not isinstance(file_object, str):
+        return _content_type_from_decoded_file_object(file_object)
 
-        try:
-            file_object = json.loads(file_object)
-        except json.JSONDecodeError:
-            return "application/octet-stream"
+    import json
 
+    try:
+        decoded_file_object: Final = _DECODED_JSON.validate_python(json.loads(file_object))
+    except json.JSONDecodeError:
+        return "application/octet-stream"
+    return _content_type_from_decoded_file_object(decoded_file_object)
+
+
+def _content_type_from_decoded_file_object(file_object: object) -> str:
     if not isinstance(file_object, dict):
         return "application/octet-stream"
 
@@ -1367,6 +1454,16 @@ async def ensure_batch_response_managed_file_ids(
             )
 
 
+def batch_response_from_stored_file_object(file_object: object) -> "LiteLLMBatch":
+    from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+    from litellm.types.utils import LiteLLMBatch
+
+    stored: Final = _STORED_BATCH_ADAPTER.validate_python(file_object)
+    return LiteLLMBatch.model_validate(
+        {key: value for key, value in stored.items() if key != BATCH_OUTPUT_URI_HIDDEN_PARAM}
+    )
+
+
 async def get_batch_from_database(
     batch_id: str,
     unified_batch_id: str | Literal[False],
@@ -1391,8 +1488,6 @@ async def get_batch_from_database(
     """
     import json
 
-    from litellm.types.utils import LiteLLMBatch
-
     if managed_files_obj is None or not unified_batch_id:
         return None, None
 
@@ -1412,7 +1507,7 @@ async def get_batch_from_database(
             "Mapping[str, object] | str", db_batch_object.file_object
         )
         batch_data: Final = json.loads(file_object) if isinstance(file_object, str) else file_object
-        response: Final = LiteLLMBatch.model_validate(batch_data)
+        response: Final = batch_response_from_stored_file_object(batch_data)
         response.id = batch_id
 
         # The stored batch object may have raw provider file IDs. Register any missing
@@ -1452,23 +1547,58 @@ def batch_cost_poller_is_active() -> bool:
     invisible to it. Defaulting to False until the poller confirms support keeps the
     retrieve path accounting in exactly the cases the poller would drop the batch.
     """
+    return _active_batch_cost_poller() is not None
+
+
+def _active_batch_cost_poller() -> object | None:
     from litellm.constants import PROXY_BATCH_POLLING_ENABLED
 
     if not PROXY_BATCH_POLLING_ENABLED:
-        return False
+        return None
     try:
         import litellm.proxy.proxy_server as proxy_server_module
 
         scheduler = getattr(proxy_server_module, "scheduler", None)
         if scheduler is None:
-            return False
-        job = scheduler.get_job("check_batch_cost_job")
+            return None
+        job: Final = scheduler.get_job("check_batch_cost_job")
         if job is None:
-            return False
-        poller = getattr(getattr(job, "func", None), "__self__", None)
-        return getattr(poller, "batch_processed_support_confirmed", False) is True
+            return None
+        poller: Final[object] = getattr(getattr(job, "func", None), "__self__", None)
+        return poller if getattr(poller, "batch_processed_support_confirmed", False) is True else None
     except Exception:  # noqa: BLE001  # scheduler backends raise varied types from get_job; an unreadable scheduler means the poller cannot be relied on
+        return None
+
+
+@runtime_checkable
+class _UnmanagedBatchCostPoller(Protocol):
+    @property
+    def tracks_unmanaged_batch_cost(self) -> bool: ...
+
+    def owns_unmanaged_batch_cost(self, job: "LiteLLM_ManagedObjectTable", /) -> bool: ...
+
+
+async def batch_cost_poller_owns_unmanaged_batch(batch_id: str, prisma_client: "PrismaClient | None") -> bool:
+    poller: Final = _active_batch_cost_poller()
+    if prisma_client is None or not isinstance(poller, _UnmanagedBatchCostPoller):
         return False
+    if not poller.tracks_unmanaged_batch_cost:
+        return False
+    try:
+        batch_row: Final = await ManagedObjectRepository(prisma_client).table.find_first(
+            where={"unified_object_id": batch_id, "file_purpose": "batch"}
+        )
+    except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreadable row leaves the retrieve to bill the batch as before
+        verbose_proxy_logger.warning("Could not read unmanaged batch %s, so its retrieve bills it: %s", batch_id, e)
+        return False
+    return batch_row is not None and poller.owns_unmanaged_batch_cost(batch_row)
+
+
+def created_batch_endpoint(provider_batch: "LiteLLMBatch", stored_batch: "LiteLLMBatch | None") -> str:
+    if stored_batch is None or not stored_batch.endpoint:
+        return provider_batch.endpoint
+    provider_named_the_endpoint: Final = provider_batch.endpoint not in ("", "/v1/chat/completions")
+    return provider_batch.endpoint if provider_named_the_endpoint else stored_batch.endpoint
 
 
 def _completed_batch_safe_to_retire(response: "LiteLLMBatch") -> bool:

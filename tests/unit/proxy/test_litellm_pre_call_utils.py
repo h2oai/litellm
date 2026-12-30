@@ -1,13 +1,23 @@
 import asyncio
 import copy
+import io
 import json
 import os
 import time
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from collections.abc import Mapping, Sequence
+import httpx
+from openai import AsyncOpenAI
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.constants import EXACT_CACHE_PARTITION_METADATA_KEY, UI_SESSION_TOKEN_TEAM_ID
+from litellm.proxy._types import LitellmUserRoles
+from litellm.caching.caching import Cache
+from litellm.types.caching import LiteLLMCacheType, ExactCacheScope
 import pytest
 from botocore.credentials import Credentials
 from fastapi import Request
@@ -16,16 +26,33 @@ from pydantic import ValidationError as PydanticValidationError
 from starlette.datastructures import Headers
 
 import litellm
-from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
+from litellm.constants import (
+    ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
+    SERVER_STREAMING_CLASSIFICATION_KEY,
+    SERVER_STREAMING_CLASSIFICATION_MARKER,
+    SESSION_ID_GENERATED_METADATA_KEY,
+    SESSION_ID_OMITTED_METADATA_KEY,
+)
+from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
+from litellm.litellm_core_utils.get_provider_specific_headers import (
+    ProviderSpecificHeaderUtils,
+)
+from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+    TRUSTED_CALLBACK_VARS_FIELD,
+)
+from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
+from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.proxy._types import AddTeamCallback, ProxyException, TeamCallbackMetadata, UserAPIKeyAuth
+from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES
 from litellm.proxy.litellm_pre_call_utils import (
     KeyAndTeamLoggingSettings,
     LiteLLMProxyRequestSetup,
     _apply_credential_overrides_from_model_config,
     _extract_credential_from_entry,
-    get_dynamic_logging_metadata,
     _get_enforced_params,
-    get_metadata_variable_name,
     _match_and_track_policies,
     _promoted_trace_control_fields,
     _resolve_credential_from_model_config,
@@ -36,25 +63,11 @@ from litellm.proxy.litellm_pre_call_utils import (
     add_provider_specific_headers_to_request,
     check_if_token_is_service_account,
     clean_headers,
+    get_dynamic_logging_metadata,
+    get_metadata_variable_name,
     move_guardrails_to_metadata,
 )
-from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
-from litellm.litellm_core_utils.get_provider_specific_headers import (
-    ProviderSpecificHeaderUtils,
-)
-from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
-    TRUSTED_CALLBACK_VARS_FIELD,
-)
-from litellm.constants import (
-    ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
-    SESSION_ID_GENERATED_METADATA_KEY,
-    SESSION_ID_OMITTED_METADATA_KEY,
-)
-from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
-from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
 from litellm.types.utils import CredentialItem
 
 
@@ -230,6 +243,37 @@ async def test_add_litellm_data_to_request_parses_string_metadata():
     litellm_metadata = updated_data.get("metadata", {})
     assert isinstance(litellm_metadata, dict)
     assert updated_data["metadata"]["generation_name"] == "gen123"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disabled", [False, True])
+async def test_add_litellm_data_to_request_keeps_requester_ip_address_for_guardrails_when_ip_logging_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, disabled: bool
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    settings = {"use_x_forwarded_for": True, "disable_requester_ip_address_logging": disabled}
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1/chat/completions"
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "x-forwarded-for": "203.0.113.9"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated_data = await add_litellm_data_to_request(
+        data={"model": "gpt-4o"},
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings=settings,
+    )
+
+    assert updated_data["metadata"]["requester_ip_address"] == "203.0.113.9"
 
 
 @pytest.mark.asyncio
@@ -1156,6 +1200,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "litellm_gateway_injected_cache": "forged-deployment-id",
         "_session_deployment_affinity_ttl": 999999,
         "internal_call_origin": "autorouter_classifier",
+        "_managed_background_response": True,
         "_guardrail_pipelines": [{"name": "spoofed"}],
         "_pipeline_managed_guardrails": ["evaded"],
         "safe_user_metadata": "kept",
@@ -1213,6 +1258,7 @@ async def test_add_litellm_data_to_request_strips_user_control_fields():
         "litellm_gateway_injected_cache",
         "_session_deployment_affinity_ttl",
         "internal_call_origin",
+        "_managed_background_response",
         "_guardrail_pipelines",
         "_pipeline_managed_guardrails",
     }
@@ -1275,13 +1321,7 @@ async def test_key_metadata_enable_prompt_caching_promoted_to_request_root(key_v
         "service_callback",
         "logger_fn",
         "litellm_disabled_callbacks",
-        "_agentic_loop_depth",
-        "_agentic_loop_fingerprints",
-        "_code_interpreter_interception_active",
-        "_code_interpreter_interception_converted_stream",
-        "_code_interpreter_interception_sandbox_key",
-        "_headroom_interception_converted_stream",
-        "max_agentic_loops",
+        *AGENTIC_LOOP_KWARG_NAMES,
     ],
 )
 async def test_add_litellm_data_to_request_strips_callback_control_fields(
@@ -1312,13 +1352,18 @@ async def test_add_litellm_data_to_request_strips_callback_control_fields(
         "logger_fn": "module.func",
         "_agentic_loop_depth": 5,
         "_agentic_loop_fingerprints": ["forged"],
+        "_agentic_loop_api_surface": "responses",
         "_code_interpreter_interception_active": True,
         "_code_interpreter_interception_converted_stream": True,
         "_code_interpreter_interception_sandbox_key": "forged-key",
+        "_code_interpreter_interception_session_scoped": True,
+        "_websearch_interception_emit_native_blocks": True,
+        "_websearch_interception_converted_stream": True,
+        "_websearch_interception_stream_options": {"include_usage": True},
         "_headroom_interception_converted_stream": True,
         "max_agentic_loops": 9999,
     }
-    sample_value = sample_values[control_field]
+    sample_value: Final = sample_values.get(control_field, "forged")
 
     updated = await add_litellm_data_to_request(
         data={
@@ -2015,6 +2060,8 @@ async def test_add_litellm_data_to_request_user_spend_and_budget():
         api_key="hashed-key",
         metadata={},
         team_metadata={},
+        team_id="team-1",
+        team_member_model_max_budget={"gpt-3.5-turbo": {"max_budget": 15.0, "budget_duration": "1d"}},
         user_spend=150.0,
         user_max_budget=500.0,
     )
@@ -2031,6 +2078,9 @@ async def test_add_litellm_data_to_request_user_spend_and_budget():
     metadata = updated_data.get("metadata", {})
     assert metadata["user_api_key_user_spend"] == 150.0
     assert metadata["user_api_key_user_max_budget"] == 500.0
+    assert metadata["user_api_key_team_member_model_max_budget"] == {
+        "gpt-3.5-turbo": {"max_budget": 15.0, "budget_duration": "1d"}
+    }
 
 
 @pytest.mark.asyncio
@@ -3029,8 +3079,6 @@ def test_add_headers_to_llm_call_by_model_group_existing_headers_in_data():
         litellm.model_group_settings = original_model_group_settings
 
 
-from typing import Optional
-
 from fastapi.responses import Response
 
 from litellm.integrations.custom_logger import CustomLogger
@@ -3041,7 +3089,7 @@ from litellm.types.utils import StandardLoggingPayload
 
 class TestCustomLogger(CustomLogger):
     def __init__(self):
-        self.standard_logging_object: Optional[StandardLoggingPayload] = None
+        self.standard_logging_object: StandardLoggingPayload | None = None
         super().__init__()
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
@@ -5599,9 +5647,9 @@ async def test_team_guardrail_merges_with_global_policy():
     shadowed and non-default guardrails silently received an empty
     requested_guardrails list.
     """
+    from litellm.proxy.litellm_pre_call_utils import move_guardrails_to_metadata
     from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
     from litellm.proxy.policy_engine.policy_registry import get_policy_registry
-    from litellm.proxy.litellm_pre_call_utils import move_guardrails_to_metadata
     from litellm.types.proxy.policy_engine import (
         Policy,
         PolicyAttachment,
@@ -8226,6 +8274,491 @@ async def test_router_keeps_proxy_metadata_bucket_identity_after_reserved_stamp_
     assert forwarded_buckets[0]["standard_logging_guardrail_information"] == [{"guardrail_name": "postcall-guard"}]
 
 
+_ORG_A_TEAM_A: Final = UserAPIKeyAuth(api_key="hash-a", org_id="org-a", team_id="team-a", user_id="user-a")
+_ORG_A_TEAM_A_SECOND_KEY: Final = UserAPIKeyAuth(api_key="hash-a2", org_id="org-a", team_id="team-a", user_id="user-a2")
+_ORG_B_TEAM_B: Final = UserAPIKeyAuth(api_key="hash-b", org_id="org-b", team_id="team-b", user_id="user-b")
+_TEAM_A_IDENTITY: Final = {
+    "user_api_key": "hash-a",
+    "user_api_key_hash": "hash-a",
+    "user_api_key_team_id": "team-a",
+    "user_api_key_org_id": "org-a",
+    "user_api_key_user_id": "user-a",
+    EXACT_CACHE_PARTITION_METADATA_KEY: bytes.fromhex("e7ca10db 5f804c75 5b85896a 23adb4d3 d79a0cf2 f96f47f6 98019dee 5b926264").hex(),
+}
+_CACHED_ROUTE_BODIES: Final = {
+    "/v1/chat/completions": {"model": "gpt-5.6", "messages": [{"role": "user", "content": "when do we launch?"}]},
+    "/v1/responses": {"model": "gpt-5.6", "input": "when do we launch?"},
+    "/v1/messages": {
+        "model": "claude-sonnet-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "when do we launch?"}],
+    },
+}
+
+
+async def _proxy_request(
+    path: str, caller: UserAPIKeyAuth, body: Mapping[str, object], exact_cache_scope: ExactCacheScope | None = None
+) -> Mapping[str, object]:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    proxy_config: Final = ProxyConfig()
+    if exact_cache_scope is not None:
+        proxy_config.exact_cache_scope = exact_cache_scope
+    return await add_litellm_data_to_request(
+        data=dict(copy.deepcopy(body)),
+        request=_reserved_stamp_request(path),
+        user_api_key_dict=caller,
+        proxy_config=proxy_config,
+        general_settings={},
+        version="test-version",
+    )
+
+
+async def _reply_text(path: str, request_data: Mapping[str, object], provider_reply: str) -> str:
+    if path == "/v1/chat/completions":
+        chat: Final = await litellm.acompletion(**request_data, mock_response=provider_reply)
+        return str(chat.choices[0].message.content)
+    if path == "/v1/responses":
+        response: Final = await litellm.aresponses(**request_data, mock_response=provider_reply)
+        return response.output[0].content[0].text
+    message: Final = await litellm.anthropic_messages(**request_data, mock_response=provider_reply)
+    return message["content"][0]["text"]
+
+
+async def _served_text(
+    path: str,
+    caller: UserAPIKeyAuth,
+    body: Mapping[str, object],
+    provider_reply: str,
+    exact_cache_scope: ExactCacheScope | None = None,
+) -> str:
+    """What the caller reads back when the provider would answer ``provider_reply``"""
+    request_data: Final = await _proxy_request(path, caller, body, exact_cache_scope)
+    text: Final = await _reply_text(path, request_data, provider_reply)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    return text
+
+
+async def _sdk_text(path: str, body: Mapping[str, object], provider_reply: str) -> str:
+    """What a direct SDK call with no proxy identity reads back, as entries cached before partitioning were written"""
+    text: Final = await _reply_text(path, copy.deepcopy(body), provider_reply)
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    return text
+
+
+def _team_a_claim(claim: str, team_a_cache_key: str) -> Mapping[str, object]:
+    match claim:
+        case "cache_key":
+            return {"cache_key": team_a_cache_key}
+        case "preset_cache_key":
+            return {"litellm_params": {"preset_cache_key": team_a_cache_key}}
+        case "litellm_params_identity":
+            return {"litellm_params": {"metadata": dict(_TEAM_A_IDENTITY)}}
+        case _:
+            return {claim: dict(_TEAM_A_IDENTITY)}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", list(_CACHED_ROUTE_BODIES))
+async def test_exact_cache_reply_is_reused_by_its_own_key_and_never_served_to_another_key(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    body: Final = _CACHED_ROUTE_BODIES[path]
+    assert await _served_text(path, _ORG_A_TEAM_A, body, "team a reply") == "team a reply"
+    assert await _served_text(path, _ORG_A_TEAM_A, body, "fresh team a reply") == "team a reply"
+    assert await _served_text(path, _ORG_A_TEAM_A_SECOND_KEY, body, "second key reply") == "second key reply"
+    assert await _served_text(path, _ORG_B_TEAM_B, body, "team b reply") == "team b reply"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", list(_CACHED_ROUTE_BODIES))
+async def test_team_scope_shares_an_exact_cache_reply_within_a_team_and_never_with_another_team(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    body: Final = _CACHED_ROUTE_BODIES[path]
+    team: Final = ExactCacheScope.TEAM
+    assert await _served_text(path, _ORG_A_TEAM_A, body, "team a reply", team) == "team a reply"
+    assert await _served_text(path, _ORG_A_TEAM_A_SECOND_KEY, body, "second key reply", team) == "team a reply"
+    assert await _served_text(path, _ORG_B_TEAM_B, body, "team b reply", team) == "team b reply"
+
+
+@pytest.mark.asyncio
+async def test_exact_cache_entry_written_before_partitioning_is_not_served_to_a_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    path: Final = "/v1/chat/completions"
+    assert await _sdk_text(path, _SKY_BODY, "written before the upgrade") == "written before the upgrade"
+    assert litellm.cache.get_cache(cache_key=_SKY_UNSCOPED_KEY) is not None
+    assert await _served_text(path, _ORG_A_TEAM_A, _SKY_BODY, "fresh reply") == "fresh reply"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "claim", ["cache_key", "preset_cache_key", "metadata", "litellm_metadata", "litellm_params_identity"]
+)
+@pytest.mark.parametrize("path", list(_CACHED_ROUTE_BODIES))
+async def test_client_body_cannot_read_or_write_another_teams_exact_cache_entry(
+    path: str, claim: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    body: Final = _CACHED_ROUTE_BODIES[path]
+    team_a_cache_key: Final = litellm.cache.get_cache_key(**await _proxy_request(path, _ORG_A_TEAM_A, body))
+    team_b_body: Final = {**body, **_team_a_claim(claim, team_a_cache_key)}
+    assert await _served_text(path, _ORG_B_TEAM_B, team_b_body, "team b reply") == "team b reply"
+    assert await _served_text(path, _ORG_A_TEAM_A, body, "team a reply") == "team a reply"
+    assert await _served_text(path, _ORG_B_TEAM_B, team_b_body, "fresh team b reply") == "team b reply"
+
+
+_SIBLING_CALL_ROUTES: Final = {
+    "stream": "/v1/chat/completions",
+    "embeddings": "/v1/embeddings",
+    "completions": "/v1/completions",
+    "rerank": "/v1/rerank",
+    "transcription": "/v1/audio/transcriptions",
+    "responses_bridged_to_chat": "/v1/responses",
+}
+_SIBLING_CALL_BODIES: Final = {
+    "stream": {"model": "gpt-5.6", "messages": [{"role": "user", "content": "sky?"}]},
+    "embeddings": {"model": "text-embedding-3-small", "input": ["red", "blue"]},
+    "completions": {"model": "gpt-3.5-turbo-instruct", "prompt": "sky?"},
+    "rerank": {"model": "cohere/rerank-english-v3.0", "query": "sky?", "documents": ["blue", "red"]},
+    "transcription": {"model": "whisper-1"},
+    "responses_bridged_to_chat": {"model": "gpt-5.6", "input": "sky?"},
+}
+
+
+def _sibling_reply(call: str, reply_number: int) -> object:
+    match call:
+        case "embeddings":
+            return [[float(reply_number), 0.0], [float(reply_number), 1.0]]
+        case "rerank":
+            return f"rerank-{reply_number}"
+        case _:
+            return f"reply {reply_number}"
+
+
+def _fake_provider(call: str, reply_number: int) -> httpx.MockTransport:
+    def reply(request: httpx.Request) -> httpx.Response:
+        match call:
+            case "embeddings":
+                vectors: Final = _sibling_reply(call, reply_number)
+                assert isinstance(vectors, list)
+                return httpx.Response(
+                    200,
+                    json={
+                        "object": "list",
+                        "model": "text-embedding-3-small",
+                        "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vectors)],
+                        "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                    },
+                )
+            case "rerank":
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": _sibling_reply(call, reply_number),
+                        "results": [{"index": 0, "relevance_score": 0.9}],
+                        "meta": {"billed_units": {"search_units": 1}},
+                    },
+                )
+            case _:
+                return httpx.Response(200, json={"text": _sibling_reply(call, reply_number)})
+
+    return httpx.MockTransport(reply)
+
+
+def _fake_openai(call: str, reply_number: int) -> AsyncOpenAI:
+    return AsyncOpenAI(
+        api_key="test-provider-key",
+        base_url="https://api.openai.com/v1",
+        http_client=httpx.AsyncClient(transport=_fake_provider(call, reply_number)),
+    )
+
+
+async def _call_and_read(call: str, data: Mapping[str, object], reply_number: int) -> object:
+    mock_reply: Final = _sibling_reply(call, reply_number)
+    match call:
+        case "stream":
+            stream: Final = await litellm.acompletion(**data, stream=True, mock_response=mock_reply)
+            return "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+        case "embeddings":
+            embedded: Final = await litellm.aembedding(**data, client=_fake_openai(call, reply_number))
+            return [item["embedding"] for item in embedded.data]
+        case "completions":
+            completed: Final = await litellm.atext_completion(**data, mock_response=mock_reply)
+            return completed.choices[0].text
+        case "rerank":
+            client: Final = AsyncHTTPHandler(transport=_fake_provider(call, reply_number))
+            return (await litellm.arerank(**data, api_key="co-test", client=client)).id
+        case "transcription":
+            audio: Final = io.BytesIO(b"RIFF0000WAVEfmt ")
+            audio.name = "standup.wav"
+            transcribed: Final = await litellm.atranscription(
+                **data, file=audio, client=_fake_openai(call, reply_number)
+            )
+            return transcribed.text
+        case _:
+            response: Final = await litellm.aresponses(**data, use_chat_completions_api=True, mock_response=mock_reply)
+            return response.output[0].content[0].text
+
+
+async def _sibling_served(
+    call: str, caller: UserAPIKeyAuth, reply_number: int, exact_cache_scope: ExactCacheScope | None = None
+) -> object:
+    """What the caller reads back when the provider would answer reply ``reply_number``"""
+    data: Final = await _proxy_request(
+        _SIBLING_CALL_ROUTES[call], caller, _SIBLING_CALL_BODIES[call], exact_cache_scope
+    )
+    served: Final = await _call_and_read(call, data, reply_number)
+    await asyncio.sleep(0)  # lets the stream's end-of-stream cache task start
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    return served
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "base_keys"),
+    [
+        ("stream", [bytes.fromhex("526b721e 5e28538e 02aba4c8 e5592824 2a35eba1 f6002467 41bd3333 d63d2577").hex()]),
+        (
+            "embeddings",
+            [
+                bytes.fromhex("017e746f dfb72ffe 0ab5a5cc 08e17221 b40722ad 7818514d 374c1b93 64382cbd").hex(),
+                bytes.fromhex("5aade359 5ec8f29d c91e7124 582bde46 2b152bf9 49ed4d84 7ad300d7 cd4eb980").hex(),
+            ],
+        ),
+        ("completions", [bytes.fromhex("ac8576ee a06d6e8d a222345c 4426fd9b 348ccbbb ba0aa36e eff73a4e 2abe28ea").hex()]),
+        ("rerank", [bytes.fromhex("a0f5dbc0 820a3180 2d529f5e 00b27d0d d2f4c94e 7a43029d 374c5c58 9624989c").hex()]),
+        ("transcription", [bytes.fromhex("45142f31 dc82dfe2 03bd0b05 d8c499d3 44dffd75 e5f6e543 112f7a64 42e5cf10").hex()]),
+        ("responses_bridged_to_chat", [bytes.fromhex("cdf7019c 30849a75 14cfb24b 401e8c84 42c441fa f0177fdc 71a7371e 1e79a3e6").hex()]),
+    ],
+)
+async def test_sibling_call_types_cache_each_team_under_its_base_key_inside_its_partition(
+    call: str, base_keys: Sequence[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    team: Final = ExactCacheScope.TEAM
+    assert await _sibling_served(call, _ORG_A_TEAM_A, 1, team) == _sibling_reply(call, 1)
+    assert await _sibling_served(call, _ORG_A_TEAM_A_SECOND_KEY, 2, team) == _sibling_reply(call, 1)
+    assert await _sibling_served(call, _ORG_B_TEAM_B, 3, team) == _sibling_reply(call, 3)
+    partitions: Final = [
+        LiteLLMProxyRequestSetup.get_exact_cache_partition(caller, team) for caller in (_ORG_A_TEAM_A, _ORG_B_TEAM_B)
+    ]
+    stored: Final = [
+        litellm.cache.get_cache(cache_key=f"{key}:{partition}") is not None
+        for partition in partitions
+        for key in base_keys
+    ]
+    assert stored == [True] * len(stored)
+    assert [litellm.cache.get_cache(cache_key=key) for key in base_keys] == [None] * len(base_keys)
+
+
+_CHOSEN_CACHE_KEY_FIELDS: Final = {
+    "cache_key": {"cache_key": "release-notes"},
+    "preset_cache_key": {"litellm_params": {"preset_cache_key": "release-notes"}},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", [None, ExactCacheScope.TEAM], ids=["key", "team"])
+async def test_proxy_keeps_client_cache_keys_in_the_request(scope: ExactCacheScope | None) -> None:
+    body: Final = {"model": "gpt-5.6", "cache_key": "chosen-key", "litellm_params": {"preset_cache_key": "chosen"}}
+    updated: Final = await _proxy_request("/v1/chat/completions", _ORG_B_TEAM_B, body, scope)
+    assert (updated.get("cache_key"), updated.get("litellm_params")) == ("chosen-key", {"preset_cache_key": "chosen"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", list(_CHOSEN_CACHE_KEY_FIELDS))
+async def test_client_chosen_cache_key_is_reused_by_its_caller_and_never_by_another_caller(
+    field: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    path: Final = "/v1/chat/completions"
+    launch: Final = {**_CACHED_ROUTE_BODIES[path], **_CHOSEN_CACHE_KEY_FIELDS[field]}
+    other_question: Final = {**_SKY_BODY, **_CHOSEN_CACHE_KEY_FIELDS[field]}
+    assert await _served_text(path, _ORG_A_TEAM_A, launch, "team a reply") == "team a reply"
+    assert await _served_text(path, _ORG_A_TEAM_A, other_question, "fresh team a reply") == "team a reply"
+    assert await _served_text(path, _ORG_B_TEAM_B, launch, "team b reply") == "team b reply"
+    team_a: Final = LiteLLMProxyRequestSetup.get_exact_cache_partition(_ORG_A_TEAM_A, ExactCacheScope.KEY)
+    assert litellm.cache.get_cache(cache_key=f"release-notes:{team_a}") is not None
+    assert litellm.cache.get_cache(cache_key="release-notes") is None
+
+
+_SKY_BODY: Final = {"model": "gpt-5.6", "messages": [{"role": "user", "content": "What color is the sky?"}]}
+_SKY_UNSCOPED_KEY: Final = bytes.fromhex("0cccdb27 7bfd0d16 37a4a033 621e2d60 a57e0188 ce818e26 3771cb80 bd3ff9a9").hex()
+
+
+def _caller(
+    org: str | None, team: str | None, key: str | None, user: str | None, email: str | None = None
+) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key=key, org_id=org, team_id=team, user_id=user, user_email=email)
+
+
+async def _sky_cache_key(caller: UserAPIKeyAuth, exact_cache_scope: ExactCacheScope | None = None) -> str:
+    request_data: Final = await _proxy_request("/v1/chat/completions", caller, _SKY_BODY, exact_cache_scope)
+    response_cache: Final = litellm.cache
+    assert response_cache is not None
+    return response_cache.get_cache_key(**request_data)
+
+
+_SAME: Final = (True, False)
+_DIFFERENT: Final = (False, False)
+_TEAM: Final = ExactCacheScope.TEAM
+_KEY: Final = ExactCacheScope.KEY
+_UI: Final = UI_SESSION_TOKEN_TEAM_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scope", "first", "second", "expected"),
+    [
+        (None, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-a", "hash-a1", "user-1"), _SAME),
+        (None, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-a", "hash-a2", "user-2"), _DIFFERENT),
+        (_KEY, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-a", "hash-a1", "user-1"), _SAME),
+        (_KEY, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-a", "hash-a2", "user-1"), _DIFFERENT),
+        (_KEY, ("org-a", "team-a", None, "user-1"), ("org-a", "team-a", None, "user-2"), _DIFFERENT),
+        (_KEY, ("org-a", None, "hash-1", "user-1"), ("org-a", None, "hash-2", "user-1"), _DIFFERENT),
+        (_KEY, ("org-a", "team-a", "hash-1", "user-1"), ("org-b", "team-b", "hash-1", "user-1"), _DIFFERENT),
+        (_KEY, (None, None, None, None, "ada@example.com"), (None, None, None, None, "ada@example.com"), _SAME),
+        (_KEY, (None, None, None, None, "ada@example.com"), (None, None, None, None, "bob@example.com"), _DIFFERENT),
+        (_TEAM, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-a", "hash-a2", "user-2"), _SAME),
+        (_TEAM, ("org-a", "team-a", "hash-a1", "user-1"), ("org-b", "team-a", "hash-a2", "user-2"), _SAME),
+        (_TEAM, ("org-a", "team-a", "hash-a1", "user-1"), (None, "team-a", "hash-a2", "user-2"), _SAME),
+        (_TEAM, ("org-a", "team-a", "hash-a1", "user-1"), ("org-a", "team-b", "hash-b", "user-3"), _DIFFERENT),
+        (_TEAM, ("org-a", None, "hash-1", "user-1"), ("org-a", None, "hash-1", "user-1"), _SAME),
+        (_TEAM, ("org-a", None, "hash-1", "user-1"), ("org-a", None, "hash-2", "user-1"), _DIFFERENT),
+        (_TEAM, (None, _UI, "session-1", "user-x"), (None, _UI, "session-2", "user-x"), _DIFFERENT),
+        (_TEAM, (None, "", "session-1", "user-x"), (None, "", "session-2", "user-x"), _DIFFERENT),
+        (_TEAM, ("org-a", None, "hash-1", "user-1"), ("org-a", "team-a", "hash-1", "user-1"), _DIFFERENT),
+    ],
+    ids=[
+        "default-one-key",
+        "default-two-keys-one-team",
+        "key-one-key",
+        "key-two-keys-one-user",
+        "key-keyless-two-users",
+        "key-no-team-one-user-two-keys",
+        "key-one-key-hash-two-teams",
+        "key-email-only-one-email",
+        "key-email-only-two-emails",
+        "team-two-keys-one-team",
+        "team-one-team-two-orgs",
+        "team-one-team-org-and-no-org",
+        "team-two-teams",
+        "team-no-team-one-key",
+        "team-no-team-falls-back-to-the-key",
+        "team-ui-session-falls-back-to-the-key",
+        "team-empty-team-falls-back-to-the-key",
+        "team-no-team-user-and-the-same-user-in-a-team",
+    ],
+)
+async def test_exact_cache_partition_follows_the_scope_and_the_caller(
+    scope: ExactCacheScope | None,
+    first: tuple[str | None, ...],
+    second: tuple[str | None, ...],
+    expected: tuple[bool, bool],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    first_key: Final = await _sky_cache_key(_caller(*first), scope)
+    second_key: Final = await _sky_cache_key(_caller(*second), scope)
+    assert (first_key == second_key, _SKY_UNSCOPED_KEY in (first_key, second_key)) == expected
+
+
+_NO_KEY_OR_USER_CALLERS: Final = {
+    "role-only": UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+    "team-only": UserAPIKeyAuth(team_id="team-a"),
+    "org-and-team-only": UserAPIKeyAuth(org_id="org-a", team_id="team-a"),
+    "org-only": UserAPIKeyAuth(org_id="org-a"),
+    "ui-placeholder-team": UserAPIKeyAuth(team_id=UI_SESSION_TOKEN_TEAM_ID),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", list(_CACHED_ROUTE_BODIES))
+@pytest.mark.parametrize("caller", list(_NO_KEY_OR_USER_CALLERS))
+async def test_caller_without_a_key_or_user_never_reads_or_writes_the_exact_cache(
+    caller: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response_cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    monkeypatch.setattr(litellm, "cache", response_cache)
+    auth: Final = _NO_KEY_OR_USER_CALLERS[caller]
+    body: Final = _CACHED_ROUTE_BODIES[path]
+    assert await _sdk_text(path, body, "unscoped reply") == "unscoped reply"
+    unscoped_entries: Final = list(response_cache.cache.cache_dict)
+    served: Final = [await _served_text(path, auth, body, reply) for reply in ("first reply", "second reply")]
+    assert (served, list(response_cache.cache.cache_dict)) == (["first reply", "second reply"], unscoped_entries)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["role-only", "ui-placeholder-team"])
+async def test_team_scope_caller_without_a_team_key_or_user_never_reads_the_exact_cache(
+    caller: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", Cache(type=LiteLLMCacheType.LOCAL))
+    auth: Final = _NO_KEY_OR_USER_CALLERS[caller]
+    path: Final = "/v1/chat/completions"
+    served: Final = [
+        await _served_text(path, auth, _SKY_BODY, reply, ExactCacheScope.TEAM) for reply in ("first", "second")
+    ]
+    assert served == ["first", "second"]
+
+
+@pytest.mark.asyncio
+async def test_no_exact_cache_partition_is_stamped_without_a_response_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "cache", None)
+    request_data: Final = await _proxy_request("/v1/chat/completions", _ORG_A_TEAM_A, _SKY_BODY)
+    assert EXACT_CACHE_PARTITION_METADATA_KEY not in request_data["metadata"]
+
+
+_S3_CACHE_PARAMS: Final = {"type": "s3", "s3_bucket_name": "response-cache", "s3_region_name": "us-east-1"}
+
+
+@pytest.mark.parametrize(
+    ("cache_params", "current_scope", "expected_scope"),
+    [
+        ({**_S3_CACHE_PARAMS, "exact_cache_scope": "team"}, ExactCacheScope.KEY, ExactCacheScope.TEAM),
+        (_S3_CACHE_PARAMS, ExactCacheScope.KEY, ExactCacheScope.KEY),
+        (_S3_CACHE_PARAMS, ExactCacheScope.TEAM, ExactCacheScope.TEAM),
+    ],
+    ids=["set", "default", "reinit-without-the-key-keeps-the-current-scope"],
+)
+def test_init_cache_reads_exact_cache_scope_and_keeps_it_out_of_the_cache_backend(
+    cache_params: Mapping[str, object],
+    current_scope: ExactCacheScope,
+    expected_scope: ExactCacheScope,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.caching.s3_cache import S3Cache
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(litellm, "cache", None)
+    monkeypatch.setattr(proxy_server, "redis_usage_cache", None)
+    for redis_target in ("REDIS_HOST", "REDIS_URL", "REDIS_CLUSTER_NODES", "REDIS_SENTINEL_NODES"):
+        monkeypatch.delenv(redis_target, raising=False)
+    proxy_config: Final = proxy_server.ProxyConfig()
+    proxy_config.exact_cache_scope = current_scope
+    proxy_config.init_cache(cache_params=dict(cache_params))
+    assert litellm.cache is not None
+    assert isinstance(litellm.cache.cache, S3Cache)
+    assert proxy_config.exact_cache_scope == expected_scope
+
+
+@pytest.mark.parametrize("unknown_scope", ["org", "shared"])
+def test_init_cache_rejects_an_unknown_exact_cache_scope(unknown_scope: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig
+
+    monkeypatch.setattr(litellm, "cache", None)
+    proxy_config: Final = ProxyConfig()
+    with pytest.raises(ValueError, match=f"'{unknown_scope}' is not a valid ExactCacheScope"):
+        proxy_config.init_cache(cache_params={"type": "local", "exact_cache_scope": unknown_scope})
+    assert litellm.cache is None
+    assert proxy_config.exact_cache_scope == ExactCacheScope.KEY
+
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_folds_litellm_metadata_into_metadata_on_chat_routes():
     data = {
@@ -9011,6 +9544,8 @@ def test_body_snapshot_drops_only_the_marker_and_keeps_caller_value(marker: str)
     refresh_proxy_server_request_body_snapshot(caller_data)
 
     assert caller_request["body"][SERVER_STREAMING_CLASSIFICATION_KEY] == "caller-value", caller_request
+
+
 def test_arize_otlp_protocol_on_a_key_logging_entry_reaches_the_destination(monkeypatch):
     from litellm.integrations.otel.model.config import is_otel_v2_enabled
     from litellm.proxy.litellm_pre_call_utils import resolve_tenant_otel_destinations
@@ -9044,3 +9579,1305 @@ def test_arize_otlp_protocol_on_a_key_logging_entry_reaches_the_destination(monk
         assert destinations[0].endpoint == "https://arize.internal.example/v1/traces"
     finally:
         is_otel_v2_enabled.cache_clear()
+
+
+class TestResolveUserProviderCredentials:
+    """``_resolve_user_provider_credentials_for_request`` injects the calling user's stored
+    provider tokens into secret_fields for deployments carrying a per_user_oauth credential."""
+
+    def _router(self):
+        from litellm import Router
+
+        return Router(
+            model_list=[
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                },
+                {
+                    "model_name": "shared-chat",
+                    "litellm_params": {
+                        "model": "openai/gpt-4o",
+                        "litellm_credential_name": "shared-cred",
+                    },
+                },
+            ],
+            fallbacks=[{"copilot-chat": ["shared-chat"]}, {"*": ["copilot-chat"]}],
+        )
+
+    def _env(self, monkeypatch):
+        from litellm.caching.dual_cache import DualCache
+
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name="copilot-cred",
+                    credential_values={"github_copilot_auth_type": "per_user_oauth"},
+                    credential_info={},
+                ),
+                CredentialItem(credential_name="shared-cred", credential_values={"api_key": "k"}, credential_info={}),
+            ],
+        )
+        prisma_client = MagicMock()
+        table = MagicMock()
+        table.find_many = AsyncMock(return_value=[])
+        prisma_client.db.litellm_userprovidercredentials = table
+        prisma_client.writer_db = prisma_client.db
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+        monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+        return table
+
+    @pytest.mark.asyncio
+    async def test_injects_tokens_for_per_user_deployments_only(self, monkeypatch):
+        from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
+        table = self._env(monkeypatch)
+        ciphertext = upc._encode(upc.GithubCopilotUserConnectionPayload(access_token="gho_secret", github_login="octo"))
+        row = SimpleNamespace(user_id="user-a", credential_name="copilot-cred", credential_b64=ciphertext)
+        table.find_many = AsyncMock(return_value=[row])
+
+        data = {"model": "copilot-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=self._router(),
+        )
+
+        assert data["secret_fields"]["user_provider_credentials"] == {
+            "copilot-cred": {"access_token": "gho_secret", "github_host": "github.com"}
+        }
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+        # the shared fallback credential is never looked up
+        call_where = table.find_many.await_args.kwargs["where"]
+        assert call_where == {"AND": ({"user_id": "user-a"}, {"credential_name": {"in": ["copilot-cred"]}})}
+
+    @pytest.mark.asyncio
+    async def test_service_key_cannot_override_a_per_user_credential(self, monkeypatch):
+        """Keys with no user_id must still hit the body check: discovery ran before the
+        missing-user return, so a litellm_credential_name override is a 400."""
+        import pytest
+        from fastapi import HTTPException
+
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            return_value=[
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                }
+            ]
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data = {"model": "copilot-chat", "litellm_credential_name": "shared-cred", "secret_fields": {}}
+        with pytest.raises(HTTPException) as exc:
+            await _resolve_user_provider_credentials_for_request(
+                data=data,
+                authenticated_user_id=None,
+                team_id=None,
+                llm_router=router,
+            )
+        assert getattr(exc.value, "status_code", None) == 400
+
+    @pytest.mark.asyncio
+    async def test_service_key_without_override_leaves_data_unchanged(self, monkeypatch):
+        """Pin: no user_id and no override -> the function is a no-op."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            return_value=[
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                }
+            ]
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data = {"model": "copilot-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id=None,
+            team_id=None,
+            llm_router=router,
+        )
+        assert data == {"model": "copilot-chat", "secret_fields": {}}
+
+    @pytest.mark.asyncio
+    async def test_request_level_fallback_loads_per_user_tokens(self, monkeypatch):
+        """A request-level fallback naming a per-user group must surface its credential."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+
+        def _get_model_list(model_name=None, team_id=None):
+            if model_name != "copilot-chat":
+                return []
+            return [
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                }
+            ]
+
+        router.get_model_list = MagicMock(side_effect=_get_model_list)
+        router.get_deployment = MagicMock(return_value=None)
+        data = {
+            "model": "gpt-4o",
+            "fallbacks": [{"gpt-4o": ["copilot-chat"]}],
+            "secret_fields": {},
+        }
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_request_fallback_chain_loads_transitive_per_user_tokens(self, monkeypatch):
+        """A -> B -> C through request-level fallback dicts: the transitive target's
+        per-user credential must be discovered too."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+
+        def _get_model_list(model_name=None, team_id=None):
+            if model_name != "copilot-chat":
+                return []
+            return [
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                }
+            ]
+
+        router.get_model_list = MagicMock(side_effect=_get_model_list)
+        router.get_deployment = MagicMock(return_value=None)
+        data = {
+            "model": "gpt-4o",
+            "fallbacks": [{"gpt-4o": ["backup-chat"]}, {"backup-chat": ["copilot-chat"]}],
+            "secret_fields": {},
+        }
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_key_router_settings_fallback_loads_per_user_tokens(self, monkeypatch):
+        """The proxy prefers key/team router_settings.fallbacks over router-level
+        fallbacks (_configured_fallbacks), so discovery must read them too."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+            router_settings={"fallbacks": [{"gpt-4o": [{"model": "copilot-chat"}]}]},
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_fallback_discovery_bounds_matcher_calls_on_huge_lists(self, monkeypatch):
+        """30k admin-configured unmatched entries go through the exact index: the
+        router matcher only ever sees the small wildcard subset, once per group
+        per list, instead of being scored against every entry."""
+        import litellm.router_utils.fallback_event_handlers as feh
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        entries_seen: Final[list[int]] = []
+        real_matcher: Final = feh.get_fallback_model_group
+
+        def _spy(fallbacks, model_group):
+            entries_seen.append(len(fallbacks))
+            return real_matcher(fallbacks=fallbacks, model_group=model_group)
+
+        monkeypatch.setattr(feh, "get_fallback_model_group", _spy)
+        router: Final = MagicMock()
+        router.fallbacks = [{"unmatched-%d" % i: ["x"]} for i in range(30_000)] + [{"*": ["generic-x"]}]
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(return_value=[])
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        total: Final = sum(entries_seen)
+        assert total <= 8, (
+            f"matcher must only see the 1 wildcard entry, got {total} entries across {len(entries_seen)} calls"
+        )
+
+    @pytest.mark.asyncio
+    async def test_duplicate_fallback_source_keys_union_targets(self, monkeypatch):
+        """Two entries with the same source key: the router picks the first, so
+        the per-user target on that first entry must be discovered even though
+        a later duplicate points elsewhere."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table: Final = self._env(monkeypatch)
+        router: Final = MagicMock()
+        router.fallbacks = [{"gpt-4o": ["copilot-chat"]}, {"gpt-4o": ["other-chat"]}]
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_fallback_discovery_scans_past_the_wildcard_cap_position(self, monkeypatch):
+        """A wildcard match at position 290 of an admin list is still discovered:
+        admin lists are scanned in full, only the request body's lists are
+        capped."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table: Final = self._env(monkeypatch)
+        router: Final = MagicMock()
+        entries: Final = [{"azure/unmatched-%d" % i: ["x"]} for i in range(300)]
+        entries.insert(290, {"*": ["copilot-chat"]})
+        router.fallbacks = entries
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [{"gpt-4o": ["target-%d" % i for i in range(257)]}],
+            [{"azure/unmatched-%d" % i: []} for i in range(257)],
+            [{("k%d" % i): [] for i in range(257)}],
+            [{"m%d" % i: "t"} for i in range(257)],
+        ],
+        ids=["nested targets", "empty-list mappings", "one dict of empty lists", "scalar mappings"],
+    )
+    async def test_request_fallback_entries_over_the_limit_get_a_400(self, monkeypatch, entries):
+        """The request body's fallback lists are the caller-controlled input to
+        discovery, so past 256 counted work units (a key counts even when its
+        value list is empty or a scalar) the request is refused instead of scanned."""
+        from fastapi import HTTPException
+
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        router: Final = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        data: Final = {"model": "gpt-4o", "fallbacks": entries, "secret_fields": {}}
+        with pytest.raises(HTTPException) as exc:
+            await _resolve_user_provider_credentials_for_request(
+                data=data,
+                authenticated_user_id="user-a",
+                team_id=None,
+                llm_router=router,
+            )
+        assert getattr(exc.value, "status_code", None) == 400
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "entries",
+        [
+            [{"gpt-4o": ["target-%d" % i for i in range(256)]}],
+            [{"azure/unmatched-%d" % i: []} for i in range(256)],
+            [{("k%d" % i): [] for i in range(256)}],
+            [{"m%d" % i: "t"} for i in range(256)],
+        ],
+        ids=["nested targets", "empty-list mappings", "one dict of empty lists", "scalar mappings"],
+    )
+    async def test_request_fallback_entries_at_the_limit_are_accepted(self, monkeypatch, entries):
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        router: Final = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(return_value=[])
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "gpt-4o", "fallbacks": entries, "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        assert data["secret_fields"] == {}
+
+    @pytest.mark.asyncio
+    async def test_shared_only_credentials_skip_discovery_and_the_limit(self, monkeypatch):
+        """With no per-user credential configured the request's fallback lists
+        are never scanned and the size limit never fires: a proxy that never
+        opted into per-user OAuth keeps byte-identical behavior."""
+        import litellm.router_utils.fallback_event_handlers as feh
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [CredentialItem(credential_name="shared-cred", credential_values={"api_key": "k"}, credential_info={})],
+        )
+        matcher_calls: Final[list[object]] = []
+        real_matcher: Final = feh.get_fallback_model_group
+
+        def _spy(fallbacks, model_group):
+            matcher_calls.append(model_group)
+            return real_matcher(fallbacks=fallbacks, model_group=model_group)
+
+        monkeypatch.setattr(feh, "get_fallback_model_group", _spy)
+        router: Final = MagicMock()
+        router.fallbacks = [{"gpt-4o": ["copilot-chat"]}]
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(return_value=[])
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {
+            "model": "gpt-4o",
+            "fallbacks": [{"unmatched-%d" % i: ["x"]} for i in range(1000)],
+            "secret_fields": {},
+        }
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        assert matcher_calls == []
+        router.get_model_list.assert_not_called()
+        assert data["secret_fields"] == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "auto_router_model",
+        [
+            "auto_router/copilot-picker",
+            "auto_router/complexity_router",
+            "auto_router/adaptive_router",
+            "auto_router/quality_router",
+        ],
+        ids=["semantic", "complexity", "adaptive", "quality"],
+    )
+    async def test_auto_router_deployment_loads_every_per_user_connection(self, monkeypatch, auto_router_model: str):
+        """An auto-router deployment can pick a Copilot group at request time, so
+        discovery must fall back to every per-user credential the caller has."""
+        from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
+        table: Final = self._env(monkeypatch)
+        ciphertext: Final = upc._encode(
+            upc.GithubCopilotUserConnectionPayload(access_token="gho_secret", github_login="octo")
+        )
+        table.find_many = AsyncMock(
+            return_value=[SimpleNamespace(user_id="user-a", credential_name="copilot-cred", credential_b64=ciphertext)]
+        )
+        router: Final = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            return_value=[
+                {
+                    "model_name": "auto-chat",
+                    "litellm_params": {"model": auto_router_model},
+                }
+            ]
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "auto-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        assert data["secret_fields"]["user_provider_credentials"] == {
+            "copilot-cred": {"access_token": "gho_secret", "github_host": "github.com"}
+        }
+        call_where: Final = table.find_many.await_args.kwargs["where"]
+        assert call_where == {"AND": ({"user_id": "user-a"}, {"credential_name": {"in": ["copilot-cred"]}})}
+
+    @pytest.mark.asyncio
+    async def test_non_per_user_group_loads_no_credentials(self, monkeypatch):
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table: Final = self._env(monkeypatch)
+        router: Final = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            return_value=[
+                {
+                    "model_name": "shared-chat",
+                    "litellm_params": {"model": "github_copilot/gpt-4o", "litellm_credential_name": "shared-cred"},
+                }
+            ]
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "shared-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_not_awaited()
+        assert data["secret_fields"] == {}
+
+    @pytest.mark.asyncio
+    async def test_wildcard_targets_expand_once_not_per_group(self, monkeypatch):
+        """An admin ``{"*": [5000 targets]}`` chain must expand the entry once:
+        without fired-entry tracking each discovered group would re-expand the
+        same 5000 targets."""
+        from litellm.proxy import litellm_pre_call_utils as lpc
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        target_visits: Final[list[int]] = []
+        real_edges: Final = lpc._fallback_edges
+
+        def _counting_edges(indexed_lists, model_group, fired_fuzzy):
+            result: Final = real_edges(indexed_lists, model_group, fired_fuzzy)
+            target_visits.append(len(result))
+            return result
+
+        monkeypatch.setattr(lpc, "_fallback_edges", _counting_edges)
+        router: Final = MagicMock()
+        router.fallbacks = [{"*": ["target-%d" % i for i in range(4999)] + ["copilot-chat"]}]
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data: Final = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        total: Final = sum(target_visits)
+        assert total <= 5100, f"targets must expand once, got {total} visits"
+
+    @pytest.mark.asyncio
+    async def test_model_alias_map_target_loads_per_user_tokens(self, monkeypatch):
+        """litellm.model_alias_map rewrites data['model'] after pre-call discovery:
+        the alias target's per-user credential must be discovered on the rewritten
+        name the router actually receives."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        monkeypatch.setattr(litellm, "model_alias_map", {"chat-alias": "copilot-chat"})
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data = {"model": "chat-alias", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_team_router_settings_fallback_loads_per_user_tokens(self, monkeypatch):
+        """Team router_settings fallbacks (hierarchical Key > Team source in
+        _get_hierarchical_router_settings) must be part of discovery."""
+        from types import SimpleNamespace
+
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+        import litellm.proxy.auth.auth_checks as auth_checks
+
+        table = self._env(monkeypatch)
+        monkeypatch.setattr(
+            auth_checks,
+            "get_team_object",
+            AsyncMock(return_value=SimpleNamespace(router_settings={"fallbacks": [{"gpt-4o": ["copilot-chat"]}]})),
+        )
+        router = MagicMock()
+        router.fallbacks = []
+        router.context_window_fallbacks = []
+        router.content_policy_fallbacks = []
+        router.get_model_list = MagicMock(
+            side_effect=lambda model_name=None, team_id=None: (
+                [
+                    {
+                        "model_name": "copilot-chat",
+                        "litellm_params": {
+                            "model": "github_copilot/gpt-4o",
+                            "litellm_credential_name": "copilot-cred",
+                        },
+                    }
+                ]
+                if model_name == "copilot-chat"
+                else []
+            )
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        data = {"model": "gpt-4o", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id="team-1",
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+    @pytest.mark.asyncio
+    async def test_team_public_model_name_resolves_per_user_deployments(self, monkeypatch):
+        """A caller hitting a team's public model name must get the same per-user
+        credentials routing resolves: get_model_list needs the caller's team_id."""
+        from litellm import Router
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "copilot-chat_team-1_dep",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                    "model_info": {
+                        "id": "dep-abc",
+                        "team_id": "team-1",
+                        "team_public_model_name": "copilot-chat",
+                    },
+                }
+            ]
+        )
+        data = {"model": "copilot-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id="team-1",
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+        call_where = table.find_many.await_args.kwargs["where"]
+        assert call_where == {"AND": ({"user_id": "user-a"}, {"credential_name": {"in": ["copilot-cred"]}})}
+
+    @pytest.mark.asyncio
+    async def test_deployment_id_resolves_per_user_deployment(self, monkeypatch):
+        """A request addressed by deployment id still discovers the per-user credential."""
+        from litellm import Router
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        router = Router(
+            model_list=[
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": {
+                        "model": "github_copilot/gpt-4o",
+                        "litellm_credential_name": "copilot-cred",
+                    },
+                    "model_info": {"id": "dep-xyz"},
+                }
+            ]
+        )
+        data = {"model": "dep-xyz", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+        table.find_many.assert_awaited()
+
+    @pytest.mark.asyncio
+    async def test_group_with_no_per_user_deployment_leaves_secret_fields_untouched(self, monkeypatch):
+        from litellm import Router
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        data = {"model": "shared-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=Router(
+                model_list=[
+                    {
+                        "model_name": "shared-chat",
+                        "litellm_params": {
+                            "model": "openai/gpt-4o",
+                            "litellm_credential_name": "shared-cred",
+                        },
+                    }
+                ]
+            ),
+        )
+        assert "user_provider_credentials" not in data["secret_fields"]
+
+    @pytest.mark.asyncio
+    async def test_unconnected_user_gets_empty_map_not_an_error(self, monkeypatch):
+        """A wildcard fallback to a per-user group is legitimate coverage; a user with no
+        connection gets an empty token map and the provider-side helper fails the call later."""
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        data = {"model": "shared-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=self._router(),
+        )
+        assert data["secret_fields"]["user_provider_credentials"] == {}
+
+    @pytest.mark.asyncio
+    async def test_missing_user_id_does_nothing(self, monkeypatch):
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        self._env(monkeypatch)
+        data = {"model": "copilot-chat", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id=None,
+            team_id=None,
+            llm_router=self._router(),
+        )
+        assert "user_provider_credentials" not in data["secret_fields"]
+
+    @pytest.mark.asyncio
+    async def test_unrelated_model_makes_zero_db_and_cache_calls(self, monkeypatch):
+        from litellm import Router
+        from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+        table = self._env(monkeypatch)
+        data = {"model": "unrelated", "secret_fields": {}}
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=Router(
+                model_list=[
+                    {
+                        "model_name": "unrelated",
+                        "litellm_params": {"model": "openai/gpt-4o"},
+                    }
+                ]
+            ),
+        )
+        table.find_many.assert_not_awaited()
+        assert "user_provider_credentials" not in data["secret_fields"]
+
+    @pytest.mark.asyncio
+    async def test_per_user_deployment_with_pydantic_litellm_params(self, monkeypatch):
+        """Router deployments may carry litellm_params as a LiteLLM_Params model rather
+        than a dict; the per-user credential must still be collected."""
+        from litellm.proxy.litellm_pre_call_utils import _per_user_credential_names_for_groups
+        from litellm.types.router import LiteLLM_Params
+
+        self._env(monkeypatch)
+        router = MagicMock()
+        router.get_model_list = MagicMock(
+            return_value=[
+                {
+                    "model_name": "copilot-chat",
+                    "litellm_params": LiteLLM_Params(
+                        model="github_copilot/gpt-4o",
+                        litellm_credential_name="copilot-cred",
+                    ),
+                }
+            ]
+        )
+        router.get_deployment = MagicMock(return_value=None)
+        assert _per_user_credential_names_for_groups(router, frozenset({"copilot-chat"}), team_id=None) == (
+            "copilot-cred",
+        )
+
+
+def _per_user_env(monkeypatch, credential_names=("copilot-cred",)):
+    from litellm.caching.dual_cache import DualCache
+
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name=name,
+                credential_values={"github_copilot_auth_type": "per_user_oauth"},
+                credential_info={},
+            )
+            for name in credential_names
+        ],
+    )
+    prisma_client = MagicMock()
+    table = MagicMock()
+    table.find_many = AsyncMock(return_value=[])
+    prisma_client.db.litellm_userprovidercredentials = table
+    prisma_client.writer_db = prisma_client.db
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+    monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-master")
+    return table
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_value", ["", None, "shared-cred"])
+async def test_request_body_litellm_credential_name_is_rejected_for_per_user_models(monkeypatch, body_value):
+    """A caller-supplied litellm_credential_name (empty, null, or another credential)
+    would downgrade a per-user deployment to the shared device login; it is a 400."""
+    from fastapi import HTTPException
+
+    from litellm import Router
+    from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+    _per_user_env(monkeypatch)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "copilot-chat",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4o",
+                    "litellm_credential_name": "copilot-cred",
+                },
+            }
+        ]
+    )
+    data = {"model": "copilot-chat", "secret_fields": {}, "litellm_credential_name": body_value}
+    with pytest.raises(HTTPException) as exc:
+        await _resolve_user_provider_credentials_for_request(
+            data=data,
+            authenticated_user_id="user-a",
+            team_id=None,
+            llm_router=router,
+        )
+    assert exc.value.status_code == 400
+    assert "litellm_credential_name cannot be set in the request body" in str(exc.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_request_body_litellm_credential_name_untouched_for_shared_models(monkeypatch):
+    """Regression: models with no per-user credential keep accepting the param."""
+    from litellm import Router
+    from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+    _per_user_env(monkeypatch)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "shared-chat",
+                "litellm_params": {"model": "openai/gpt-4o", "litellm_credential_name": "shared-cred"},
+            }
+        ]
+    )
+    data = {"model": "shared-chat", "secret_fields": {}, "litellm_credential_name": "shared-cred"}
+    await _resolve_user_provider_credentials_for_request(
+        data=data,
+        authenticated_user_id="user-a",
+        team_id=None,
+        llm_router=router,
+    )
+    assert "user_provider_credentials" not in data["secret_fields"]
+
+
+@pytest.mark.asyncio
+async def test_transitive_fallback_chain_loads_per_user_credential(monkeypatch):
+    """A -> B -> C where only C is per-user: the request to A must still load the
+    caller's connection for C's credential."""
+    from litellm import Router
+    from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+
+    table = _per_user_env(monkeypatch)
+    router = Router(
+        model_list=[
+            {"model_name": "a", "litellm_params": {"model": "openai/gpt-4o"}},
+            {"model_name": "b", "litellm_params": {"model": "openai/gpt-4o"}},
+            {
+                "model_name": "c",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4o",
+                    "litellm_credential_name": "copilot-cred",
+                },
+            },
+        ],
+        fallbacks=[{"a": ["b"]}, {"b": ["c"]}],
+    )
+    data = {"model": "a", "secret_fields": {}}
+    await _resolve_user_provider_credentials_for_request(
+        data=data,
+        authenticated_user_id="user-a",
+        team_id=None,
+        llm_router=router,
+    )
+    where = table.find_many.await_args.kwargs["where"]
+    assert where == {"AND": ({"user_id": "user-a"}, {"credential_name": {"in": ["copilot-cred"]}})}
+    assert data["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+
+@pytest.mark.asyncio
+async def test_secret_fields_user_provider_credentials_repr_hides_tokens(monkeypatch):
+    """Debug logging prints the request body; the credential map must be a
+    RedactedDict so a GitHub token can never appear in str()/repr() output."""
+    from litellm import Router
+    from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+    from litellm.proxy.litellm_pre_call_utils import _resolve_user_provider_credentials_for_request
+    from litellm.types.proxy.litellm_pre_call_utils import RedactedDict
+
+    table = _per_user_env(monkeypatch)
+    ciphertext = upc._encode(upc.GithubCopilotUserConnectionPayload(access_token="gho_secret", github_login="octo"))
+    table.find_many = AsyncMock(
+        return_value=[SimpleNamespace(user_id="user-a", credential_name="copilot-cred", credential_b64=ciphertext)]
+    )
+    router = Router(
+        model_list=[
+            {
+                "model_name": "copilot-chat",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4o",
+                    "litellm_credential_name": "copilot-cred",
+                },
+            }
+        ]
+    )
+    data = {"model": "copilot-chat", "secret_fields": {}}
+    await _resolve_user_provider_credentials_for_request(
+        data=data,
+        authenticated_user_id="user-a",
+        team_id=None,
+        llm_router=router,
+    )
+    credentials = data["secret_fields"]["user_provider_credentials"]
+    assert isinstance(credentials, RedactedDict)
+    assert "gho_secret" not in str(data)
+    assert "gho_secret" not in repr(credentials)
+    assert credentials["copilot-cred"]["access_token"] == "gho_secret", "provider reads still get the token"
+    assert credentials["copilot-cred"]["github_host"] == "github.com"
+
+
+@pytest.mark.asyncio
+async def test_header_mapped_user_id_cannot_load_another_users_connection(monkeypatch):
+    """general_settings.user_header_mappings lets a caller rename their user_id through a
+    request header. Per-user token resolution is bound to the key-authenticated identity,
+    so a header naming user B still loads only user A's connections."""
+    from litellm import Router
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    _per_user_env(monkeypatch)
+    load = AsyncMock(
+        return_value={"copilot-cred": {"access_token": "gho_user_a_token", "github_host": "github.com"}}
+    )
+    monkeypatch.setattr(upc, "aget_user_provider_credentials", load)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "copilot-chat",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4o",
+                    "litellm_credential_name": "copilot-cred",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "X-OpenWebUI-User-Id": "user-b"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    data = {"model": "copilot-chat"}
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="user-a"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "user_header_mappings": [{"header_name": "X-OpenWebUI-User-Id", "litellm_user_role": "internal_user"}]
+        },
+        version="test-version",
+    )
+
+    called_user_ids = [call.kwargs["user_id"] for call in load.await_args_list]
+    assert called_user_ids == ["user-a"], f"header-mapped user-b must never reach the token loader: {called_user_ids}"
+    credentials = updated["secret_fields"]["user_provider_credentials"]
+    assert credentials["copilot-cred"]["access_token"] == "gho_user_a_token"
+    assert credentials["copilot-cred"]["github_host"] == "github.com"
+    assert updated["secret_fields"]["user_provider_credentials_user_id"] == "user-a"
+
+
+@pytest.mark.asyncio
+async def test_per_user_token_resolution_uses_key_identity_without_header_mapping(monkeypatch):
+    """Control: with no user_header_mappings configured the key's user_id is used as before."""
+    from litellm import Router
+    from litellm.caching.dual_cache import DualCache
+    from litellm.proxy.credential_endpoints import user_provider_credentials as upc
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    _per_user_env(monkeypatch)
+    load = AsyncMock(
+        return_value={"copilot-cred": {"access_token": "gho_user_a_token", "github_host": "github.com"}}
+    )
+    monkeypatch.setattr(upc, "aget_user_provider_credentials", load)
+    router = Router(
+        model_list=[
+            {
+                "model_name": "copilot-chat",
+                "litellm_params": {
+                    "model": "github_copilot/gpt-4o",
+                    "litellm_credential_name": "copilot-cred",
+                },
+            }
+        ]
+    )
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", router)
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", DualCache())
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.__str__.return_value = "http://localhost/v1/chat/completions"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json", "X-OpenWebUI-User-Id": "user-b"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    data = {"model": "copilot-chat"}
+    updated = await add_litellm_data_to_request(
+        data=data,
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="user-a"),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    called_user_ids = [call.kwargs["user_id"] for call in load.await_args_list]
+    assert called_user_ids == ["user-a"]
+    assert updated["secret_fields"]["user_provider_credentials"]["copilot-cred"]["access_token"] == "gho_user_a_token"
+    assert updated["secret_fields"]["user_provider_credentials"]["copilot-cred"]["github_host"] == "github.com"
+
+
+_SERVICE_KEY_TEXT: Final = json.dumps({"url": "http://auth.invalid", "clientid": "c", "clientsecret": "s"})
+_GDCH_KEY_TEXT: Final = json.dumps({"type": "gdch_service_account", "project": "p", "private_key": "k"})
+
+
+def _service_key_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {"model_name": "sap-grp", "litellm_params": {"model": "sap/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "openai-grp", "litellm_params": {"model": "openai/gpt-4o", "api_key": "operator-key"}},
+            {"model_name": "gdc-grp", "litellm_params": {"model": "gdc/model-a", "api_key": "operator-key"}},
+            {
+                "model_name": "sap-opt-in",
+                "litellm_params": {
+                    "model": "sap/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+            {
+                "model_name": "openai-opt-in",
+                "litellm_params": {
+                    "model": "openai/gpt-4o",
+                    "api_key": "operator-key",
+                    "configurable_clientside_auth_params": ["api_key"],
+                },
+            },
+        ]
+    )
+
+
+def _forwarded_x_api_key_call(key: str, routing: dict[str, object], settings: dict[str, object]) -> Awaitable[dict]:
+    return add_litellm_data_to_request(
+        data={**routing, "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock(
+            "/v1/chat/completions",
+            {"Content-Type": "application/json", "x-litellm-api-key": "Bearer VIRTUAL_KEY_STUB", "x-api-key": key},
+        ),
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key"),
+        proxy_config=MagicMock(),
+        general_settings={"forward_llm_provider_auth_headers": True, **settings},
+        version="test-version",
+    )
+
+
+async def _assert_refused_with_401(call: Awaitable[dict]) -> None:
+    with pytest.raises(ProxyException) as exc_info:
+        await call
+    assert (exc_info.value.code, exc_info.value.type) == ("401", "auth_error")
+    assert exc_info.value.message.startswith("Authentication Error, Rejected Request: api_key is not allowed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize("router", [True, False], ids=["with-router", "without-router"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {}),
+        ({"model": "sap-grp"}, {}),
+        ({"model": "gdc-grp"}, {}),
+        ({"model": "team-alias"}, {}),
+        ({"model": "team-alias"}, {"completion_model": "openai-grp"}),
+        ({"model": None}, {}),
+        ({}, {}),
+        ({"model": "openai-grp", "context_window_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp", "content_policy_fallbacks": ["openai-grp"]}, {}),
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": "true"}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-grp"]}, {}),
+        ({"model": "openai-opt-in", "fallbacks": [{"model": "gdc-grp"}]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-grp"}),
+        ({"model": "openai-opt-in"}, {}),
+        ({"model": "sap-opt-in"}, {}),
+        ({"model": "openai-opt-in", "fallbacks": ["sap-opt-in"]}, {}),
+        ({"model": "openai-opt-in"}, {"completion_model": "sap-opt-in"}),
+    ],
+    ids=[
+        "non-provider-group",
+        "sap-group",
+        "gdc-group",
+        "unknown-name",
+        "unknown-name-replaced-by-completion-model",
+        "null-model",
+        "no-model",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "quoted-true",
+        "primary-opt-in-does-not-cover-a-fallback-group",
+        "primary-opt-in-does-not-cover-a-fallback-target-group",
+        "opt-in-does-not-cover-the-completion-model-the-proxy-substitutes",
+        "per-group-opt-in",
+        "per-group-opt-in-sap-group",
+        "opt-in-on-the-primary-and-the-fallback-group",
+        "opt-in-on-the-primary-and-the-completion-model-the-proxy-substitutes",
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_refused_whatever_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    router: bool,
+    routing: dict[str, object],
+    settings: dict[str, object],
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router() if router else None)
+
+    await _assert_refused_with_401(_forwarded_x_api_key_call(key, routing, settings))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [_SERVICE_KEY_TEXT, _GDCH_KEY_TEXT, '{"project":"p"}'], ids=["sap", "gdch", "custom"])
+@pytest.mark.parametrize(
+    ("routing", "settings"),
+    [
+        ({"model": "openai-grp"}, {"allow_client_side_credentials": True}),
+        ({"model": None}, {"allow_client_side_credentials": True}),
+        ({}, {"allow_client_side_credentials": True}),
+        ({"model": "team-alias"}, {"allow_client_side_credentials": True}),
+    ],
+)
+async def test_a_forwarded_x_api_key_holding_a_credential_document_is_forwarded_with_proxy_opt_in(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object], settings: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, settings))["api_key"] == key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["PLAIN_KEY_STUB", "{opaque}"])
+@pytest.mark.parametrize("routing", [{"model": "sap-grp"}, {"model": "gdc-grp"}, {"model": None}, {}])
+async def test_a_forwarded_x_api_key_that_is_not_a_credential_document_is_forwarded(
+    monkeypatch: pytest.MonkeyPatch, key: str, routing: dict[str, object]
+) -> None:
+    monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", _service_key_router())
+
+    assert (await _forwarded_x_api_key_call(key, routing, {}))["api_key"] == key
+
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_service_key_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "enable_model_config_credential_overrides", True)
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [
+            CredentialItem(
+                credential_name="team-sap",
+                credential_info={},
+                credential_values={"api_key": _SERVICE_KEY_TEXT},
+            )
+        ],
+    )
+    team_key: Final = UserAPIKeyAuth(
+        api_key="hashed-key",
+        team_id="team-1",
+        team_metadata={"model_config": {"azure/gpt-4o": {"azure": {"litellm_credentials": "team-sap"}}}},
+    )
+
+    updated: Final = await add_litellm_data_to_request(
+        data={"model": "azure/gpt-4o", "messages": [{"role": "user", "content": "hello"}]},
+        request=_make_request_mock("/v1/chat/completions", {"Content-Type": "application/json"}),
+        user_api_key_dict=team_key,
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert updated["api_key"] == _SERVICE_KEY_TEXT

@@ -1,27 +1,36 @@
+import json
 import types
 from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Annotated, Final, TypeVar, cast
 
 import httpx
-from pydantic import TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, ValidationError
 
 import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.caching.caching import InMemoryCache
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
+from litellm.litellm_core_utils.aws_event_stream import EventStreamTally
 from litellm.litellm_core_utils.core_helpers import map_finish_reason
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
+from litellm.litellm_core_utils.llm_response_utils.get_headers import provider_request_id_headers
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
+from litellm.litellm_core_utils.prompt_templates.common_utils import native_redacted_thinking_data
 from litellm.llms.anthropic.chat.handler import (
     ModelResponseIterator as AnthropicModelResponseIterator,
 )
+from litellm.llms.anthropic.chat.transformation import JsonModeRequest
+from litellm.llms.base_llm.base_utils import ResponseFormatSchema
+from litellm.llms.bedrock.common_utils import BEDROCK_INVOKE_TRACE_FIELD
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     HTTPHandler,
     get_async_httpx_client,
     get_httpx_client,
 )
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, aiter_bytes_then_close
 from litellm.types.llms.bedrock import *
 from litellm.types.llms.openai import (
     ChatCompletionRedactedThinkingBlock,
@@ -31,9 +40,11 @@ from litellm.types.llms.openai import (
     ChatCompletionUsageBlock,
 )
 from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
     ChatCompletionMessageToolCall,
     Choices,
     Delta,
+    Function,
     ModelResponse,
     ModelResponseStream,
     StreamingChoices,
@@ -53,6 +64,8 @@ from ..common_utils import (
     get_bedrock_response_stream_shape,
     get_bedrock_stream_event_statuses,
     get_bedrock_tool_name,
+    invoke_takes_openai_chat_body,
+    served_service_tier,
 )
 
 bedrock_tool_name_mappings: Final[InMemoryCache] = InMemoryCache(max_size_in_memory=50, default_ttl=600)
@@ -62,8 +75,9 @@ if TYPE_CHECKING:
     from botocore.eventstream import EventStreamMessage
     from botocore.model import Shape
 
+    from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
 converse_config: Final = AmazonConverseConfig()
-_STREAM_HEAD_BYTES: Final = 200
 NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
     "messageStart",
     "contentBlockStart",
@@ -73,6 +87,163 @@ NOVA_INVOKE_STREAM_EVENT_TYPES: Final = (
     "metadata",
 )
 NOVA_INVOKE_STREAM_EVENT_PAYLOAD: Final = TypeAdapter(dict[str, object])
+
+
+class _MistralInvokeChatFunction(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    arguments: str
+
+
+class _MistralInvokeChatToolCall(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: str
+    function: _MistralInvokeChatFunction
+
+
+class _MistralInvokeChatToolCalls(RootModel[tuple[_MistralInvokeChatToolCall, ...]]):
+    model_config = ConfigDict(frozen=True)
+
+
+class _MistralInvokeChatMessage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: Annotated[str | object, Field(union_mode="left_to_right")] = None
+    tool_calls: Annotated[_MistralInvokeChatToolCalls | object, Field(union_mode="left_to_right")] = None
+
+
+class _MistralInvokeChatChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    message: _MistralInvokeChatMessage
+    finish_reason: str | None = None
+    stop_reason: str | None = None
+
+
+class _MistralInvokeChatUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+
+
+class _MistralInvokeChatEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    choices: Annotated[tuple[_MistralInvokeChatChoice, ...], Field(min_length=1)]
+    usage: Annotated[_MistralInvokeChatUsage | object, Field(union_mode="left_to_right")] = None
+
+
+class _OpenAIDeltaChoice(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    delta: Mapping[str, object]
+
+
+class _OpenAIDeltaEvent(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    choices: Annotated[tuple[_OpenAIDeltaChoice, ...], Field(min_length=1)]
+
+
+_MISTRAL_INVOKE_EVENT: Final[TypeAdapter[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object]]] = (
+    TypeAdapter(
+        Annotated[_MistralInvokeChatEvent | _OpenAIDeltaEvent | Mapping[str, object], Field(union_mode="left_to_right")]
+    )
+)
+
+
+class _InvocationTokenCounts(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    input_tokens: int = Field(alias="inputTokenCount")
+    output_tokens: int = Field(alias="outputTokenCount")
+
+
+_INVOCATION_TOKEN_COUNTS_OR_OTHER: Final[TypeAdapter[_InvocationTokenCounts | object]] = TypeAdapter(
+    Annotated[_InvocationTokenCounts | object, Field(union_mode="left_to_right")]
+)
+
+
+def _with_invocation_metrics_usage(
+    event: Mapping[str, object],
+) -> dict[str, object]:  # mutable-ok: OpenAIChatCompletionStreamingHandler.chunk_parser takes a dict
+    counts: Final = _INVOCATION_TOKEN_COUNTS_OR_OTHER.validate_python(event.get("amazon-bedrock-invocationMetrics"))
+    if not isinstance(counts, _InvocationTokenCounts):
+        return dict(event)
+    return {
+        **event,
+        "usage": Usage(
+            prompt_tokens=counts.input_tokens,
+            completion_tokens=counts.output_tokens,
+            total_tokens=counts.input_tokens + counts.output_tokens,
+        ),
+    }
+
+
+def _mistral_invoke_tool_call_chunk(
+    text: str,
+    tool_calls: _MistralInvokeChatToolCalls,
+    finish_reason: str | None,
+    usage: _MistralInvokeChatUsage | None,
+) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[
+            StreamingChoices(
+                index=0,
+                delta=Delta(
+                    content=text or None,
+                    tool_calls=[
+                        ChatCompletionDeltaToolCall(
+                            index=index,
+                            id=call.id,
+                            type="function",
+                            function=Function(name=call.function.name, arguments=call.function.arguments),
+                        )
+                        for index, call in enumerate(tool_calls.root)
+                    ],
+                ),
+                finish_reason=finish_reason,
+            )
+        ],
+        usage=(
+            Usage(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None
+        ),
+    )
+
+
+def _mistral_invoke_chat_chunk(event: _MistralInvokeChatEvent) -> GChunk | ModelResponseStream:
+    choice: Final = event.choices[0]
+    finish_reason: Final = choice.finish_reason or choice.stop_reason
+    text: Final = choice.message.content if isinstance(choice.message.content, str) else ""
+    usage: Final = event.usage if isinstance(event.usage, _MistralInvokeChatUsage) else None
+    if isinstance(choice.message.tool_calls, _MistralInvokeChatToolCalls) and choice.message.tool_calls.root:
+        return _mistral_invoke_tool_call_chunk(text, choice.message.tool_calls, finish_reason, usage)
+    return GChunk(
+        text=text,
+        is_finished=finish_reason is not None,
+        finish_reason=finish_reason or "",
+        usage=(
+            ChatCompletionUsageBlock(
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                total_tokens=usage.total_tokens,
+            )
+            if usage is not None
+            else None
+        ),
+        index=0,
+        tool_use=None,
+    )
 
 
 class AmazonCohereChatConfig:
@@ -112,16 +283,17 @@ class AmazonCohereChatConfig:
         stop_sequences: str | None = None,
         raw_prompting: bool | None = None,
     ) -> None:
-        locals_: Final = locals().copy()
+        locals_: Final[Mapping[str, object]] = types.MappingProxyType(locals().copy())
         for key, value in locals_.items():
             if key != "self" and value is not None:
                 setattr(self.__class__, key, value)
 
     @classmethod
     def get_config(cls):
+        class_attributes: Final[Mapping[str, object]] = types.MappingProxyType(cls.__dict__)
         return {
             k: v
-            for k, v in cls.__dict__.items()
+            for k, v in class_attributes.items()
             if not k.startswith("__")
             and not isinstance(
                 v,
@@ -174,20 +346,68 @@ class AmazonCohereChatConfig:
         return optional_params
 
 
+_REQUEST_BODY: Final = TypeAdapter(Mapping[str, object])
+
+
+def response_format_schema_from_request(data: str, json_mode: bool | None) -> ResponseFormatSchema | None:
+    if not json_mode:
+        return None
+    try:
+        body: Final = _REQUEST_BODY.validate_python(json.loads(data))
+    except (json.JSONDecodeError, ValidationError):
+        return None
+    return JsonModeRequest.model_validate(body).tool_schema()
+
+
 def _stream_decoder(
     bedrock_invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None,
     *,
     model: str,
     json_mode: bool | None,
     sync_stream: bool,
+    response_format_schema: ResponseFormatSchema | None = None,
 ) -> "AWSEventStreamDecoder":
     if bedrock_invoke_provider == "anthropic":
-        return AmazonAnthropicClaudeStreamDecoder(model=model, sync_stream=sync_stream, json_mode=json_mode)
+        return AmazonAnthropicClaudeStreamDecoder(
+            model=model,
+            sync_stream=sync_stream,
+            json_mode=json_mode,
+            response_format_schema=response_format_schema,
+        )
     if bedrock_invoke_provider == "deepseek_r1":
         return AmazonDeepSeekR1StreamDecoder(model=model, sync_stream=sync_stream)
     if bedrock_invoke_provider == "moonshot":
         return AmazonOpenAICompatibleStreamDecoder(model=model, sync_stream=sync_stream)
+    if bedrock_invoke_provider is not None and invoke_takes_openai_chat_body(model):
+        from litellm.llms.bedrock.chat.chat_completions.transformation import (
+            BedrockRuntimeChatCompletionsStreamingHandler,
+        )
+
+        return AmazonOpenAICompatibleStreamDecoder(
+            model=model,
+            sync_stream=sync_stream,
+            chunk_handler=BedrockRuntimeChatCompletionsStreamingHandler(
+                streaming_response=None, sync_stream=sync_stream
+            ),
+        )
+    if bedrock_invoke_provider == "mistral":
+        return AmazonMistralStreamDecoder(model=model, sync_stream=sync_stream, json_mode=json_mode)
     return AWSEventStreamDecoder(model=model, json_mode=json_mode)
+
+
+def get_bedrock_event_stream_decoder(
+    invoke_provider: litellm.BEDROCK_INVOKE_PROVIDERS_LITERAL | None, model: str, sync_stream: bool, json_mode: bool
+) -> "AWSEventStreamDecoder":
+    return _stream_decoder(invoke_provider, model=model, json_mode=json_mode, sync_stream=sync_stream)
+
+
+_StreamChunk: Final = TypeVar("_StreamChunk")
+
+
+def _with_served_service_tier(chunk: _StreamChunk, served_tier: str | None) -> _StreamChunk:
+    if served_tier is None or not isinstance(chunk, ModelResponseStream):
+        return chunk
+    return chunk.model_copy(update={"service_tier": served_tier})
 
 
 async def make_call(
@@ -250,10 +470,14 @@ async def make_call(
             )
         else:
             decoder: Final = _stream_decoder(
-                bedrock_invoke_provider, model=model, json_mode=json_mode, sync_stream=False
+                bedrock_invoke_provider,
+                model=model,
+                json_mode=json_mode,
+                sync_stream=False,
+                response_format_schema=response_format_schema_from_request(data, json_mode),
             )
             completion_stream = decoder.aiter_bytes(
-                response.aiter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
+                aiter_bytes_then_close(response, chunk_size=stream_chunk_size), response_headers=response.headers
             )
 
         # LOGGING
@@ -341,7 +565,11 @@ def make_sync_call(
             )
         else:
             decoder: Final = _stream_decoder(
-                bedrock_invoke_provider, model=model, json_mode=json_mode, sync_stream=True
+                bedrock_invoke_provider,
+                model=model,
+                json_mode=json_mode,
+                sync_stream=True,
+                response_format_schema=response_format_schema_from_request(data, json_mode),
             )
             completion_stream = decoder.iter_bytes(
                 response.iter_bytes(chunk_size=stream_chunk_size), response_headers=response.headers
@@ -372,73 +600,6 @@ def make_sync_call(
         raise BedrockError(status_code=500, message=str(e))
 
 
-def _response_header(response_headers: Mapping[str, str] | None, name: str) -> str | None:
-    return None if response_headers is None else response_headers.get(name)
-
-
-class _EventStreamTally:
-    def __init__(self, event_statuses: Mapping[str, int | None] | None) -> None:
-        self.event_statuses = event_statuses
-        self.bytes_received = 0
-        self.bytes_decoded = 0
-        self.events = 0
-        self.recognized_events = 0
-        self.unrecognized_event_types: frozenset[str] = frozenset()
-        self.unrecognized_head = b""
-        self.head = b""
-
-    def add_chunk(self, chunk: bytes) -> None:
-        self.bytes_received += len(chunk)
-        if len(self.head) < _STREAM_HEAD_BYTES:
-            self.head = (self.head + chunk)[:_STREAM_HEAD_BYTES]
-
-    def add_event(self, event: "EventStreamMessage", headers: Mapping[str, object]) -> None:
-        self.events += 1
-        self.bytes_decoded += event.prelude.total_length
-        event_type: Final = bedrock_event_stream_header(headers, ":event-type")
-        if (
-            self.event_statuses is None
-            or bedrock_event_stream_header(headers, ":message-type") != "event"
-            or (event_type is not None and event_type in self.event_statuses)
-        ):
-            self.recognized_events += 1
-            return
-        self.unrecognized_event_types = self.unrecognized_event_types | {event_type or "<missing>"}
-        if not self.unrecognized_head:
-            self.unrecognized_head = event.payload[:_STREAM_HEAD_BYTES]
-
-    def undecoded_stream_error(self, response_headers: Mapping[str, str] | None) -> BedrockError | None:
-        undecoded: Final = self.bytes_received - self.bytes_decoded
-        if self.recognized_events and not undecoded:
-            return None
-        detail: Final = (
-            f"content-type={_response_header(response_headers, 'content-type')!r}, "
-            f"x-amzn-requestid={_response_header(response_headers, 'x-amzn-requestid')!r}, "
-            f"{self.bytes_received} bytes received"
-        )
-        if not self.events:
-            return BedrockError(
-                status_code=502,
-                message=(
-                    "Bedrock answered the stream with HTTP 200 but its body decoded to no events "
-                    f"({detail}, first bytes={self.head!r})"
-                ),
-            )
-        if not self.recognized_events:
-            return BedrockError(
-                status_code=502,
-                message=(
-                    f"Bedrock answered the stream with HTTP 200 but none of its {self.events} events carried a known "
-                    f"event type (event types={sorted(self.unrecognized_event_types)}, {detail}, "
-                    f"first payload={self.unrecognized_head!r})"
-                ),
-            )
-        return BedrockError(
-            status_code=502,
-            message=f"Bedrock stream ended with {undecoded} undecoded bytes after {self.events} events ({detail})",
-        )
-
-
 class AWSEventStreamDecoder:
     def __init__(self, model: str, json_mode: bool | None = False) -> None:
         ensure_optional_import("botocore")
@@ -452,6 +613,8 @@ class AWSEventStreamDecoder:
         self.json_mode = json_mode
         self._current_tool_name: str | None = None
         self._thinking_ran = False
+        self._thinking_block_index = -1
+        self._thinking_content_block_index: int | None = None
         self._provider_reasoning_tokens: int | None = None
 
     def check_empty_tool_call_args(self) -> bool:
@@ -483,8 +646,14 @@ class AWSEventStreamDecoder:
             return reasoning_content_block["text"]
         return None
 
+    def _thinking_block_index_for(self, content_block_index: int) -> int:
+        if self._thinking_content_block_index != content_block_index:
+            self._thinking_content_block_index = content_block_index
+            self._thinking_block_index += 1
+        return self._thinking_block_index
+
     def translate_thinking_blocks(
-        self, thinking_block: BedrockConverseReasoningContentBlockDelta
+        self, thinking_block: BedrockConverseReasoningContentBlockDelta, content_block_index: int = 0
     ) -> list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock] | None:
         """
         Translate the thinking blocks to a string
@@ -492,17 +661,20 @@ class AWSEventStreamDecoder:
 
         thinking_blocks_list: Final[list[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock]] = []
         _thinking_block: ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock | None = None
+        index: Final = self._thinking_block_index_for(content_block_index)
 
         if "text" in thinking_block:
-            _thinking_block = ChatCompletionThinkingBlock(type="thinking")
+            _thinking_block = ChatCompletionThinkingBlock(type="thinking", index=index)
             _thinking_block["thinking"] = thinking_block["text"]
         elif "signature" in thinking_block:
-            _thinking_block = ChatCompletionThinkingBlock(type="thinking")
+            _thinking_block = ChatCompletionThinkingBlock(type="thinking", index=index)
             _thinking_block["signature"] = thinking_block["signature"]
             _thinking_block["thinking"] = ""  # consistent with anthropic response
         elif "redactedContent" in thinking_block:
             _thinking_block = ChatCompletionRedactedThinkingBlock(
-                type="redacted_thinking", data=thinking_block["redactedContent"]
+                type="redacted_thinking",
+                data=native_redacted_thinking_data(thinking_block["redactedContent"]),
+                index=index,
             )
         if _thinking_block is not None:
             thinking_blocks_list.append(_thinking_block)
@@ -522,6 +694,7 @@ class AWSEventStreamDecoder:
     def _handle_converse_start_event(
         self,
         start_obj: ContentBlockStartEvent,
+        content_block_index: int = 0,
     ) -> tuple[
         ChatCompletionToolCallChunk | None,
         dict,
@@ -558,7 +731,7 @@ class AWSEventStreamDecoder:
             elif (
                 "reasoningContent" in start_obj and start_obj["reasoningContent"] is not None
             ):  # redacted thinking can be in start object
-                thinking_blocks = self.translate_thinking_blocks(start_obj["reasoningContent"])
+                thinking_blocks = self.translate_thinking_blocks(start_obj["reasoningContent"], content_block_index)
                 provider_specific_fields = {
                     "reasoningContent": start_obj["reasoningContent"],
                 }
@@ -605,7 +778,7 @@ class AWSEventStreamDecoder:
                 "reasoningContent": delta_obj["reasoningContent"],
             }
             reasoning_content = self.extract_reasoning_content_str(delta_obj["reasoningContent"])
-            thinking_blocks = self.translate_thinking_blocks(delta_obj["reasoningContent"])
+            thinking_blocks = self.translate_thinking_blocks(delta_obj["reasoningContent"], index)
             if thinking_blocks and len(thinking_blocks) > 0 and reasoning_content is None:
                 reasoning_content = ""  # set to non-empty string to ensure consistency with Anthropic
         elif "citationsContent" in delta_obj:
@@ -667,7 +840,7 @@ class AWSEventStreamDecoder:
                     tool_use,
                     provider_specific_fields,
                     thinking_blocks,
-                ) = self._handle_converse_start_event(start_obj)
+                ) = self._handle_converse_start_event(start_obj, content_block_index)
             elif "delta" in chunk_data:
                 delta_obj: Final = ContentBlockDeltaEvent(**chunk_data["delta"])
                 (
@@ -720,7 +893,11 @@ class AWSEventStreamDecoder:
                 provider_specific_fields=model_response_provider_specific_fields,
             )
 
-            return response
+            match chunk_data:
+                case {"serviceTier": {"type": str() as served_tier}} if served_tier:
+                    return response.model_copy(update={"service_tier": served_tier})
+                case _:
+                    return response
         except Exception as e:
             raise Exception(f"Received streaming error - {e}")
 
@@ -787,44 +964,39 @@ class AWSEventStreamDecoder:
 
     def iter_bytes(
         self, iterator: Iterator[bytes], *, response_headers: Mapping[str, str] | None = None
-    ) -> Iterator[GChunk | ModelResponseStream | dict]:
+    ) -> Iterator[GChunk | ModelResponseStream | dict[str, object]]:
         """Given an iterator that yields lines, iterate over it & yield every event encountered"""
-        from botocore.eventstream import EventStreamBuffer
-
-        event_stream_buffer: Final = EventStreamBuffer()
-        tally: Final = _EventStreamTally(get_bedrock_stream_event_statuses())
-        for chunk in iterator:
-            event_stream_buffer.add_data(chunk)
-            tally.add_chunk(chunk)
-            for event in event_stream_buffer:
-                message = self._decode_event(event, tally)
-                if message:
-                    # sse_event = ServerSentEvent(data=message, event="completion")
-                    _data = json.loads(message)
-                    yield self.chunk_parser(chunk_data=_data)
-        undecoded_stream_error: Final = tally.undecoded_stream_error(response_headers)
-        if undecoded_stream_error is not None:
-            raise undecoded_stream_error
+        tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
+        request_id_headers: Final = provider_request_id_headers(response_headers)
+        served_tier: Final = served_service_tier(response_headers)
+        for event in tally.decode(iterator):
+            message = self._decode_event(event, tally, request_id_headers)
+            if message:
+                # sse_event = ServerSentEvent(data=message, event="completion")
+                _data = json.loads(message)
+                yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        undecoded: Final = tally.undecoded_stream(response_headers)
+        if undecoded is not None:
+            raise BedrockError(status_code=undecoded.status_code, message=undecoded.message, headers=undecoded.headers)
 
     async def aiter_bytes(
         self, iterator: AsyncIterator[bytes], *, response_headers: Mapping[str, str] | None = None
     ) -> AsyncIterator[GChunk | ModelResponseStream | dict]:
         """Given an async iterator that yields lines, iterate over it & yield every event encountered"""
-        from botocore.eventstream import EventStreamBuffer
-
-        event_stream_buffer: Final = EventStreamBuffer()
-        tally: Final = _EventStreamTally(get_bedrock_stream_event_statuses())
-        async for chunk in iterator:
-            event_stream_buffer.add_data(chunk)
-            tally.add_chunk(chunk)
-            for event in event_stream_buffer:
-                message = self._decode_event(event, tally)
+        tally: Final = EventStreamTally("Bedrock", get_bedrock_stream_event_statuses())
+        request_id_headers: Final = provider_request_id_headers(response_headers)
+        served_tier: Final = served_service_tier(response_headers)
+        try:
+            async for event in tally.adecode(iterator):
+                message = self._decode_event(event, tally, request_id_headers)
                 if message:
                     _data = json.loads(message)
-                    yield self.chunk_parser(chunk_data=_data)
-        undecoded_stream_error: Final = tally.undecoded_stream_error(response_headers)
-        if undecoded_stream_error is not None:
-            raise undecoded_stream_error
+                    yield _with_served_service_tier(self.chunk_parser(chunk_data=_data), served_tier)
+        finally:
+            await aclose_if_supported(iterator)
+        undecoded: Final = tally.undecoded_stream(response_headers)
+        if undecoded is not None:
+            raise BedrockError(status_code=undecoded.status_code, message=undecoded.message, headers=undecoded.headers)
 
     def _response_stream_shape(self) -> "Shape":
         response_stream_shape: Final = get_bedrock_response_stream_shape()
@@ -838,27 +1010,34 @@ class AWSEventStreamDecoder:
             )
         return response_stream_shape
 
-    def _decode_event(self, event: "EventStreamMessage", tally: _EventStreamTally) -> str | None:
+    def _decode_event(
+        self, event: "EventStreamMessage", tally: EventStreamTally, request_id_headers: httpx.Headers | None
+    ) -> str | None:
         response_stream_shape: Final = self._response_stream_shape()
         response_dict: Final = bedrock_event_stream_response(event)
         tally.add_event(event, response_dict["headers"])
-        return self._parse_message_from_response(response_dict, response_stream_shape)
+        return self._parse_message_from_response(response_dict, response_stream_shape, request_id_headers)
 
     def _parse_message_from_event(self, event: "EventStreamMessage") -> str | None:
         response_stream_shape: Final = self._response_stream_shape()
         return self._parse_message_from_response(bedrock_event_stream_response(event), response_stream_shape)
 
     def _parse_message_from_response(
-        self, response_dict: BedrockEventStreamResponseDict, response_stream_shape: "Shape"
+        self,
+        response_dict: BedrockEventStreamResponseDict,
+        response_stream_shape: "Shape",
+        request_id_headers: httpx.Headers | None = None,
     ) -> str | None:
         parsed_response: Final = self.parser.parse(response_dict, response_stream_shape)
 
         if response_dict["status_code"] != 200:
-            raise build_bedrock_stream_error(response_dict, response_stream_shape)
+            raise build_bedrock_stream_error(response_dict, response_stream_shape, headers=request_id_headers)
         event_type: Final = bedrock_event_stream_header(response_dict["headers"], ":event-type")
         event_error_status: Final = bedrock_stream_event_error_status(event_type)
         if event_type is not None and event_error_status is not None:
-            raise build_bedrock_stream_event_error(event_type, event_error_status, response_dict["body"])
+            raise build_bedrock_stream_event_error(
+                event_type, event_error_status, response_dict["body"], headers=request_id_headers
+            )
         if "chunk" in parsed_response:
             chunk = parsed_response.get("chunk")
             if not chunk:
@@ -878,6 +1057,7 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
         model: str,
         sync_stream: bool,
         json_mode: bool | None = None,
+        response_format_schema: ResponseFormatSchema | None = None,
     ) -> None:
         """
         Child class of AWSEventStreamDecoder that handles the streaming response from the Anthropic family of models
@@ -889,10 +1069,22 @@ class AmazonAnthropicClaudeStreamDecoder(AWSEventStreamDecoder):
             streaming_response=None,
             sync_stream=sync_stream,
             json_mode=json_mode,
+            response_format_schema=response_format_schema,
         )
 
-    def _chunk_parser(self, chunk_data: dict) -> ModelResponseStream:
-        return self.anthropic_model_response_iterator.chunk_parser(chunk=chunk_data)
+    def _chunk_parser(self, chunk_data: dict[str, object]) -> ModelResponseStream:
+        parsed: Final = self.anthropic_model_response_iterator.chunk_parser(chunk=chunk_data)
+        trace: Final = object_mapping(chunk_data.get(BEDROCK_INVOKE_TRACE_FIELD))
+        if trace is None:
+            return parsed
+        return parsed.model_copy(
+            update={
+                "provider_specific_fields": {
+                    **(parsed.provider_specific_fields or {}),
+                    BEDROCK_INVOKE_TRACE_FIELD: trace,
+                }
+            }
+        )
 
 
 class AmazonDeepSeekR1StreamDecoder(AWSEventStreamDecoder):
@@ -920,11 +1112,12 @@ class AmazonOpenAICompatibleStreamDecoder(AWSEventStreamDecoder):
         self,
         model: str,
         sync_stream: bool,
+        chunk_handler: "OpenAIChatCompletionStreamingHandler | None" = None,
     ) -> None:
         super().__init__(model=model)
         from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 
-        self.openai_model_response_iterator = OpenAIChatCompletionStreamingHandler(
+        self.openai_model_response_iterator = chunk_handler or OpenAIChatCompletionStreamingHandler(
             streaming_response=None,
             sync_stream=sync_stream,
         )
@@ -1026,3 +1219,25 @@ class MockResponseIterator:  # for returning ai21 streaming responses
             raise StopAsyncIteration
         self.is_done = True
         return self._chunk_parser(self.model_response)
+
+
+class AmazonMistralStreamDecoder(AWSEventStreamDecoder):
+    def __init__(self, model: str, sync_stream: bool, json_mode: bool | None = False) -> None:
+        super().__init__(model=model, json_mode=json_mode)
+        from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
+
+        self._openai_chunks: Final = OpenAIChatCompletionStreamingHandler(
+            streaming_response=None, sync_stream=sync_stream
+        )
+
+    def _chunk_parser(
+        self,
+        chunk_data: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> GChunk | ModelResponseStream | dict[str, object]:  # mutable-ok: mirrors override contract
+        match _MISTRAL_INVOKE_EVENT.validate_python(chunk_data):
+            case _MistralInvokeChatEvent() as event:
+                return _mistral_invoke_chat_chunk(event)
+            case _OpenAIDeltaEvent():
+                return self._openai_chunks.chunk_parser(chunk=_with_invocation_metrics_usage(chunk_data))
+            case _:
+                return super()._chunk_parser(chunk_data)

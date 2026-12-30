@@ -28,6 +28,7 @@ from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module expor
     normalize_request_route,
 )
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
+from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.types.services import ServiceTypes
 
@@ -124,6 +125,15 @@ def _identity_log_suffix(resolved_identity: UserAPIKeyAuth | None) -> str:
     return f"\nKey Identity: {known}" if known else ""
 
 
+def _auth_failure_log_message(e: Exception) -> str:
+    if not isinstance(e, KeyNotFoundError):
+        return str(e)
+    return (
+        "Authentication Error, Invalid proxy server token passed. "
+        f"key={_escape_control_chars(e.hashed_token)}, not found in db. Create key via `/key/generate` call."
+    )
+
+
 class UserAPIKeyAuthExceptionHandler:
     @staticmethod
     async def handle_authentication_error(
@@ -134,6 +144,7 @@ class UserAPIKeyAuthExceptionHandler:
         parent_otel_span: Span | None,
         api_key: str,
         resolved_identity: UserAPIKeyAuth | None = None,
+        dispatched_call_type: str | None = None,
     ) -> UserAPIKeyAuth:
         """
         Handles Connection Errors when reading a Virtual Key from LiteLLM DB
@@ -197,7 +208,7 @@ class UserAPIKeyAuthExceptionHandler:
             logger.log(
                 logging.WARNING if is_quiet_log else logging.ERROR,
                 "litellm.proxy.proxy_server.user_api_key_auth(): Exception occured - %s\nRequester IP Address:%s%s",
-                e,
+                _auth_failure_log_message(e),
                 requester_ip,
                 _identity_log_suffix(resolved_identity),
                 exc_info=True if litellm.log_client_error_tracebacks or not is_expected_client_error(e) else None,
@@ -244,6 +255,7 @@ class UserAPIKeyAuthExceptionHandler:
                 user_api_key_dict=user_api_key_dict,
                 error_type=ProxyErrorTypes.auth_error,
                 route=route,
+                dispatched_call_type=dispatched_call_type,
             )
             # Use transformed exception if callback returned one, otherwise use original
             if transformed_exception is not None:

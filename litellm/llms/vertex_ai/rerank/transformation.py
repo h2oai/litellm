@@ -6,7 +6,7 @@ Why separate file? Make it easy to see how transformation works
 
 import math
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sized
 from typing import Final
 
 import httpx
@@ -14,9 +14,8 @@ import httpx
 import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.base_llm.rerank.transformation import BaseRerankConfig
-from litellm.llms.vertex_ai.common_utils import (
-    vertex_request_labels_from_litellm_params,
-)
+from litellm.llms.vertex_ai.common_utils import pop_vertex_request_labels
+from litellm.llms.vertex_ai.request_labels import without_caller_labels_header
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rerank import (
@@ -75,7 +74,7 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
 
     def validate_environment(
         self,
-        headers: dict,
+        headers: Mapping[str, str],
         model: str,
         api_key: str | None = None,
         optional_params: dict | None = None,
@@ -107,7 +106,7 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
             default_headers["Authorization"] = headers["Authorization"]
 
         # Merge other headers, overriding any default ones except Authorization
-        return {**default_headers, **headers}
+        return {**default_headers, **without_caller_labels_header(headers)}
 
     def transform_rerank_request(
         self,
@@ -151,11 +150,17 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
         # When return_documents is False, we want to ignore record details (return only IDs)
         request_data["ignoreRecordDetailsInResponse"] = not return_documents
 
-        user_labels: Final = vertex_request_labels_from_litellm_params(litellm_params)
+        user_labels: Final = pop_vertex_request_labels(None, litellm_params)
         if user_labels:
             request_data["userLabels"] = user_labels
 
         return request_data
+
+    @classmethod
+    def billed_units(cls, request_data: Mapping[str, object]) -> RerankBilledUnits:
+        records: Final = request_data.get("records", ())
+        record_count: Final = len(records) if isinstance(records, Sized) else 0
+        return RerankBilledUnits(search_units=math.ceil(record_count / cls.MAX_RECORDS_PER_SEARCH_UNIT))
 
     def transform_rerank_response(
         self,
@@ -212,9 +217,7 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
                 RerankResponseResult(index=result["index"], relevance_score=result["relevance_score"])
             )
 
-        input_record_count: Final = len(request_data.get("records", ()))
-        search_units: Final = math.ceil(input_record_count / self.MAX_RECORDS_PER_SEARCH_UNIT)
-        meta: Final = RerankResponseMeta(billed_units=RerankBilledUnits(search_units=search_units))
+        meta: Final = RerankResponseMeta(billed_units=self.billed_units(request_data))
 
         return RerankResponse(id=f"vertex_ai_rerank_{uuid.uuid4()}", results=rerank_results, meta=meta)
 

@@ -1,15 +1,28 @@
+use litellm_auth::VertexParams;
 use litellm_llms::base_llm::messages::context::{MessagesModelCapabilities, SupportedEffortTiers};
 use litellm_llms_types::{
     headers::{ProviderSpecificHeader, ProviderSpecificHeaders},
     providers::anthropic::{AnthropicBeta, BetaSet},
 };
+use litellm_router_types::LitellmParams;
 use rstest::rstest;
 
 use super::*;
 
 #[rstest]
 #[case::anthropic_key("anthropic", Some("sk-ant"), &[], ("x-api-key", "sk-ant"), &["authorization"])]
+#[case::minimax_key("minimax", Some("sk-test"), &[], ("x-api-key", "sk-test"), &["authorization"])]
+#[case::minimax_forwarded_key("minimax", Some("deployment"), &[("X-Api-Key", "caller")], ("x-api-key", "caller"), &["authorization"])]
+#[case::minimax_forwarded_bearer("minimax", None, &[("Authorization", "Bearer caller")], ("authorization", "Bearer caller"), &["x-api-key"])]
 #[case::azure_key("azure_ai", Some("sk-azure"), &[], ("x-api-key", "sk-azure"), &["authorization"])]
+#[case::deepseek_key("deepseek", Some("sk-deepseek"), &[], ("x-api-key", "sk-deepseek"), &["authorization"])]
+#[case::deepseek_forwards_caller_authorization(
+    "deepseek",
+    Some("sk-deepseek"),
+    &[("Authorization", "Bearer caller")],
+    ("authorization", "Bearer caller"),
+    &["x-api-key"]
+)]
 #[case::caller_x_api_key_wins(
     "azure_ai",
     Some("rust-fallback-key"),
@@ -58,6 +71,7 @@ async fn credentials_become_exactly_one_auth_header(
 
     run_message(MessagesCall {
         custom_llm_provider: Some(provider.into()),
+        litellm_params: Default::default(),
         api_key: api_key.map(Into::into),
         api_base: Some(upstream.uri()),
         extra_headers: headers(extra_headers.iter().copied()),
@@ -76,6 +90,8 @@ async fn credentials_become_exactly_one_auth_header(
 #[rstest]
 #[case::anthropic("anthropic")]
 #[case::azure_ai("azure_ai")]
+#[case::deepseek("deepseek")]
+#[case::minimax("minimax")]
 #[tokio::test]
 async fn a_call_without_credentials_fails_before_sending(
     call: MessagesCall,
@@ -85,6 +101,7 @@ async fn a_call_without_credentials_fails_before_sending(
 
     let error = run(MessagesCall {
         custom_llm_provider: Some(provider.into()),
+        litellm_params: Default::default(),
         api_base: Some(upstream.uri()),
         ..call
     })
@@ -110,7 +127,12 @@ async fn a_call_without_credentials_fails_before_sending(
     "/v1/messages",
     "/v1/messages"
 )]
+#[case::minimax(MODEL, Some("minimax"), "", "/v1/messages")]
+#[case::minimax_prefix("minimax/claude-sonnet-4-5", None, "/v1/messages", "/v1/messages")]
+#[case::minimax_endpoint_slash(MODEL, Some("minimax"), "/v1/messages/", "/v1/messages")]
 #[case::azure_ai(MODEL, Some("azure_ai"), "", "/anthropic/v1/messages")]
+#[case::deepseek(MODEL, Some("deepseek"), "", "/anthropic/v1/messages")]
+#[case::deepseek_openai_compatible_base(MODEL, Some("deepseek"), "/beta", "/anthropic/v1/messages")]
 #[case::provider_from_model_prefix("anthropic/claude-sonnet-4-5", None, "", "/v1/messages")]
 #[tokio::test]
 async fn each_provider_posts_to_its_messages_endpoint(
@@ -124,6 +146,7 @@ async fn each_provider_posts_to_its_messages_endpoint(
 
     run_message(MessagesCall {
         custom_llm_provider: provider.map(Into::into),
+        litellm_params: Default::default(),
         api_key: Some("sk".into()),
         api_base: Some(format!("{}{base_suffix}", upstream.uri())),
         ..with_model(call, model)
@@ -154,6 +177,7 @@ async fn unsupported_providers_are_rejected_before_sending(
 ) {
     let error = run(MessagesCall {
         custom_llm_provider: provider.map(Into::into),
+        litellm_params: Default::default(),
         api_key: Some("sk".into()),
         api_base: Some(UNREACHABLE_BASE.into()),
         ..with_model(call, model)
@@ -206,6 +230,7 @@ async fn cache_scope_removal_is_selected_by_the_provider(
 
     run_message(MessagesCall {
         custom_llm_provider: Some(provider.into()),
+        litellm_params: Default::default(),
         api_key: Some("sk-azure".into()),
         api_base: Some(upstream.uri()),
         body: body(json!({
@@ -254,6 +279,171 @@ async fn additional_drop_params_remove_fields_before_sending(call: MessagesCall)
     assert_eq!(sent["top_k"], 3);
 }
 
+fn with_clear_thinking_edits(thinking: Value, effort: Value) -> Value {
+    Value::Object(
+        object(json!({
+            "thinking": thinking,
+            "context_management": {"edits": [{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]},
+        }))
+        .into_iter()
+        .chain(object(effort))
+        .collect(),
+    )
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), json!([{"type": "clear_tool_uses_20250919"}]))]
+#[case::model_still_thinks_by_default(json!({}), json!([{"type": "clear_thinking_20251015"}, {"type": "clear_tool_uses_20250919"}]))]
+#[tokio::test]
+async fn a_deployment_dropping_thinking_keeps_the_clear_thinking_edit_only_while_the_model_still_thinks(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] sent_edits: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            capabilities: MessagesModelCapabilities {
+                supports_reasoning: true,
+                supports_adaptive_thinking: true,
+                thinking_on_by_default: true,
+                ..MessagesModelCapabilities::default()
+            },
+            settings: MessagesSettings {
+                additional_drop_params: vec!["thinking".into()],
+                ..MessagesSettings::default()
+            },
+        },
+        ..with_fields(
+            call,
+            with_clear_thinking_edits(json!({"type": "adaptive"}), effort),
+        )
+    })
+    .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        sent_edits
+    );
+}
+
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl litellm_tracing::Sink for Warnings {
+    fn enabled(&self, metadata: &litellm_tracing::Metadata<'_>) -> bool {
+        *metadata.level() == litellm_tracing::Level::WARN
+    }
+
+    fn emit(&self, record: &litellm_tracing::Record) {
+        self.0.lock().unwrap().push(record.message.clone());
+    }
+}
+
+#[rstest]
+#[case::effort_none_turns_thinking_off(json!({"reasoning_effort": "none"}), vec![], false)]
+#[case::litellm_drops_thinking(json!({}), vec!["thinking".into()], true)]
+#[tokio::test]
+async fn the_clear_thinking_removal_warning_suggests_thinking_on_by_default_only_without_an_effort(
+    call: MessagesCall,
+    #[case] effort: Value,
+    #[case] additional_drop_params: Vec<String>,
+    #[case] suggests_the_flag: bool,
+) {
+    let upstream = upstream([message_response()]).await;
+    let warnings = Warnings::default();
+
+    litellm_tracing::Logger::new(warnings.clone())
+        .instrument(run_message(MessagesCall {
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            shaping: MessagesShaping {
+                capabilities: MessagesModelCapabilities {
+                    supports_reasoning: true,
+                    ..MessagesModelCapabilities::default()
+                },
+                settings: MessagesSettings {
+                    additional_drop_params,
+                    ..MessagesSettings::default()
+                },
+            },
+            ..with_fields(
+                call,
+                with_clear_thinking_edits(
+                    json!({"type": "enabled", "budget_tokens": 1024}),
+                    effort,
+                ),
+            )
+        }))
+        .await;
+
+    assert_eq!(
+        only_request(&upstream).await.json()["context_management"]["edits"],
+        json!([{"type": "clear_tool_uses_20250919"}])
+    );
+    let removals: Vec<String> = warnings
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|message| message.starts_with("litellm removed the clear_thinking"))
+        .cloned()
+        .collect();
+    assert_eq!(removals.len(), 1, "{removals:?}");
+    assert_eq!(
+        removals[0].contains("thinking_on_by_default"),
+        suggests_the_flag,
+        "{removals:?}"
+    );
+}
+
+#[rstest]
+#[case::claude_base_model(Some("anthropic/claude-sonnet-4-5"), json!([]))]
+#[case::open_base_model(Some("deepseek/deepseek-v4-pro"), json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]
+#[case::no_base_model(None, json!([{"type": "thinking", "thinking": "plan", "signature": ""}]))]
+#[tokio::test]
+async fn unsigned_thinking_is_dropped_for_an_alias_whose_base_model_names_claude(
+    call: MessagesCall,
+    #[case] base_model: Option<&str>,
+    #[case] sent_thinking: Value,
+) {
+    let upstream = upstream([message_response()]).await;
+    let history = json!([
+        {"role": "user", "content": "plan it"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "plan", "signature": ""}]},
+        {"role": "user", "content": "go on"}
+    ]);
+
+    run_message(MessagesCall {
+        api_key: Some("sk".into()),
+        api_base: Some(upstream.uri()),
+        shaping: MessagesShaping {
+            settings: MessagesSettings {
+                base_model: base_model.map(str::to_owned),
+                ..MessagesSettings::default()
+            },
+            ..MessagesShaping::default()
+        },
+        ..with_fields(call, json!({"model": "prod-sonnet", "messages": history}))
+    })
+    .await;
+
+    let sent = only_request(&upstream).await.json();
+    let thinking: Vec<Value> = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "thinking")
+        .cloned()
+        .collect();
+    assert_eq!(Value::from(thinking), sent_thinking);
+}
+
 fn sent_betas(request: &wiremock::Request) -> BetaSet {
     let [header] = <[&str; 1]>::try_from(request.header_values("anthropic-beta"))
         .unwrap_or_else(|values| panic!("expected one anthropic-beta header, got {values:?}"));
@@ -283,6 +473,7 @@ fn sent_betas(request: &wiremock::Request) -> BetaSet {
 #[tokio::test]
 async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
     call: MessagesCall,
+    #[values("anthropic", "minimax")] provider: &str,
     #[case] fields: Value,
     #[case] features: &[AnthropicBeta],
 ) {
@@ -294,6 +485,7 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
 
     run_message(with_fields(
         MessagesCall {
+            custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
@@ -314,6 +506,77 @@ async fn feature_betas_join_the_callers_betas_in_one_sorted_header(
         .chain([AnthropicBeta::Other("caller-beta-2025-01-01".to_string())])
         .collect();
     assert_eq!(sent, expected);
+}
+
+#[rstest]
+#[case::anthropic("anthropic", &[AnthropicBeta::DangerousToolUse20260903])]
+#[case::deepseek("deepseek", &[])]
+#[case::minimax("minimax", &[])]
+#[tokio::test]
+async fn safeguards_add_the_dangerous_tool_use_beta_only_where_the_beta_map_has_a_column(
+    call: MessagesCall,
+    #[case] provider: &str,
+    #[case] derived: &[AnthropicBeta],
+) {
+    let upstream = upstream([message_response()]).await;
+    let safeguards = json!([{"type": "dangerous_tool_use", "classifier_context": {"v": 1}}]);
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
+            ..call
+        },
+        json!({"safeguards": safeguards}),
+    ))
+    .await;
+
+    let request = only_request(&upstream).await;
+    let expected: BetaSet = derived
+        .iter()
+        .cloned()
+        .chain([AnthropicBeta::Other("caller-beta-2025-01-01".to_string())])
+        .collect();
+    assert_eq!(sent_betas(&request), expected);
+    assert_eq!(
+        request.body_json::<Value>().unwrap()["safeguards"],
+        safeguards
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn null_safeguards_are_dropped_instead_of_sent_without_their_beta(
+    call: MessagesCall,
+    #[values("anthropic", "azure_ai", "bedrock_mantle", "deepseek", "minimax")] provider: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("Anthropic-Beta", "caller-beta-2025-01-01")]),
+            ..call
+        },
+        json!({"safeguards": null}),
+    ))
+    .await;
+
+    let request = only_request(&upstream).await;
+    assert_eq!(
+        sent_betas(&request),
+        BetaSet::from_iter([AnthropicBeta::Other("caller-beta-2025-01-01".to_string())])
+    );
+    assert!(
+        !request
+            .body_json::<Map<String, Value>>()
+            .unwrap()
+            .contains_key("safeguards")
+    );
 }
 
 #[rstest]
@@ -343,12 +606,15 @@ async fn an_oauth_key_sends_the_browser_access_header_and_the_oauth_beta(call: M
 #[rstest]
 #[case::anthropic("anthropic")]
 #[case::azure_ai("azure_ai")]
+#[case::deepseek("deepseek")]
+#[case::minimax("minimax")]
 #[tokio::test]
 async fn caller_protocol_headers_win_over_the_defaults(call: MessagesCall, #[case] provider: &str) {
     let upstream = upstream([message_response()]).await;
 
     run_message(MessagesCall {
         custom_llm_provider: Some(provider.into()),
+        litellm_params: Default::default(),
         api_key: Some("sk".into()),
         api_base: Some(upstream.uri()),
         extra_headers: headers([
@@ -400,6 +666,7 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
                 },
                 body: call.body.clone(),
                 custom_llm_provider: call.custom_llm_provider.clone(),
+                litellm_params: Default::default(),
                 extra_headers: None,
                 provider_specific_header: None,
                 timeout: call.timeout,
@@ -431,6 +698,7 @@ async fn unsupported_params_are_dropped_under_drop_params_and_rejected_without_i
 #[tokio::test]
 async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
     call: MessagesCall,
+    #[values("anthropic", "minimax")] provider: &str,
     #[case] thinking: Value,
     #[case] expected: Value,
 ) {
@@ -438,6 +706,7 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
 
     run_message(with_fields(
         MessagesCall {
+            custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             shaping: MessagesShaping {
@@ -496,6 +765,7 @@ async fn reasoning_auto_summary_marks_active_thinking_on_the_wire(
 #[tokio::test]
 async fn reasoning_is_translated_by_the_model_capabilities(
     call: MessagesCall,
+    #[values("anthropic", "minimax")] provider: &str,
     #[case] capabilities: MessagesModelCapabilities,
     #[case] fields: Value,
     #[case] expected: Value,
@@ -504,6 +774,7 @@ async fn reasoning_is_translated_by_the_model_capabilities(
 
     run_message(with_fields(
         MessagesCall {
+            custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             shaping: MessagesShaping {
@@ -568,8 +839,39 @@ async fn replayed_history_is_cleaned_before_sending(
 }
 
 #[rstest]
+#[case::deepseek("deepseek")]
+#[case::minimax("minimax")]
+#[case::tencent("tencent")]
+#[tokio::test]
+async fn unsigned_thinking_is_replayed_to_an_anthropic_compatible_provider(
+    call: MessagesCall,
+    #[case] provider: &str,
+) {
+    let upstream = upstream([message_response()]).await;
+    let history = json!([{"role": "assistant", "content": [
+        {"type": "thinking", "thinking": "Read it first.", "signature": ""},
+        {"type": "text", "text": "kept"}
+    ]}]);
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some(provider.into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            ..call
+        },
+        json!({"messages": history.clone()}),
+    ))
+    .await;
+
+    assert_eq!(only_request(&upstream).await.json()["messages"], history);
+}
+
+#[rstest]
 #[case::anthropic("anthropic")]
 #[case::azure("azure_ai")]
+#[case::deepseek("deepseek")]
+#[case::minimax("minimax")]
 #[tokio::test]
 async fn metadata_is_reduced_to_the_user_id(call: MessagesCall, #[case] provider: &str) {
     let upstream = upstream([message_response()]).await;
@@ -577,6 +879,7 @@ async fn metadata_is_reduced_to_the_user_id(call: MessagesCall, #[case] provider
     run_message(with_fields(
         MessagesCall {
             custom_llm_provider: Some(provider.into()),
+            litellm_params: Default::default(),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             ..call
@@ -592,14 +895,146 @@ async fn metadata_is_reduced_to_the_user_id(call: MessagesCall, #[case] provider
 }
 
 #[rstest]
+#[tokio::test]
+async fn deepseek_sends_neither_billing_blocks_nor_the_custom_tool_discriminator(
+    call: MessagesCall,
+) {
+    let upstream = upstream([message_response()]).await;
+
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some("deepseek".into()),
+            litellm_params: Default::default(),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            ..call
+        },
+        json!({
+            "system": [
+                {"type": "text", "text": "x-anthropic-billing-header: cc_version=1"},
+                {"type": "text", "text": "be terse"}
+            ],
+            "tools": [{"type": "custom", "name": "get_weather", "input_schema": {"type": "object"}}]
+        }),
+    ))
+    .await;
+
+    let body = only_request(&upstream).await.json();
+    assert_eq!(
+        body["system"],
+        json!([{"type": "text", "text": "be terse"}])
+    );
+    assert_eq!(
+        body["tools"],
+        json!([{"name": "get_weather", "input_schema": {"type": "object"}}])
+    );
+}
+
+#[rstest]
+#[case::not_streaming(false, ":rawPredict")]
+#[case::streaming(true, ":streamRawPredict?alt=sse")]
+#[tokio::test]
+async fn vertex_ai_addresses_the_model_in_the_url_and_not_in_the_body(
+    call: MessagesCall,
+    #[case] stream: bool,
+    #[case] suffix: &str,
+) {
+    let streamed = ResponseTemplate::new(200).set_body_raw(
+        "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        "text/event-stream",
+    );
+    let upstream = upstream([if stream { streamed } else { message_response() }]).await;
+
+    run(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some("vertex_ai".into()),
+            litellm_params: LitellmParams {
+                vertex: VertexParams {
+                    vertex_project: Some("proj".into()),
+                    vertex_location: Some("us-east5".into()),
+                    ..VertexParams::default()
+                },
+                ..LitellmParams::default()
+            },
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("Authorization", "Bearer caller-token")]),
+            ..with_model(call, "claude-sonnet-4-5@20250929")
+        },
+        json!({"stream": stream}),
+    ))
+    .await
+    .expect("messages call succeeds");
+
+    let request = only_request(&upstream).await;
+    assert_eq!(
+        request.url.path().to_string() + request.url.query().map_or("", |_| "?alt=sse"),
+        format!(
+            "/v1/projects/proj/locations/us-east5/publishers/anthropic/models/claude-sonnet-4-5@20250929{suffix}"
+        )
+    );
+    assert_eq!(request.header("authorization"), Some("Bearer caller-token"));
+    assert_eq!(request.header("anthropic-version"), None);
+    let body = request.json();
+    assert_eq!(body.get("model"), None);
+    assert_eq!(body["anthropic_version"], json!("vertex-2023-10-16"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn vertex_ai_drops_another_models_unsigned_thinking_before_claude(call: MessagesCall) {
+    let upstream = upstream([message_response()]).await;
+
+    run(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some("vertex_ai".into()),
+            litellm_params: LitellmParams {
+                vertex: VertexParams {
+                    vertex_project: Some("proj".into()),
+                    vertex_location: Some("us-east5".into()),
+                    ..VertexParams::default()
+                },
+                ..LitellmParams::default()
+            },
+            api_base: Some(upstream.uri()),
+            extra_headers: headers([("Authorization", "Bearer caller-token")]),
+            ..with_model(call, "claude-sonnet-4-5@20250929")
+        },
+        json!({"messages": [
+            {"role": "user", "content": "Pick a number."},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "Gemini's plan", "signature": ""},
+                {"type": "thinking", "thinking": "Claude's plan", "signature": "sig-1"},
+                {"type": "text", "text": "Seven."}
+            ]},
+            {"role": "user", "content": "Double it."}
+        ]}),
+    ))
+    .await
+    .expect("messages call succeeds");
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"][1]["content"],
+        json!([
+            {"type": "thinking", "thinking": "Claude's plan", "signature": "sig-1"},
+            {"type": "text", "text": "Seven."}
+        ])
+    );
+}
+
+#[rstest]
 #[case::numeric_user_id(json!({"metadata": {"user_id": 7}}))]
 #[case::missing_max_tokens(json!({"max_tokens": null}))]
 #[tokio::test]
-async fn an_invalid_request_fails_before_sending(call: MessagesCall, #[case] fields: Value) {
+async fn an_invalid_request_fails_before_sending(
+    call: MessagesCall,
+    #[values("anthropic", "minimax")] provider: &str,
+    #[case] fields: Value,
+) {
     let upstream = upstream([message_response()]).await;
 
     let error = run(with_fields(
         MessagesCall {
+            custom_llm_provider: Some(provider.into()),
             api_key: Some("sk".into()),
             api_base: Some(upstream.uri()),
             ..call
@@ -611,6 +1046,45 @@ async fn an_invalid_request_fails_before_sending(call: MessagesCall, #[case] fie
 
     assert!(error.is_request(), "{error:?}");
     assert!(received(&upstream).await.is_empty());
+}
+
+#[rstest]
+#[case::billing_string(json!("x-anthropic-billing-header: private"), None)]
+#[case::billing_blocks(json!([{ "type": "text", "text": "x-anthropic-billing-header: private" }]), None)]
+#[case::mixed_blocks(
+    json!([{ "type": "text", "text": "x-anthropic-billing-header: private" }, { "type": "text", "text": "keep" }]),
+    Some(json!([{ "type": "text", "text": "keep" }]))
+)]
+#[case::ordinary_system(json!("keep"), Some(json!("keep")))]
+#[tokio::test]
+async fn minimax_strips_only_billing_system_blocks(
+    call: MessagesCall,
+    #[case] system: Value,
+    #[case] expected: Option<Value>,
+) {
+    let upstream = upstream([message_response()]).await;
+    let fields = json!({
+        "system": system,
+        "tools": [{"name": "echo", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": [{
+            "type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "1h"}
+        }]}]
+    });
+    run_message(with_fields(
+        MessagesCall {
+            custom_llm_provider: Some("minimax".into()),
+            api_key: Some("sk".into()),
+            api_base: Some(upstream.uri()),
+            ..call
+        },
+        fields.clone(),
+    ))
+    .await;
+
+    let sent = only_request(&upstream).await.json();
+    assert_eq!(sent.get("system"), expected.as_ref());
+    assert_eq!(sent["tools"], fields["tools"]);
+    assert_eq!(sent["messages"], fields["messages"]);
 }
 
 #[rstest]
@@ -638,6 +1112,7 @@ async fn system_message_folding_is_selected_by_the_provider(
     run_message(with_fields(
         MessagesCall {
             custom_llm_provider: Some(provider.into()),
+            litellm_params: Default::default(),
             api_key: Some("sk-azure".into()),
             api_base: Some(upstream.uri()),
             shaping: MessagesShaping {
@@ -702,6 +1177,7 @@ async fn provider_validation_runs_before_caller_parameter_removal(
     let result = run(with_fields(
         MessagesCall {
             custom_llm_provider: Some(provider.into()),
+            litellm_params: Default::default(),
             api_key: Some("sk-test".into()),
             api_base: Some(upstream.uri()),
             shaping: MessagesShaping {
@@ -724,4 +1200,161 @@ async fn provider_validation_runs_before_caller_parameter_removal(
         "{error}"
     );
     assert!(received(&upstream).await.is_empty());
+}
+
+#[rstest]
+#[tokio::test]
+async fn edenai_preserves_native_thinking_and_strips_billing_and_cache_extensions(
+    call: MessagesCall,
+) {
+    let upstream = upstream([message_response()]).await;
+    let thinking = json!({"type": "enabled", "budget_tokens": 512, "native_field": true});
+    run_message(MessagesCall {
+        custom_llm_provider: Some("edenai".into()),
+        api_base: Some(format!("{}/v3", upstream.uri())),
+        api_key: Some("eden-key".into()),
+        extra_headers: headers([("Anthropic-Beta", "unregistered-native-beta")]),
+        ..with_fields(call, json!({
+            "thinking": thinking, "temperature": 0.25,
+            "system": [{"type": "text", "text": "x-anthropic-billing-header: hidden"},
+                       {"type": "text", "text": "keep", "cache_control": {"type": "ephemeral", "ttl": "1h", "scope": "global"}}],
+        }))
+    }).await;
+    let sent = only_request(&upstream).await;
+    assert_eq!(sent.url.path(), "/v3/v1/messages");
+    assert_eq!(sent.header("authorization"), Some("Bearer eden-key"));
+    assert_eq!(
+        sent.header("anthropic-beta"),
+        Some("unregistered-native-beta")
+    );
+    assert_eq!(
+        sent.json(),
+        json!({
+            "model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}],
+            "thinking": thinking, "temperature": 0.25,
+            "system": [{"type": "text", "text": "keep", "cache_control": {"type": "ephemeral"}}],
+        })
+    );
+}
+
+const TOOL_USE_ID_PATTERN: &str =
+    "messages.1.content.0.tool_use.id: String should match pattern '^[a-zA-Z0-9_-]+$'";
+
+fn tool_round(id: &str) -> Value {
+    json!([
+        {"role": "user", "content": "run ls"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}
+    ])
+}
+
+fn pattern_rejection(message: &str) -> ResponseTemplate {
+    status_response(
+        400,
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+    )
+}
+
+fn gateway_replay(call: MessagesCall, api_base: String, id: &str, stream: bool) -> MessagesCall {
+    MessagesCall {
+        api_key: Some("sk-ant".into()),
+        api_base: Some(api_base),
+        ..with_fields(
+            call,
+            json!({"model": "sonnet-prod", "stream": stream, "messages": tool_round(id)}),
+        )
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_rejected_tool_use_id_is_sent_once_more_renamed(
+    call: MessagesCall,
+    #[values(false, true)] stream: bool,
+) {
+    let success = if stream {
+        ResponseTemplate::new(200).set_body_raw(
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            "text/event-stream",
+        )
+    } else {
+        message_response()
+    };
+    let upstream = upstream([pattern_rejection(TOOL_USE_ID_PATTERN), success]).await;
+
+    run(gateway_replay(
+        call,
+        upstream.uri(),
+        "functions.Bash:0",
+        stream,
+    ))
+    .await
+    .expect("the renamed resend succeeds");
+
+    let [first, second] = <[_; 2]>::try_from(received(&upstream).await).unwrap();
+    assert_eq!(first.json()["messages"], tool_round("functions.Bash:0"));
+    let mut expected = first.json();
+    expected["messages"] = tool_round("functions_Bash_0");
+    assert_eq!(second.json(), expected);
+    assert_eq!(second.header("x-api-key"), Some("sk-ant"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_renamed_resend_that_is_rejected_again_reaches_the_caller(call: MessagesCall) {
+    let upstream = upstream([
+        pattern_rejection(TOOL_USE_ID_PATTERN),
+        pattern_rejection(TOOL_USE_ID_PATTERN),
+        message_response(),
+    ])
+    .await;
+
+    let error = run(gateway_replay(
+        call,
+        upstream.uri(),
+        "functions.Bash:0",
+        false,
+    ))
+    .await
+    .expect_err("the second rejection is raised");
+
+    assert_eq!(received(&upstream).await.len(), 2);
+    assert!(
+        matches!(
+            error,
+            Error::Transport(litellm_http::transport::Error::Http { status: 400, .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[rstest]
+#[case::ids_already_match("toolu_01", TOOL_USE_ID_PATTERN)]
+#[case::other_field(
+    "functions.Bash:0",
+    "tools.0.name: String should match pattern '^[a-zA-Z0-9_-]{1,128}$'"
+)]
+#[tokio::test]
+async fn a_pattern_rejection_that_renaming_cannot_fix_reaches_the_caller(
+    call: MessagesCall,
+    #[case] id: &str,
+    #[case] message: &str,
+) {
+    let upstream = upstream([pattern_rejection(message), message_response()]).await;
+
+    let error = run(gateway_replay(call, upstream.uri(), id, false))
+        .await
+        .expect_err("the rejection is raised");
+
+    assert_eq!(
+        only_request(&upstream).await.json()["messages"],
+        tool_round(id)
+    );
+    assert!(
+        matches!(
+            error,
+            Error::Transport(litellm_http::transport::Error::Http { status: 400, .. })
+        ),
+        "{error:?}"
+    );
 }

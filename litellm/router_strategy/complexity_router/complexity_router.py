@@ -1139,9 +1139,11 @@ def _with_classifier_forecast(
         forecasted_decision: Final[StandardLoggingRoutingDecision] = {
             **decision,
             "classifier_probabilities": outcome.jev_verdict.probabilities,
-            "classifier_confidence": outcome.jev_verdict.confidence,
         }
-        return forecasted_decision
+        confidence: Final = outcome.jev_verdict.confidence
+        return (
+            forecasted_decision if confidence is None else {**forecasted_decision, "classifier_confidence": confidence}
+        )
     if outcome.llm_v2_forecast is not None:
         return _with_llm_v2_forecast(decision, outcome.llm_v2_forecast)
     forecast: Final = outcome.capability_forecast
@@ -1952,9 +1954,9 @@ class ComplexityRouter(CustomLogger):
         self,
         prompt: str,
         system_prompt: str | None = None,
-        request_kwargs: dict[str, Any] | None = None,
+        request_kwargs: dict[str, object] | None = None,
         messages: Sequence[Mapping[str, object]] | None = None,
-        raw_messages: list[dict[str, Any]] | None = None,  # mutable-ok: same shape _run_routing_plugins receives
+        raw_messages: list[dict[str, object]] | None = None,  # mutable-ok: same shape _run_routing_plugins receives
     ) -> ClassificationOutcome:
         """
         Classify a prompt by complexity, using the LLM classifier when configured.
@@ -2346,7 +2348,7 @@ class ComplexityRouter(CustomLogger):
                 score=None,
                 signals=(
                     f"{config.provider}-classifier:{tier_name}",
-                    f"{config.provider}-confidence={answer.confidence:.6f}",
+                    *(() if answer.confidence is None else (f"{config.provider}-confidence={answer.confidence:.6f}",)),
                     *(
                         f"tier-probability:{label}={probability:.6f}"
                         for label, probability in answer.probabilities.items()
@@ -4331,7 +4333,7 @@ class ComplexityRouter(CustomLogger):
         self,
         model: str,
         request_kwargs: dict,
-        messages: list[dict[str, Any]] | None = None,
+        messages: list[dict[str, object]] | None = None,
         input: str | list | None = None,
         specific_deployment: bool | None = False,
     ) -> PreRoutingHookResponse | None:

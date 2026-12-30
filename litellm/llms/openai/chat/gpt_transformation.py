@@ -2,18 +2,21 @@
 Support for gpt model family
 """
 
+import asyncio
 import json
 import os
-from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, cast, overload
 from urllib.parse import urlparse
 
 import httpx
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.constants import OPENAI_SYSTEM_MESSAGES_FIRST_PROVIDERS
-from litellm.litellm_core_utils.core_helpers import map_finish_reason
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, map_finish_reason
 from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import (
     extract_reasoning_content,
     handle_invalid_parallel_tool_calls,
@@ -27,10 +30,17 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     hoist_images_from_tool_messages,
     system_messages_first,
     tool_with_sanitized_parameters,
+    without_prompt_cache_breakpoints,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
+    async_fetch_urls_to_base64,
     convert_url_to_base64,
+    file_id_urls_before_an_unreadable_part,
+    has_file_id_urls,
+)
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    with_only_content_part_prompt_cache_breakpoints,
 )
 from litellm.llms.base_llm.base_model_iterator import BaseModelResponseIterator
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
@@ -57,7 +67,7 @@ from litellm.types.utils import (
 )
 from litellm.utils import convert_to_model_response_object
 
-from ..common_utils import OpenAIError
+from ..common_utils import OpenAIError, RelayOnlyBodyOpenAIError
 from ..workload_identity import get_workload_identity_bearer_token, resolve_openai_workload_identity_config
 
 if TYPE_CHECKING:
@@ -73,10 +83,37 @@ else:
 
 _NO_TOOLS_UPDATE: Final[Mapping[str, object]] = MappingProxyType({})
 
+_ROLES_WHOSE_FILES_ARE_DOWNLOADED: Final = ("user",)
+_PDF_URL_STARTS: Final = ("https://", "http://", "www.")
+_NOTHING_PREFETCHED: Final[Mapping[str, "str | litellm.ImageFetchError"]] = MappingProxyType({})
+_prefetched_pdf_urls: Final[ContextVar[Mapping[str, "str | litellm.ImageFetchError"]]] = ContextVar(
+    "prefetched_pdf_urls"
+)
+
+
+def _pdf_data_url(url: str) -> str:
+    prefetched: Final = _prefetched_pdf_urls.get(_NOTHING_PREFETCHED).get(url)
+    if isinstance(prefetched, litellm.ImageFetchError):
+        raise prefetched
+    return prefetched if prefetched is not None else convert_url_to_base64(url)
+
+
+_OBJECT_MAPPING: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+_CHOICE_MAPPINGS: Final = TypeAdapter(tuple[Mapping[str, object], ...])
+_DECODED_JSON: Final = TypeAdapter(object)
+
 
 def _litellm_params_str(litellm_params: Mapping[str, object] | None, key: str) -> str | None:
     value: Final = litellm_params.get(key) if litellm_params is not None else None
     return value if isinstance(value, str) else None
+
+
+def _prompt_cache_options(optional_params: Mapping[str, object]) -> object | None:
+    try:
+        extra_body: Final = _OBJECT_MAPPING.validate_python(optional_params.get("extra_body"))
+    except ValidationError:
+        return None
+    return extra_body.get("prompt_cache_options")
 
 
 class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
@@ -105,9 +142,6 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     - `top_p` (number or null): An alternative to sampling with temperature, used for nucleus sampling.
     """
-
-    # Add a class variable to track if this is the base class
-    _is_base_class = True
 
     frequency_penalty: int | None = None
     function_call: str | dict | None = None
@@ -139,8 +173,6 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         for key, value in locals_.items():
             if key != "self" and value is not None:
                 setattr(self.__class__, key, value)
-
-        self.__class__._is_base_class = False
 
     @classmethod
     def get_config(cls):
@@ -237,9 +269,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         )
 
     def contains_pdf_url(self, content_item: ChatCompletionFileObjectFile) -> bool:
-        potential_pdf_url_starts: Final = ["https://", "http://", "www."]
         file_id: Final = content_item.get("file_id")
-        if file_id and any(file_id.startswith(start) for start in potential_pdf_url_starts):
+        if file_id and any(file_id.startswith(start) for start in _PDF_URL_STARTS):
             return True
         return False
 
@@ -247,7 +278,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         content_copy: Final = content_item.copy()
         file_id: Final = content_copy.get("file_id")
         if file_id is not None:
-            base64_data: Final = convert_url_to_base64(file_id)
+            base64_data: Final = _pdf_data_url(file_id)
             content_copy["file_data"] = base64_data
             content_copy["filename"] = "my_file.pdf"
             content_copy.pop("file_id")
@@ -452,6 +483,59 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             custom_llm_provider, api_base
         )
 
+    def _keeps_content_part_prompt_cache_breakpoints(self, model: str, litellm_params: Mapping[str, object]) -> bool:
+        """Whether a target that does not read OpenAI's full breakpoint dialect still takes a content part's
+        ``prompt_cache_breakpoint`` under drop_params."""
+        return False
+
+    def _messages_and_tools_in_cache_mark_dialect(
+        self,
+        model: str,
+        messages: Sequence[AllMessageValues],
+        tools: Sequence["ChatCompletionToolParam"] | None,
+        prompt_cache_options: object,
+        litellm_params: Mapping[str, object],
+    ) -> tuple[Sequence[AllMessageValues], Sequence["ChatCompletionToolParam"] | None]:
+        """
+        A deployment that reads OpenAI's ``prompt_cache_breakpoint`` (gpt-5.6+ on
+        api.openai.com, or one opted in through ``prompt_cache_options`` or the cost
+        map) gets each Anthropic ``cache_control`` mark rewritten in place. Any other
+        endpoint keeps or strips the marks as before, and under drop_params also loses
+        every ``prompt_cache_breakpoint`` it cannot read.
+        """
+        from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
+
+        custom_llm_provider: Final = _litellm_params_str(litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(litellm_params, "api_base")
+        reads_breakpoints: Final = AnthropicCacheControlHook.targets_openai_prompt_cache_breakpoint(
+            model, custom_llm_provider, api_base, prompt_cache_options
+        )
+        if not reads_breakpoints and self._should_preserve_cache_control_for_endpoint(custom_llm_provider, api_base):
+            return messages, tools
+        drops_breakpoints: Final = not reads_breakpoints and (
+            litellm.drop_params is True or litellm_params.get("drop_params") is True
+        )
+        keeps_content_part_breakpoints: Final = drops_breakpoints and self._keeps_content_part_prompt_cache_breakpoints(
+            model, litellm_params
+        )
+        renamed: Final = (
+            [AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message) for message in messages]
+            if reads_breakpoints
+            else [with_only_content_part_prompt_cache_breakpoints(message) for message in messages]
+            if keeps_content_part_breakpoints
+            else [without_prompt_cache_breakpoints(message) for message in messages]
+            if drops_breakpoints
+            else list(messages)
+        )
+        kept_tools: Final = (
+            None
+            if tools is None
+            else [without_prompt_cache_breakpoints(tool) for tool in tools]
+            if drops_breakpoints
+            else list(tools)
+        )
+        return self.remove_cache_control_flag_from_messages_and_tools(model=model, messages=renamed, tools=kept_tools)
+
     def _sanitized_tools_update_for_openai(
         self,
         optional_params: Mapping[str, object],
@@ -504,17 +588,17 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         Returns:
             dict: The transformed request. Sent as the body of the API call.
         """
-        messages = self._transform_messages(
-            messages=self._prompt_cache_ordered_messages(messages, litellm_params), model=model
+        transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
+            model=model,
+            messages=self._transform_messages(
+                messages=self._prompt_cache_ordered_messages(messages, litellm_params), model=model
+            ),
+            tools=optional_params.get("tools", []),
+            prompt_cache_options=_prompt_cache_options(optional_params),
+            litellm_params=litellm_params,
         )
-        if not self._should_preserve_cache_control_for_endpoint(
-            litellm_params.get("custom_llm_provider"), litellm_params.get("api_base")
-        ):
-            messages, tools = self.remove_cache_control_flag_from_messages_and_tools(
-                model=model, messages=messages, tools=optional_params.get("tools", [])
-            )
-            if tools is not None and len(tools) > 0:
-                optional_params["tools"] = tools
+        if tools is not None and len(tools) > 0:
+            optional_params["tools"] = tools
 
         optional_params.pop("max_retries", None)
         if not optional_params.get("tools") and not optional_params.get("functions"):
@@ -522,10 +606,16 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
         return {
             "model": model,
-            "messages": messages,
+            "messages": transformed_messages,
             **optional_params,
             **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
         }
+
+    def _flattens_content_lists(self) -> bool:
+        return False
+
+    def _with_provider_roles(self, messages: Sequence[AllMessageValues], model: str) -> Sequence[AllMessageValues]:
+        return messages
 
     async def async_transform_request(
         self,
@@ -535,34 +625,25 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         litellm_params: dict,
         headers: dict,
     ) -> dict:
-        transformed_messages = await self._transform_messages(
-            messages=self._prompt_cache_ordered_messages(messages, litellm_params), model=model, is_async=True
-        )
-        if not self._should_preserve_cache_control_for_endpoint(
-            litellm_params.get("custom_llm_provider"), litellm_params.get("api_base")
-        ):
-            (
-                transformed_messages,
-                tools,
-            ) = self.remove_cache_control_flag_from_messages_and_tools(
-                model=model,
-                messages=transformed_messages,
-                tools=optional_params.get("tools", []),
-            )
-            if tools is not None and len(tools) > 0:
-                optional_params["tools"] = tools
-        if self.__class__._is_base_class:
-            if not optional_params.get("tools") and not optional_params.get("functions"):
-                optional_params.pop("tool_choice", None)
-            return {
-                "model": model,
-                "messages": transformed_messages,
-                **optional_params,
-                **self._sanitized_tools_update_for_openai(optional_params, litellm_params),
-            }
-        else:
-            ## allow for any object specific behaviour to be handled
+        if not has_file_id_urls(messages, _PDF_URL_STARTS):
             return self.transform_request(model, messages, optional_params, litellm_params, headers)
+        sent_messages: Final = self._with_provider_roles(
+            self._prompt_cache_ordered_messages(messages, litellm_params), model
+        )
+        pdf_urls: Final = file_id_urls_before_an_unreadable_part(
+            (message for message in sent_messages if message.get("role") in _ROLES_WHOSE_FILES_ARE_DOWNLOADED),
+            _PDF_URL_STARTS,
+        )
+        prefetched: Final = (
+            _NOTHING_PREFETCHED if self._flattens_content_lists() else await async_fetch_urls_to_base64(pdf_urls)
+        )
+        reset_token: Final = _prefetched_pdf_urls.set(prefetched)
+        try:
+            return await asyncio.to_thread(
+                self.transform_request, model, messages, optional_params, litellm_params, headers
+            )
+        finally:
+            _prefetched_pdf_urls.reset(reset_token)
 
     def _passed_in_tools(self, optional_params: dict) -> bool:
         return optional_params.get("tools", None) is not None
@@ -579,7 +660,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             return None
         tool_call_names: Final = get_tool_call_names(optional_params.get("tools", []))
         try:
-            json_content: Final[object] = json.loads(content)
+            json_content: Final[object] = _DECODED_JSON.validate_python(json.loads(content))
             if (
                 isinstance(json_content, dict)
                 and json_content.get("type") == "function"
@@ -846,7 +927,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         streaming_response: Iterator[str] | AsyncIterator[str] | ModelResponse,
         sync_stream: bool,
         json_mode: bool | None = False,
-    ) -> Any:
+    ) -> object:
         return OpenAIChatCompletionStreamingHandler(
             streaming_response=streaming_response,
             sync_stream=sync_stream,
@@ -902,15 +983,23 @@ class OpenAIChatCompletionStreamingHandler(BaseModelResponseIterator):
             error_details: Final = self._extract_error_from_chunk(chunk)
             if error_details is not None:
                 error_message, error_status_code = error_details
-                raise OpenAIError(
+                raise RelayOnlyBodyOpenAIError(
                     status_code=error_status_code,
                     message=error_message,
+                    body=as_str_mapping(_OBJECT_MAPPING.validate_python(chunk).get("error")),
                 )
-            choices = chunk.get("choices", [])
-            choices = self._map_reasoning_to_reasoning_content(choices)
+            raw_choices: Final = chunk.get("choices") or []
+            if any(choice.get("finish_reason") == "abort" for choice in _CHOICE_MAPPINGS.validate_python(raw_choices)):
+                raise OpenAIError(
+                    status_code=500,
+                    message="Upstream generation aborted (finish_reason=abort)",
+                )
+            choices: Final = self._map_reasoning_to_reasoning_content(raw_choices)
+            fingerprint: Final = _OBJECT_MAPPING.validate_python(chunk).get("system_fingerprint")
 
             kwargs: Final[dict[str, Any]] = {
                 "id": chunk.get("id"),
+                "system_fingerprint": fingerprint,
                 "object": "chat.completion.chunk",
                 "created": chunk.get("created"),
                 "model": chunk.get("model"),

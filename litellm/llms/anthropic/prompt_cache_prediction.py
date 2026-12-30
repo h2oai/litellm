@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import reduce
@@ -14,6 +15,7 @@ import httpx
 from pydantic import ConfigDict, Field, JsonValue, StrictInt, TypeAdapter, ValidationError
 
 import litellm
+from litellm.caching.dual_cache import DualCache
 from litellm.litellm_core_utils.dot_notation_indexing import delete_nested_value
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
@@ -648,22 +650,21 @@ def prepare_native_baseline_body(request: Mapping[str, object], model: str) -> M
             custom_llm_provider="anthropic",
             tools=_MESSAGES.validate_python(owned.get("tools") or []),
         )
+        drop_paths: Final = TypeAdapter(tuple[str, ...]).validate_python(owned.get("additional_drop_params") or ())
+        drop_params: Final = owned.get("drop_params") is True
         options: Final = AnthropicMessagesRequestUtils.get_requested_anthropic_messages_optional_param(
             {**owned, "system": system},
             model=resolved_model,
             custom_llm_provider="anthropic",
-            drop_params=owned.get("drop_params") is True,
+            drop_params=drop_params,
+            additional_drop_params=drop_paths,
         )
-        filtered: Final = reduce(
-            delete_nested_value,
-            TypeAdapter(tuple[str, ...]).validate_python(owned.get("additional_drop_params") or ()),
-            dict(options),
-        )
+        filtered: Final = reduce(delete_nested_value, drop_paths, dict(options))
         body: Final = AnthropicMessagesConfig().transform_anthropic_messages_request(
             model=resolved_model,
             messages=strip_provider_specific_fields_from_anthropic_messages(messages),
             anthropic_messages_optional_request_params=filtered,
-            litellm_params=GenericLiteLLMParams(),
+            litellm_params=GenericLiteLLMParams(drop_params=drop_params),
             headers={},
         )
         return MappingProxyType(_JSON_OBJECT.validate_python(body))
@@ -771,3 +772,50 @@ def parse_observed_cache(
         cached_tokens=cache_tokens,
         cache_creation_tokens=usage.cache_creation_tokens,
     )
+
+
+_RETENTION_SECONDS: Final = 86_400
+
+
+class CacheObservation(LiteLLMBaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    fingerprint: str = Field(pattern=r"^[0-9a-f]{64}$")
+    cached_tokens: int = Field(gt=0)
+    observed_at: float = Field(ge=0, allow_inf_nan=False)
+    expires_at: float = Field(ge=0, allow_inf_nan=False)
+
+
+_CACHE_ENTRY: Final[TypeAdapter[CacheObservation | str | None]] = TypeAdapter(CacheObservation | str | None)
+
+
+def _cache_key(scope: str, fingerprint: str) -> str:
+    return f"prompt-cache-observation:{scope}:{fingerprint}"
+
+
+async def lookup(
+    cache: DualCache, scope: str, prefix: PromptPrefix, now: float | None = None
+) -> CacheObservation | None:
+    checked_at: Final = time.time() if now is None else now
+    exact: Final = await _read_exact(cache, scope, prefix.fingerprint)
+    if exact is not None and exact.expires_at > checked_at:
+        return exact
+    older: Final = await asyncio.gather(
+        *(_read_exact(cache, scope, fingerprint) for fingerprint in prefix.fingerprints[1:])
+    )
+    observations: Final = tuple(observation for observation in (exact, *older) if observation is not None)
+    return next(
+        (observation for observation in observations if observation.expires_at > checked_at),
+        next(iter(observations), None),
+    )
+
+
+async def _read_exact(cache: DualCache, scope: str, fingerprint: str) -> CacheObservation | None:
+    try:
+        value: Final = _CACHE_ENTRY.validate_python(await cache.async_get_cache(_cache_key(scope, fingerprint), ttl=1))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # validate the legacy cache's untyped result at the I/O boundary
+        if value is None:
+            return None
+        observation: Final = CacheObservation.model_validate_json(value) if isinstance(value, str) else value
+    except ValidationError:
+        return None
+    return observation if observation.fingerprint == fingerprint else None

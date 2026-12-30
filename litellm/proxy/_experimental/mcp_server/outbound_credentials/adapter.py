@@ -21,7 +21,11 @@ from pydantic import SecretStr
 from typing_extensions import assert_never
 
 from litellm.experimental_mcp_client.client import MCPClient, strip_auth_scheme, to_basic_credentials
-from litellm.proxy._experimental.mcp_server.exceptions import MCPServerURLCredentialsError
+from litellm.proxy._experimental.mcp_server.exceptions import (
+    TOKEN_EXCHANGE_SUBJECT_ERROR,
+    MCPOAuthEndpointRefused,
+    MCPServerURLCredentialsError,
+)
 from litellm.proxy._experimental.mcp_server.oauth_utils import resolve_upstream_resource
 from litellm.proxy._experimental.mcp_server.outbound_credentials.result import Error, Ok, Result
 from litellm.proxy._experimental.mcp_server.outbound_credentials.types import (
@@ -33,7 +37,11 @@ from litellm.proxy._experimental.mcp_server.outbound_credentials.types import (
     ClientSecretAuth,
     CredError,
     IdJagConfig,
+    IdJagResourceClient,
+    IdJagSubjectSource,
     NoneConfig,
+    OAuthEndpointRefusal,
+    OAuthEndpointTrust,
     PassthroughConfig,
     PrivateKeyJwtAuth,
     ServerSpec,
@@ -142,6 +150,19 @@ def _oauth2_spec(server: MCPServer, resource: str) -> ServerSpec | None:
     return None
 
 
+def _oauth_endpoint_trust(server: MCPServer, *configured_candidates: tuple[str, str | None]) -> OAuthEndpointTrust:
+    from_config: Final = getattr(server, "oauth_endpoints_from_config", False) is True
+    admin_trusted: Final = getattr(server, "admin_trusted_oauth_urls", None) or {}
+    configured: Final = tuple(
+        url
+        for field_name, url in configured_candidates
+        if url and (from_config or admin_trusted.get(field_name) == url)
+    )
+    return OAuthEndpointTrust(
+        configured_urls=configured,
+    )
+
+
 def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
     """Build a client_credentials (M2M) spec; the explicit ``oauth2_flow`` opt-in owns the server.
 
@@ -163,6 +184,7 @@ def _client_credentials_spec(server: MCPServer, resource: str) -> ServerSpec:
             audience=server.audience,
             upstream_resource=resolve_upstream_resource(server),
             token_endpoint_auth_method=server.token_endpoint_auth_method,
+            endpoint_trust=_oauth_endpoint_trust(server, ("token_url", server.configured_token_url)),
         ),
     )
 
@@ -181,11 +203,17 @@ def _token_exchange_spec(server: MCPServer, resource: str) -> ServerSpec:
             profile=profile,
             subject_token_type=server.subject_token_type or DEFAULT_SUBJECT_TOKEN_TYPE,
             token_exchange_endpoint=endpoint,
+            token_exchange_endpoint_field="token_exchange_endpoint" if server.token_exchange_endpoint else "token_url",
             audience=server.audience,
             client_id=server.client_id,
             client_secret=SecretStr(server.client_secret) if server.client_secret else None,
             token_endpoint_auth_method=server.token_endpoint_auth_method,
             scopes=tuple(server.scopes or ()),
+            endpoint_trust=_oauth_endpoint_trust(
+                server,
+                ("token_exchange_endpoint", server.token_exchange_endpoint),
+                ("token_url", server.configured_token_url),
+            ),
         ),
     )
 
@@ -234,6 +262,10 @@ def _id_jag_spec(server: MCPServer, resource: str) -> ServerSpec | None:
     client_auth: Final = _id_jag_client_auth(server)
     if not org_token_endpoint or not resource_token_endpoint or not client_id or client_auth is None:
         return None
+    resource_client: Final = _id_jag_resource_client(server, client_id, client_auth)
+    subject_source: Final = _id_jag_subject_source(server)
+    if resource_client is None or subject_source is None:
+        return None
     return ServerSpec(
         server_id=server.server_id,
         resource=resource,
@@ -243,12 +275,32 @@ def _id_jag_spec(server: MCPServer, resource: str) -> ServerSpec | None:
             resource_token_endpoint=resource_token_endpoint,
             client_id=client_id,
             client_auth=client_auth,
+            resource_client=resource_client,
             subject_token_type=_id_jag_subject_token_type(server),
+            subject_source=subject_source,
             audience=server.audience,
             resource=server.id_jag_resource,
             scopes=tuple(server.scopes or ()),
+            endpoint_trust=_oauth_endpoint_trust(
+                server,
+                ("token_exchange_endpoint", server.token_exchange_endpoint),
+                ("id_jag_resource_token_endpoint", server.id_jag_resource_token_endpoint),
+            ),
         ),
     )
+
+
+def _id_jag_resource_client(server: MCPServer, client_id: str, client_auth: ClientAuth) -> IdJagResourceClient | None:
+    match (server.id_jag_resource_client_id, server.id_jag_resource_client_secret):
+        case (None, None):
+            return IdJagResourceClient(client_id=client_id, client_auth=client_auth)
+        case (resource_client_id, resource_client_secret) if resource_client_id and resource_client_secret:
+            return IdJagResourceClient(
+                client_id=resource_client_id,
+                client_auth=ClientSecretAuth(client_secret=SecretStr(resource_client_secret)),
+            )
+        case _:
+            return None
 
 
 def _id_jag_client_auth(server: MCPServer) -> ClientAuth | None:
@@ -262,6 +314,18 @@ def _id_jag_client_auth(server: MCPServer) -> ClientAuth | None:
     if server.client_secret:
         return ClientSecretAuth(client_secret=SecretStr(server.client_secret))
     return None
+
+
+def _id_jag_subject_source(server: MCPServer) -> IdJagSubjectSource | None:
+    """``None`` for a value that names no source, so the half-configured server defers like a missing
+    endpoint does instead of silently presenting the wrong token."""
+    configured: Final = server.id_jag_subject_source
+    if not configured:
+        return IdJagSubjectSource.login_assertion
+    try:
+        return IdJagSubjectSource(configured)
+    except ValueError:
+        return None
 
 
 def _id_jag_subject_token_type(server: MCPServer) -> str:
@@ -288,6 +352,9 @@ def raise_public(error: CredError) -> NoReturn:
         case "url_credentials_not_allowed":
             raise MCPServerURLCredentialsError()
         case "upstream_unavailable":
+            failure: Final = error.upstream_unavailable
+            if isinstance(failure, OAuthEndpointRefusal):
+                raise MCPOAuthEndpointRefused(failure.field)
             raise HTTPException(status_code=503, detail=error.summary)
         case "unsupported_mode":
             raise HTTPException(status_code=500, detail=error.summary)
@@ -384,7 +451,7 @@ def raise_token_exchange_challenge(
     )
     raise HTTPException(
         status_code=401,
-        detail="Unauthorized",
+        detail="Unauthorized" if encoded_claims else TOKEN_EXCHANGE_SUBJECT_ERROR,
         headers={"WWW-Authenticate": www_authenticate},
     )
 

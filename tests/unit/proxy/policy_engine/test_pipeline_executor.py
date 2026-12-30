@@ -7,25 +7,33 @@ Uses mock guardrails to validate pipeline execution without external services.
 import copy
 import logging
 import pickle
+from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.custom_code.custom_code_guardrail import (
     CustomCodeGuardrail,
 )
-from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor, UndeliverableStreamRewrite
+from litellm.proxy.guardrails.guardrail_registry import InMemoryGuardrailHandler
+from litellm.proxy.policy_engine.pipeline_executor import (
+    PipelineExecutor,
+    UndeliverableStreamRewrite,
+    pipeline_step_is_detect_only,
+)
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.proxy.policy_engine.pipeline_types import (
     GuardrailPipeline,
     PipelineStep,
 )
-from litellm.types.utils import CallTypesLiteral
+from litellm.types.utils import CallTypesLiteral, GenericGuardrailAPIInputs
 
 try:
     from fastapi.exceptions import HTTPException
@@ -55,6 +63,25 @@ class AlwaysFailGuardrail(CustomGuardrail):
     async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
         self.calls += 1
         raise HTTPException(status_code=400, detail="Content policy violation")
+
+
+class UnappliableRewriteGuardrail(CustomGuardrail):
+    """Raises the error an endpoint translation raises for a rewrite it cannot apply."""
+
+    def __init__(self, guardrail_name: str):
+        super().__init__(
+            guardrail_name=guardrail_name,
+            event_hook="pre_call",
+            default_on=True,
+        )
+        self.calls = 0
+
+    def should_run_guardrail(self, data, event_type) -> bool:
+        return True
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        self.calls += 1
+        raise UnappliableRequestRewrite(self.guardrail_name)
 
 
 class HttpStatusGuardrail(CustomGuardrail):
@@ -791,6 +818,38 @@ async def test_on_error_next_fallback_on_api_outage_on_fail_blocks_content(monke
     assert result.step_results[1].outcome == "pass"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "on_fail, on_error",
+    [("block", "allow"), ("next", "block"), ("allow", "block"), ("allow", "allow"), ("next", "next"), ("next", None)],
+)
+async def test_unappliable_rewrite_blocks_whatever_on_fail_and_on_error_say(monkeypatch, on_fail, on_error):
+    """
+    A rewrite the endpoint cannot apply blocks the pipeline, so no on_fail or on_error action sends the original request on.
+    """
+    rewriter = UnappliableRewriteGuardrail("rewriter")
+    later = AlwaysPassGuardrail("later-step")
+    monkeypatch.setattr(litellm, "callbacks", [rewriter, later])
+
+    result = await PipelineExecutor.execute_steps(
+        steps=[
+            PipelineStep(guardrail="rewriter", on_pass="next", on_fail=on_fail, on_error=on_error),
+            PipelineStep(guardrail="later-step", on_pass="allow", on_fail="block"),
+        ],
+        mode="pre_call",
+        data={"messages": [{"role": "user", "content": "card 4111 1111 1111 1111"}]},
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="rewrite-policy",
+    )
+
+    assert rewriter.calls == 1
+    assert later.calls == 0
+    assert result.terminal_action == "block"
+    assert result.step_results[0].action_taken == "block"
+    assert isinstance(result.original_exception, UnappliableRequestRewrite)
+
+
 @pytest.mark.skipif(HTTPException is None, reason="fastapi not installed")
 @pytest.mark.asyncio
 async def test_on_fail_next_on_content_on_error_block_stops_api_fallback(monkeypatch):
@@ -1101,6 +1160,7 @@ async def test_pipeline_step_keeps_native_hook_when_opted_out(monkeypatch):
         data=data,
         user_api_key_dict=MagicMock(),
         call_type="completion",
+        metadata_key="metadata",
     )
 
     assert outcome == "pass"
@@ -1214,7 +1274,7 @@ def _assert_passed_with_discard_warning(result, caplog, reason):
     assert len(discard_warnings) == 1
     assert reason in discard_warnings[0]
     assert "text rewrites included" in discard_warnings[0]
-    assert "masker" not in ((result.modified_data or {}).get("metadata") or {}).get("applied_guardrails", [])
+    assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
 
 
 @pytest.mark.asyncio
@@ -1374,6 +1434,60 @@ async def test_streaming_step_records_the_guardrail_in_the_applied_guardrails_he
 
     result = await _run_streaming_step(_WritingTranslation(), [_chunk()])
 
+    assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
+
+
+class _SelfRecordingGuardrail(_TextReturningGuardrail):
+    records_own_guardrail_information = True
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_whose_guardrail_records_its_own_results_is_named(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_SelfRecordingGuardrail(["hello world"])])
+
+    result = await _run_streaming_step(_WritingTranslation(), [_chunk()])
+
+    assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
+
+
+class _LitellmMetadataOpeningGuardrail(CustomGuardrail):
+    """Opens ``litellm_metadata`` on the request while scanning, as the A2A translation does."""
+
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="masker", event_hook="post_call", default_on=True)
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        request_data["litellm_metadata"] = {"user_api_key_hash": "hashed"}
+        return inputs
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_is_named_in_the_metadata_the_request_started_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_LitellmMetadataOpeningGuardrail()])
+
+    result = await _run_streaming_step(_WritingTranslation(), [_chunk()])
+
+    assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
+    assert "applied_guardrails" not in result.modified_data["litellm_metadata"]
+
+
+@pytest.mark.asyncio
+async def test_streaming_step_that_flags_the_stream_is_named_when_the_pipeline_moves_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_BlockingStreamGuardrail()])
+
+    result = await _run_streaming_step(_WritingTranslation(), [_chunk()])
+
+    assert [(step.outcome, step.action_taken) for step in result.step_results] == [("fail", "next")]
     assert result.modified_data["metadata"]["applied_guardrails"] == ["masker"]
 
 
@@ -1794,3 +1908,149 @@ def test_undeliverable_stream_rewrite_keeps_its_reason_through_a_copy(clone):
     assert copied.reason == "the translation refused it"
     assert str(copied) == str(original)
     assert str(copied).endswith("cannot be written back to the stream: the translation refused it")
+
+
+@pytest.mark.parametrize(
+    ("on_pass", "on_fail", "on_error", "detect_only"),
+    (
+        pytest.param("allow", "next", None, True, id="allow-next"),
+        pytest.param("next", "allow", "next", True, id="next-allow-next"),
+        pytest.param("allow", "next", "allow", True, id="allow-next-allow"),
+        pytest.param("allow", "block", None, False, id="on_fail-block"),
+        pytest.param("allow", "next", "block", False, id="on_error-block"),
+        pytest.param("allow", "modify_response", None, False, id="on_fail-modify_response"),
+        pytest.param("modify_response", "next", None, False, id="on_pass-modify_response"),
+        pytest.param("block", "next", None, False, id="on_pass-block"),
+    ),
+)
+def test_pipeline_step_is_detect_only_when_no_reachable_action_touches_the_response(
+    on_pass: str, on_fail: str, on_error: str | None, detect_only: bool
+) -> None:
+    step = PipelineStep(guardrail="scanner", on_pass=on_pass, on_fail=on_fail, on_error=on_error)
+
+    assert pipeline_step_is_detect_only(step) is detect_only
+
+
+TEAM_A = "team-a"
+TEAM_B = "team-b"
+
+
+def _team_scoped_callback(monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    # These tests cover which team's requests reach the callback; its address check has its own tests
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
+    handler = InMemoryGuardrailHandler()
+    handler.initialize_guardrail(
+        guardrail={
+            "guardrail_id": "id-team-guard",
+            "guardrail_name": "team-guard",
+            "litellm_params": {
+                "guardrail": "generic_guardrail_api",
+                "mode": ["pre_call", "post_call"],
+                "api_base": "https://callback.example.com",
+                "default_on": True,
+            },
+            "guardrail_info": {},
+            "team_id": TEAM_A,
+        },
+        source="db",
+    )
+    callback = handler.guardrail_id_to_custom_guardrail["id-team-guard"]
+    reply = MagicMock()
+    reply.json.return_value = {"action": "NONE"}
+    reply.raise_for_status.return_value = None
+    post = AsyncMock(return_value=reply)
+    callback.async_handler = SimpleNamespace(post=post)
+    return post
+
+
+class _CheckedBodyTranslation:
+    delivers_ended_stream_rewrites = False
+
+    async def process_output_streaming_response(
+        self, responses_so_far, guardrail_to_apply, litellm_logging_obj=None, user_api_key_dict=None, request_data=None
+    ):
+        await guardrail_to_apply.apply_guardrail(
+            inputs={"texts": ["CHECKED_BODY"]},
+            request_data=request_data or {},
+            input_type="response",
+            logging_obj=litellm_logging_obj,
+        )
+        return responses_so_far
+
+
+def _team_request(team: str) -> dict:
+    return {
+        "model": "model-a",
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"user_api_key_team_id": team},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_buffered_stream_step_runs_a_team_guardrail_only_for_its_own_team(monkeypatch, team, expected_calls):
+    post = _team_scoped_callback(monkeypatch)
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=MagicMock(),
+        call_type="completion",
+        policy_name="p",
+        streaming_chunks=[object()],
+        endpoint_translation=_CheckedBodyTranslation(),
+    )
+
+    assert post.await_count == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_chat_stream_step_sends_the_reply_only_for_the_owning_team(monkeypatch, team, expected_calls):
+    from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
+    from litellm.types.utils import ModelResponseStream
+
+    post = _team_scoped_callback(monkeypatch)
+    chunks = [
+        ModelResponseStream(choices=[{"index": 0, "delta": {"content": "CHECKED_BODY"}, "finish_reason": None}]),
+        ModelResponseStream(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+    ]
+
+    await PipelineExecutor.execute_steps(
+        steps=[PipelineStep(guardrail="team-guard", on_pass="allow", on_fail="block", on_error="next")],
+        mode="post_call",
+        data=_team_request(team),
+        user_api_key_dict=UserAPIKeyAuth(),
+        call_type="acompletion",
+        policy_name="p",
+        streaming_chunks=chunks,
+        endpoint_translation=OpenAIChatCompletionsHandler(),
+    )
+
+    sent = [str(call.kwargs.get("json")) for call in post.await_args_list]
+    assert (post.await_count, any("CHECKED_BODY" in body for body in sent)) == (expected_calls, expected_calls == 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team,expected_calls", [(TEAM_A, 1), (TEAM_B, 0)], ids=["owning_team", "other_team"])
+async def test_the_pipeline_preview_runs_a_team_guardrail_for_its_own_team(monkeypatch, team, expected_calls):
+    from litellm.proxy.policy_engine import policy_endpoints
+
+    post = _team_scoped_callback(monkeypatch)
+
+    await policy_endpoints.test_pipeline(
+        request=policy_endpoints.PipelineTestRequest(
+            pipeline={
+                "mode": "pre_call",
+                "steps": [{"guardrail": "team-guard", "on_pass": "allow", "on_fail": "block"}],
+            },
+            test_messages=[{"role": "user", "content": "hello"}],
+        ),
+        user_api_key_dict=UserAPIKeyAuth(team_id=team),
+    )
+
+    assert post.await_count == expected_calls
+

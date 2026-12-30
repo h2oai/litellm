@@ -8,10 +8,13 @@ Tests that:
 """
 
 import json
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
+import respx
 
 from litellm.llms.azure.responses.transformation import AzureOpenAIResponsesAPIConfig
 from litellm.llms.chatgpt.responses.transformation import ChatGPTResponsesAPIConfig
@@ -369,6 +372,347 @@ class TestManagedWebSocketHandlerIntegration:
         second_call_input: Final = aresponses_mock.call_args_list[1].kwargs["input"]
         assert second_call_input == expected_input, terminal_type
 
+    @pytest.mark.parametrize(
+        "call, answer",
+        [
+            (
+                {"type": "custom_tool_call", "id": "ctc_1", "call_id": "call_exec", "name": "exec", "input": "1 + 1"},
+                {"type": "custom_tool_call_output", "call_id": "call_exec", "output": "2"},
+            ),
+            (
+                {"type": "function_call", "id": "fc_1", "call_id": "call_weather", "name": "weather", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_weather", "output": "sunny"},
+            ),
+            (
+                {
+                    "type": "apply_patch_call",
+                    "id": "apc_1",
+                    "call_id": "call_patch",
+                    "status": "completed",
+                    "operation": {"type": "create_file", "path": "notes.txt", "diff": "+hi"},
+                },
+                {"type": "apply_patch_call_output", "call_id": "call_patch", "status": "completed", "output": "done"},
+            ),
+            (
+                {
+                    "type": "mcp_approval_request",
+                    "id": "mcpr_1",
+                    "server_label": "deepwiki",
+                    "name": "read_wiki_structure",
+                    "arguments": "{}",
+                },
+                {"type": "mcp_approval_response", "approval_request_id": "mcpr_1", "approve": True},
+            ),
+        ],
+        ids=["custom_tool_call", "function_call", "apply_patch_call", "mcp_approval_request"],
+    )
+    @pytest.mark.asyncio
+    async def test_next_turn_sends_the_provider_the_call_its_output_answers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        call: dict[str, object],
+        answer: dict[str, object],
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering((call,)), _provider_turn_answering(())]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "run it"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [answer]}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert second_turn_input[1:] == [call, answer]
+
+    @pytest.mark.asyncio
+    async def test_next_turn_leaves_out_items_no_later_turn_answers(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        unanswerable: Final = (
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "x"}},
+            {"type": "mcp_list_tools", "id": "mcpl_1", "server_label": "deepwiki", "tools": []},
+            {
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "approval_request_id": "mcpr_nobody_approved",
+                "server_label": "litellm",
+                "name": "read_wiki_structure",
+                "arguments": "{}",
+                "output": "1 Overview",
+            },
+        )
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering(unanswerable), _provider_turn_answering(())]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "run it"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert [item.get("type") for item in second_turn_input] == ["message", "message"]
+
+    @pytest.mark.parametrize(
+        "malformed",
+        [
+            {"type": ["function_call"], "id": "fc_1"},
+            {"type": "mcp_call", "id": "mcp_1", "approval_request_id": ["mcpr_1"]},
+        ],
+        ids=["list_type", "list_approval_request_id"],
+    )
+    @pytest.mark.asyncio
+    async def test_next_turn_reaches_the_provider_after_a_malformed_output_item(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        malformed: dict[str, object],
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering((malformed,)), _provider_turn_answering(())]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "run it"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert [item.get("type") for item in second_turn_input] == ["message", "message"]
+
+    @pytest.mark.parametrize(
+        ("terminal", "next_input", "expected_types"),
+        [
+            ("response.incomplete", "never mind", ["message", "message"]),
+            (
+                "response.incomplete",
+                [{"type": "custom_tool_call_output", "call_id": "call_cut", "output": "1"}],
+                ["message", "custom_tool_call", "custom_tool_call_output"],
+            ),
+            ("response.completed", "never mind", ["message", "custom_tool_call", "message"]),
+        ],
+        ids=["cut_off_and_skipped", "cut_off_and_answered", "completed_and_skipped"],
+    )
+    @pytest.mark.asyncio
+    async def test_next_turn_sends_a_call_cut_off_by_an_incomplete_turn_only_when_it_answers_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+        terminal: str,
+        next_input: object,
+        expected_types: list[str],
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_cut",
+            "name": "exec",
+            "input": "printf 1",
+            "status": "incomplete" if terminal == "response.incomplete" else "completed",
+        }
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering((call,), terminal), _provider_turn_answering(())]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "run it"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": next_input}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert [item.get("type") for item in second_turn_input] == expected_types
+
+    @pytest.mark.asyncio
+    async def test_next_turn_keeps_a_search_the_provider_finished_before_an_incomplete_turn_ended(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        search: Final = (
+            {
+                "type": "tool_search_call",
+                "id": "tsc_1",
+                "call_id": "srvtoolu_1",
+                "status": "completed",
+                "execution": "server",
+                "arguments": {"pattern": "exec"},
+            },
+            {
+                "type": "tool_search_output",
+                "id": "tso_1",
+                "call_id": "srvtoolu_1",
+                "status": "completed",
+                "execution": "server",
+                "tools": [],
+            },
+        )
+        cut_off_call: Final = {
+            "type": "custom_tool_call",
+            "id": "ctc_1",
+            "call_id": "call_cut",
+            "name": "exec",
+            "input": "printf 1",
+            "status": "incomplete",
+        }
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                _provider_turn_answering((*search, cut_off_call), "response.incomplete"),
+                _provider_turn_answering(()),
+            ]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "run it"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "never mind"}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert [item.get("type") for item in second_turn_input] == [
+            "message",
+            "tool_search_call",
+            "tool_search_output",
+            "message",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_turn_after_an_approved_mcp_call_sends_the_call_that_used_the_approval(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        approval_request: Final = {
+            "type": "mcp_approval_request",
+            "id": "mcpr_1",
+            "server_label": "deepwiki",
+            "name": "read_wiki_structure",
+            "arguments": "{}",
+        }
+        approval: Final = {"type": "mcp_approval_response", "approval_request_id": "mcpr_1", "approve": True}
+        approved_call: Final = {
+            "type": "mcp_call",
+            "id": "mcp_1",
+            "approval_request_id": "mcpr_1",
+            "server_label": "deepwiki",
+            "name": "read_wiki_structure",
+            "arguments": "{}",
+            "output": "1 Overview",
+        }
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[
+                _provider_turn_answering((approval_request,)),
+                _provider_turn_answering((approved_call,)),
+                _provider_turn_answering(()),
+            ]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "read the wiki"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [approval]}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": "thanks"}),
+            ),
+            api_key="sk-fake",
+        )
+
+        third_turn_input: Final = json.loads(provider.calls[2].request.read())["input"]
+        assert third_turn_input[1:4] == [approval_request, approval, approved_call]
+
+    @pytest.mark.asyncio
+    async def test_next_turn_keeps_the_tool_search_the_provider_already_ran(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        respx_mock: respx.MockRouter,
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        search: Final = (
+            {
+                "type": "tool_search_call",
+                "id": "tsc_1",
+                "call_id": "srvtoolu_1",
+                "status": "completed",
+                "execution": "server",
+                "arguments": {"pattern": "weather"},
+            },
+            {
+                "type": "tool_search_output",
+                "id": "tso_1",
+                "call_id": "srvtoolu_1",
+                "status": "completed",
+                "execution": "server",
+                "tools": [],
+            },
+        )
+        call: Final = {"type": "function_call", "id": "fc_1", "call_id": "call_weather", "name": "weather", "arguments": "{}"}
+        answer: Final = {"type": "function_call_output", "call_id": "call_weather", "output": "sunny"}
+        provider: Final = respx_mock.post("https://api.openai.com/v1/responses").mock(
+            side_effect=[_provider_turn_answering((*search, call)), _provider_turn_answering(())]
+        )
+
+        await _relay_turns_to(
+            "openai/gpt-5-mini",
+            (
+                json.dumps({"type": "response.create", "input": "weather in Paris?"}),
+                json.dumps({"type": "response.create", "previous_response_id": "resp_turn", "input": [answer]}),
+            ),
+            api_key="sk-fake",
+        )
+
+        second_turn_input: Final = json.loads(provider.calls[1].request.read())["input"]
+        assert second_turn_input[1:] == [*search, call, answer]
+
     @pytest.mark.asyncio
     async def test_warmup_frame_skips_provider_and_sends_synthetic_ack(
         self, monkeypatch
@@ -617,6 +961,7 @@ class TestChunkTransformation:
                     {
                         "type": "function_call",
                         "id": "call_123",
+                        "call_id": "call_weather",
                         "name": "get_weather",
                         "arguments": '{"location": "Paris"}',
                     }
@@ -1033,6 +1378,7 @@ class TestMultiTurnSessionHistory:
                     {
                         "type": "function_call",
                         "id": "call_123",
+                        "call_id": "call_weather",
                         "name": "get_weather",
                         "arguments": "{}",
                     },
@@ -1176,6 +1522,102 @@ class TestWebSocketErrorHandling:
         error_event = mock_websocket.send_text.call_args[0][0]
         assert "error" in error_event
         assert "Invalid JSON" in error_event
+
+    @pytest.mark.asyncio
+    async def test_managed_handler_reports_a_turn_s_client_error_with_its_openai_type_code_and_param(
+        self, monkeypatch
+    ):
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        not_found: Final = litellm.BadRequestError(
+            message="Previous response with id 'resp_gone' not found.",
+            model="anthropic/claude-sonnet-4-5",
+            llm_provider="anthropic",
+            body={
+                "message": "Previous response with id 'resp_gone' not found.",
+                "type": "invalid_request_error",
+                "param": "previous_response_id",
+                "code": "previous_response_not_found",
+            },
+        )
+        monkeypatch.setattr(litellm, "aresponses", AsyncMock(side_effect=not_found))
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-4-5",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        await handler._process_response_create(
+            json.dumps({"type": "response.create", "input": "hi", "previous_response_id": "resp_gone"})
+        )
+
+        error_event: Final = json.loads(websocket.send_text.await_args_list[-1].args[0])
+        assert {key: error_event["error"][key] for key in ("type", "code", "param")} == {
+            "type": "invalid_request_error",
+            "code": "previous_response_not_found",
+            "param": "previous_response_id",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("make_failure", "expected_type"),
+        [
+            pytest.param(
+                lambda litellm: litellm.RateLimitError(message="slow down", llm_provider="anthropic", model="m"),
+                "rate_limit_exceeded",
+                id="429",
+            ),
+            pytest.param(
+                lambda litellm: litellm.ServiceUnavailableError(message="down", llm_provider="anthropic", model="m"),
+                "server_error",
+                id="503",
+            ),
+            pytest.param(lambda litellm: RuntimeError("no status"), "server_error", id="no-status"),
+        ],
+    )
+    async def test_managed_handler_types_a_turn_failure_by_its_status(self, monkeypatch, make_failure, expected_type):
+        from unittest.mock import AsyncMock
+
+        import litellm
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+        monkeypatch.setattr(litellm, "aresponses", AsyncMock(side_effect=make_failure(litellm)))
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        handler: Final = ManagedResponsesWebSocketHandler(
+            websocket=websocket,
+            model="anthropic/claude-sonnet-4-5",
+            logging_obj=Logging(
+                model="anthropic/claude-sonnet-4-5",
+                messages=[],
+                stream=True,
+                call_type="aresponses",
+                start_time=0,
+                litellm_call_id="test-id",
+                function_id="test-func",
+            ),
+        )
+
+        await handler._process_response_create(json.dumps({"type": "response.create", "input": "hi"}))
+
+        error_event: Final = json.loads(websocket.send_text.await_args_list[-1].args[0])
+        assert error_event["error"]["type"] == expected_type
 
 
 class TestWebSocketProjectQuotaEnforcement:
@@ -1343,6 +1785,61 @@ class TestWebSocketProjectQuotaEnforcement:
         quota_callback.enforce_project_io_token_quota_for_frame.assert_awaited_once()
 
 
+def _provider_turn_answering(
+    output: tuple[dict[str, object], ...], terminal: str = "response.completed"
+) -> httpx.Response:
+    completed: Final = {
+        "id": "resp_turn",
+        "object": "response",
+        "created_at": 1767271505,
+        "status": "incomplete" if terminal == "response.incomplete" else "completed",
+        "model": "gpt-5-mini",
+        "output": list(output),
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 5, "output_tokens": 2, "total_tokens": 7},
+    }
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        text="".join(
+            f"event: {kind}\ndata: {json.dumps({'type': kind, 'response': completed})}\n\n"
+            for kind in ("response.created", terminal)
+        ),
+    )
+
+
+async def _relay_turns_to(model: str, frames: tuple[str, ...], api_key: str) -> None:
+    from unittest.mock import AsyncMock
+
+    from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.responses.streaming_iterator import ManagedResponsesWebSocketHandler
+
+    first, *later = frames
+    websocket: Final = MagicMock()
+    websocket.send_text = AsyncMock()
+    websocket.receive_text = AsyncMock(side_effect=[*later, RuntimeError("client closed")])
+    handler: Final = ManagedResponsesWebSocketHandler(
+        websocket=websocket,
+        model=model,
+        logging_obj=Logging(
+            model=model,
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=0,
+            litellm_call_id="test-id",
+            function_id="test-func",
+        ),
+        litellm_metadata={},
+        api_key=api_key,
+        first_message=first,
+    )
+
+    await handler.run()
+
+
 def _deployment_defaults():
     from types import MappingProxyType
 
@@ -1504,6 +2001,56 @@ class TestNativeWebSocketDeploymentDefaults:
         assert await handler._mask_response_create(complete_frame) is complete_frame
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("nested", (False, True), ids=("flat", "nested"))
+    async def test_gemini_function_call_is_forwarded_without_its_thought_signature(self, nested: bool):
+        handler: Final = _make_streaming(authorized_model="gpt-6.2-sol", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        call_fields: Final = {"type": "function_call", "name": "get_weather", "arguments": "{}"}
+        request: Final = {
+            "model": "gpt-6.2-sol",
+            "input": [
+                {
+                    **call_fields,
+                    "id": f"fc_{signed_call_id}",
+                    "call_id": signed_call_id,
+                    "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+                },
+                {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+            ],
+        }
+        frame: Final = (
+            {"type": "response.create", "response": request} if nested else {"type": "response.create", **request}
+        )
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert (forwarded["response"] if nested else forwarded)["input"] == [
+            {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
+            {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_gemini_function_call_keeps_its_thought_signature_on_a_gemini_deployment(self):
+        handler: Final = _make_streaming(authorized_model="gemini-3.8-flash", custom_llm_provider="openai")
+        signed_call_id: Final = "call_7__thought__CsEBAXLI2nw"
+        signed_input: Final = [
+            {
+                "type": "function_call",
+                "name": "get_weather",
+                "arguments": "{}",
+                "id": f"fc_{signed_call_id}",
+                "call_id": signed_call_id,
+                "provider_specific_fields": {"thought_signature": "CsEBAXLI2nw"},
+            },
+            {"type": "function_call_output", "call_id": signed_call_id, "output": "18C"},
+        ]
+        frame: Final = {"type": "response.create", "model": "gemini-3.8-flash", "input": signed_input}
+
+        forwarded: Final = json.loads(await handler._mask_response_create(json.dumps(frame)))
+
+        assert forwarded["input"] == signed_input
+
+    @pytest.mark.asyncio
     async def test_handler_applies_defaults_to_the_first_frame_sent_upstream(self):
         import asyncio
         from unittest.mock import AsyncMock, patch
@@ -1544,6 +2091,7 @@ class TestNativeWebSocketDeploymentDefaults:
         mock_logging = MagicMock()
         mock_logging.pre_call = MagicMock()
         mock_logging.dispatch_success_handlers = AsyncMock()
+        mock_logging.copy_for_new_call.return_value = mock_logging
 
         client_ws = MagicMock()
         client_ws.receive_text = AsyncMock(side_effect=RuntimeError("client closed"))
@@ -1720,6 +2268,7 @@ class TestNativeWebSocketGuardrails:
         client_ws.send_text = AsyncMock()
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         delta_event = json.dumps(
             {"type": "response.output_text.delta", "delta": "alice@example.com"}
@@ -1794,6 +2343,7 @@ class TestNativeWebSocketGuardrails:
         client_ws.send_text = AsyncMock()
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         done_events = [
             json.dumps(
@@ -2493,6 +3043,7 @@ class TestNativeWebSocketGuardrailMasking:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         handler = _make_streaming(
             websocket=websocket,
@@ -2549,6 +3100,7 @@ class TestNativeWebSocketGuardrailMasking:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         handler = _make_streaming(
             websocket=websocket,
@@ -2612,6 +3164,7 @@ class TestNativeWebSocketGuardrailMasking:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         handler = _make_streaming(
             websocket=websocket,
@@ -2675,6 +3228,7 @@ class TestNativeWebSocketGuardrailMasking:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
 
         handler = _make_streaming(
             websocket=websocket,
@@ -2803,6 +3357,178 @@ class TestWebSocketChunkTypes:
         assert serialized is not None
         assert "response.reasoning_content.done" in serialized
         assert "Complete reasoning" in serialized
+
+
+class TestResponsesWebSocketCredentials:
+    @staticmethod
+    async def _upstream_handshake_headers(**call_kwargs: object) -> Mapping[str, str]:
+        from asyncio import Future, get_running_loop
+        from types import TracebackType
+        from unittest.mock import AsyncMock, patch
+
+        from litellm.responses import main as responses_main
+
+        captured_headers: Final[Future[Mapping[str, str]]] = get_running_loop().create_future()
+
+        class FakeConnect:
+            def __init__(
+                self,
+                _url: str,
+                *,
+                additional_headers: Mapping[str, str],
+                **_kwargs: object,
+            ) -> None:
+                captured_headers.set_result(dict(additional_headers))
+
+            async def __aenter__(self) -> None:
+                raise RuntimeError("stop at upstream handshake")
+
+            async def __aexit__(
+                self,
+                _exc_type: type[BaseException] | None,
+                _exc: BaseException | None,
+                _tb: TracebackType | None,
+            ) -> None:
+                return None
+
+        websocket: Final = MagicMock()
+        websocket.close = AsyncMock()
+        with patch("websockets.connect", FakeConnect):
+            await responses_main._aresponses_websocket.__wrapped__(
+                websocket=websocket,
+                litellm_logging_obj=MagicMock(),
+                **call_kwargs,
+            )
+
+        assert captured_headers.done(), "the request never reached the native upstream websocket"
+        return captured_headers.result()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "api_base,explicit_key,global_key,expected_key",
+        [
+            ("https://upstream.invalid/v1", "deployment-key", None, "deployment-key"),
+            ("https://upstream.invalid/v1", "deployment-key", "global-key", "deployment-key"),
+            ("https://upstream.invalid/v1", None, "global-key", "global-key"),
+        ],
+    )
+    async def test_openai_websocket_authorization(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        api_base: str,
+        explicit_key: str | None,
+        global_key: str | None,
+        expected_key: str,
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "api_key", global_key)
+        monkeypatch.setattr(litellm, "openai_key", None)
+        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("LITELLM_RUST", "false")
+
+        headers: Final = await self._upstream_handshake_headers(
+            model="gpt-6-astra",
+            custom_llm_provider="openai",
+            api_key=explicit_key,
+            api_base=api_base,
+        )
+
+        assert headers["Authorization"] == f"Bearer {expected_key}"
+
+    @pytest.mark.asyncio
+    async def test_azure_websocket_without_its_own_key_never_gets_the_openai_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import litellm
+
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "openai_key", None)
+        monkeypatch.setattr(litellm, "azure_key", None)
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-global-key")
+        monkeypatch.setenv("AZURE_API_KEY", "azure-env-key")
+        monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+        monkeypatch.setenv("LITELLM_RUST", "false")
+
+        headers: Final = await self._upstream_handshake_headers(
+            model="gpt-6-astra",
+            custom_llm_provider="azure",
+            api_base="https://resource.openai.azure.com",
+        )
+
+        assert headers["api-key"] == "azure-env-key"
+        assert "openai-global-key" not in " ".join(headers.values())
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "custom_llm_provider,api_base,deployment_key,expected_key",
+        [
+            (None, "https://api.deepseek.com/v1", "deployment-key", "deployment-key"),
+            ("openai", "https://api.deepseek.com/v1", "deployment-key", "deployment-key"),
+            ("openai", "https://api.deepseek.com/v1", None, "deepseek-env-key"),
+            ("openai", "https://api.mistral.ai/v1", "deployment-key", "deployment-key"),
+        ],
+    )
+    async def test_deployment_on_a_known_provider_host_completes_through_that_provider(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        custom_llm_provider: str | None,
+        api_base: str,
+        deployment_key: str | None,
+        expected_key: str,
+    ) -> None:
+        from unittest.mock import AsyncMock, patch
+
+        import httpx
+        import respx
+
+        import litellm
+        from litellm.responses import main as responses_main
+
+        chunks: Final = (
+            {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "OK"}, "finish_reason": None}]},
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        )
+        stream: Final = "".join(
+            f"data: {json.dumps({'id': 'chatcmpl-1', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'astra-chat', **chunk})}\n\n"
+            for chunk in chunks
+        )
+
+        def refuse_native_socket(*_args: object, **_kwargs: object) -> None:
+            raise ConnectionRefusedError("this host has no Responses WebSocket")
+
+        monkeypatch.setattr(litellm, "api_key", None)
+        monkeypatch.setattr(litellm, "openai_key", None)
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        monkeypatch.setenv("OPENAI_API_KEY", "openai-env-key")
+        monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-env-key")
+        monkeypatch.setenv("MISTRAL_API_KEY", "mistral-env-key")
+        monkeypatch.setenv("LITELLM_RUST", "false")
+        websocket: Final = MagicMock()
+        websocket.send_text = AsyncMock()
+        websocket.close = AsyncMock()
+        websocket.receive_text = AsyncMock(side_effect=RuntimeError("client closed"))
+
+        with respx.mock(assert_all_called=False) as upstream, patch("websockets.connect", refuse_native_socket):
+            chat_completions: Final = upstream.post(f"{api_base}/chat/completions").mock(
+                return_value=httpx.Response(
+                    200, text=stream + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"}
+                )
+            )
+            await responses_main._aresponses_websocket.__wrapped__(
+                model="astra-chat",
+                custom_llm_provider=custom_llm_provider,
+                api_base=api_base,
+                api_key=deployment_key,
+                first_message=json.dumps({"type": "response.create", "model": "astra-chat", "input": "Reply OK"}),
+                websocket=websocket,
+                litellm_logging_obj=MagicMock(),
+            )
+
+        sent_types: Final = [json.loads(call.args[0]).get("type") for call in websocket.send_text.await_args_list]
+        assert chat_completions.called, f"the request never reached {api_base}/chat/completions, client saw {sent_types}"
+        assert chat_completions.calls.last.request.headers["Authorization"] == f"Bearer {expected_key}"
+        assert "response.completed" in sent_types
 
 
 class TestNativeWebSocketUrlConstruction:
@@ -3053,6 +3779,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
         handler = _make_streaming(
             websocket=websocket,
             backend_ws=backend_ws,
@@ -3099,6 +3826,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
         handler = _make_streaming(
             websocket=websocket,
             backend_ws=backend_ws,
@@ -3119,7 +3847,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "failure_frame, expected_status",
+        "failure_frame, expected_status, expected_message",
         [
             (
                 {
@@ -3131,6 +3859,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
                     },
                 },
                 400,
+                "The encrypted content for item rs_1 could not be verified.",
             ),
             (
                 {
@@ -3142,11 +3871,17 @@ class TestNativeWebSocketEncryptedContentAffinity:
                     },
                 },
                 500,
+                "upstream blew up",
+            ),
+            (
+                {"type": "error", "code": "rate_limit_exceeded", "message": "Rate limit reached for gpt-5.6"},
+                429,
+                "Rate limit reached for gpt-5.6",
             ),
         ],
     )
     async def test_backend_to_client_books_failure_frames_as_failures(
-        self, failure_frame: dict[str, object], expected_status: int
+        self, failure_frame: dict[str, object], expected_status: int, expected_message: str
     ):
         import asyncio
         from unittest.mock import AsyncMock
@@ -3165,6 +3900,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
         logging_obj.dispatch_failure_handlers = AsyncMock()
         logging_obj.response_cost_calculator = MagicMock(return_value=0.0)
         handler = _make_streaming(
@@ -3183,20 +3919,76 @@ class TestNativeWebSocketEncryptedContentAffinity:
         logging_obj.dispatch_failure_handlers.assert_awaited_once()
         exception = logging_obj.dispatch_failure_handlers.await_args[0][0]
         assert exception.status_code == expected_status
-        assert failure_frame.get("error", failure_frame.get("response", {}).get("error"))["message"] in str(exception)
+        assert expected_message in str(exception)
 
     @pytest.mark.asyncio
-    async def test_backend_to_client_bills_completed_turns_before_a_failure(self):
+    async def test_backend_to_client_logs_each_turn_as_its_own_call(self, monkeypatch):
         import asyncio
+        import time
         from unittest.mock import AsyncMock
 
         import websockets.exceptions  # noqa: F401  (lazy submodule must be importable)
+
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.types.utils import CallTypes
+
+        pre_calls: list[tuple[str, object]] = []
+        successes: list[tuple[str, list[object]]] = []
+        failures: list[tuple[str, Exception]] = []
+        partial_usage: list[tuple[str, int, float]] = []
+
+        def record_pre_call(self, input, api_key, model=None, additional_args=None):
+            pre_calls.append((self.litellm_call_id, self.model_call_details["messages"]))
+
+        reservations: dict[str, tuple[object, object]] = {}
+
+        def record_reservation(self):
+            metadata = self.litellm_params["metadata"]
+            reservations[self.litellm_call_id] = (
+                metadata.get("user_api_key_budget_reservation"),
+                metadata["user_api_key_auth"].budget_reservation,
+            )
+
+        async def record_success(self, result, **kwargs):
+            record_reservation(self)
+            successes.append((self.litellm_call_id, [event["type"] for event in result]))
+
+        async def record_failure(self, exception, traceback_exception, **kwargs):
+            record_reservation(self)
+            failures.append((self.litellm_call_id, exception))
+
+        def record_partial(self, usage, response_cost):
+            partial_usage.append((self.litellm_call_id, usage.total_tokens, response_cost))
+
+        monkeypatch.setattr(Logging, "pre_call", record_pre_call)
+        monkeypatch.setattr(Logging, "dispatch_success_handlers", record_success)
+        monkeypatch.setattr(Logging, "dispatch_failure_handlers", record_failure)
+        monkeypatch.setattr(Logging, "record_partial_usage_for_failure", record_partial)
+        monkeypatch.setattr(Logging, "response_cost_calculator", lambda self, result: 0.01)
+        connection_logging = Logging(
+            model="gpt-5.4",
+            messages=[],
+            stream=False,
+            call_type=CallTypes.aresponses_websocket.value,
+            start_time=time.time(),
+            litellm_call_id="connection-call",
+            function_id="connection-call",
+        )
+        reservation = {"reserved_cost": 0.5, "entries": [], "finalized": False}
+        connection_logging.litellm_params = {
+            "metadata": {
+                "user_api_key_budget_reservation": reservation,
+                "user_api_key_auth": UserAPIKeyAuth(api_key="sk-hashed", budget_reservation=reservation),
+            }
+        }
 
         websocket = MagicMock()
         websocket.send_text = AsyncMock()
         backend_ws = MagicMock()
         backend_ws.recv = AsyncMock(
             side_effect=[
+                json.dumps({"type": "response.created", "response": {"id": "resp_1", "status": "in_progress"}}),
                 json.dumps(
                     {
                         "type": "response.completed",
@@ -3212,21 +4004,27 @@ class TestNativeWebSocketEncryptedContentAffinity:
                 Exception("stop"),
             ]
         )
-        logging_obj = MagicMock()
-        logging_obj.dispatch_success_handlers = AsyncMock()
-        logging_obj.dispatch_failure_handlers = AsyncMock()
-        logging_obj.response_cost_calculator = MagicMock(return_value=0.01)
-        handler = _make_streaming(websocket=websocket, backend_ws=backend_ws, logging_obj=logging_obj, request_data={})
+        handler = _make_streaming(
+            websocket=websocket, backend_ws=backend_ws, logging_obj=connection_logging, request_data={}
+        )
+        handler._record_client_frame(json.dumps({"type": "response.create", "input": "first question"}))
+        handler._record_client_frame(json.dumps({"type": "response.create", "input": "second question"}))
 
         await handler.backend_to_client()
         await asyncio.sleep(0)
 
-        logging_obj.record_partial_usage_for_failure.assert_called_once()
-        usage, response_cost = logging_obj.record_partial_usage_for_failure.call_args[0]
-        assert (usage.prompt_tokens, usage.completion_tokens, usage.total_tokens) == (10, 5, 15)
-        assert response_cost == 0.01
-        logging_obj.dispatch_success_handlers.assert_not_awaited()
-        logging_obj.dispatch_failure_handlers.assert_awaited_once()
+        (first_turn, first_messages), (second_turn, second_messages) = pre_calls
+        assert len({first_turn, second_turn, "connection-call"}) == 3
+        assert first_messages == [{"role": "user", "content": "first question"}]
+        assert second_messages == [{"role": "user", "content": "second question"}]
+        assert successes == [(first_turn, ["response.created", "response.completed"])]
+        ((failed_turn, exception),) = failures
+        assert failed_turn == second_turn
+        assert "bad turn" in str(exception)
+        assert partial_usage == [(second_turn, 0, 0.01)]
+        assert connection_logging.litellm_call_id == "connection-call"
+        assert reservations[first_turn] == (reservation, reservation)
+        assert reservations[second_turn] == (None, None)
 
     @pytest.mark.asyncio
     async def test_bidirectional_forward_returns_the_provider_failure(self):
@@ -3270,6 +4068,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
         backend_ws.close = AsyncMock()
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
         logging_obj.dispatch_failure_handlers = AsyncMock()
         logging_obj.response_cost_calculator = MagicMock(return_value=0.0)
         handler = _make_streaming(
@@ -3328,6 +4127,7 @@ class TestNativeWebSocketEncryptedContentAffinity:
         backend_ws.close = AsyncMock()
         logging_obj = MagicMock()
         logging_obj.dispatch_success_handlers = AsyncMock()
+        logging_obj.copy_for_new_call.return_value = logging_obj
         logging_obj.dispatch_failure_handlers = AsyncMock()
         handler = _make_streaming(
             websocket=websocket,

@@ -4,8 +4,8 @@ from types import MappingProxyType
 from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import JSONResponse, ORJSONResponse
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError, field_validator
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types
 from litellm.proxy._types import *
@@ -21,6 +21,7 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _read_request_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     read_request_body,
 )
+from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse
 from litellm.proxy.common_utils.token_count_settings import count_source_fields
 from litellm.types.llms.vertex_ai import TokenCountDetailsResponse
 
@@ -33,11 +34,6 @@ class _GoogleCountTokensTextPart(BaseModel):
 class _GoogleCountTokensSystemInstruction(BaseModel):
     model_config = ConfigDict(frozen=True)
     parts: tuple[_GoogleCountTokensTextPart, ...]
-
-    @field_validator("parts", mode="before")
-    @classmethod
-    def normalize_parts(cls, parts: object) -> object:
-        return (parts,) if isinstance(parts, Mapping) else parts
 
 
 class _GoogleCountTokensFunctionDeclaration(BaseModel):
@@ -59,7 +55,7 @@ class _GoogleCountTokensRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore", populate_by_name=True)
     contents: tuple[Mapping[str, JsonValue], ...] = ()
     system_instruction: _GoogleCountTokensSystemInstruction | None = Field(default=None, alias="systemInstruction")
-    tools: tuple[_GoogleCountTokensTool, ...] | None = ()
+    tools: tuple[_GoogleCountTokensTool, ...] = ()
 
 
 router: Final = APIRouter(
@@ -119,7 +115,7 @@ def _google_count_tokens_request(model_name: str, data: object) -> TokenCountReq
         if validated_data.system_instruction is not None
         else None
     )
-    declarations: Final = chain.from_iterable(tool.function_declarations for tool in validated_data.tools or ())
+    declarations: Final = chain.from_iterable(tool.function_declarations for tool in validated_data.tools)
     tools: Final = [
         {
             "name": declaration.name,
@@ -332,13 +328,13 @@ async def google_count_tokens(request: Request, model_name: str):
 @router.post(
     "/v1beta/interactions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.post(
     "/interactions",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def create_interaction(
@@ -418,13 +414,13 @@ async def create_interaction(
 @router.get(
     "/v1beta/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.get(
     "/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def get_interaction(
@@ -486,13 +482,13 @@ async def get_interaction(
 @router.delete(
     "/v1beta/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.delete(
     "/interactions/{interaction_id}",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def delete_interaction(
@@ -554,13 +550,13 @@ async def delete_interaction(
 @router.post(
     "/v1beta/interactions/{interaction_id}/cancel",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 @router.post(
     "/interactions/{interaction_id}/cancel",
     dependencies=[Depends(user_api_key_auth)],
-    response_class=ORJSONResponse,
+    response_class=MeteorJSONResponse,
     tags=["interactions"],
 )
 async def cancel_interaction(
@@ -572,7 +568,7 @@ async def cancel_interaction(
     """
     Cancel an interaction by ID.
 
-    Per OpenAPI spec: POST /{api_version}/interactions/{interaction_id}:cancel
+    Per OpenAPI spec: POST /{api_version}/interactions/{interaction_id}/cancel
     """
     from litellm.proxy.proxy_server import (
         general_settings,

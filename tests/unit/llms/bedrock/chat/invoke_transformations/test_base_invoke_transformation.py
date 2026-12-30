@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm.llms.bedrock.chat.invoke_transformations.base_invoke_transformation import (
@@ -42,6 +43,23 @@ def test_completion_keeps_stream_chunk_size_out_of_invoke_bodies(model: str) -> 
 
     request: Final = send.call_args.args[0]
     assert "stream_chunk_size" not in keys_at_every_depth(json.loads(request.content)), request.content
+
+
+def test_transform_request_drops_internal_params() -> None:
+    """LiteLLM-internal MCP params (e.g. skip_mcp_handler) are control flags used
+    inside LiteLLM and are not valid Bedrock inference parameters. Leaking them
+    into the provider request body makes Bedrock reject the request. The Converse
+    path already filters them via filter_internal_params; the invoke path must do
+    the same."""
+    request_body: Final = AmazonInvokeConfig().transform_request(
+        model="mistral.mistral-7b-instruct-v0:2",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"skip_mcp_handler": True, "max_tokens": 10},
+        litellm_params={},
+        headers={},
+    )
+
+    assert "skip_mcp_handler" not in json.dumps(request_body)
 
 
 def test_validate_environment_maps_guardrail_config_to_invoke_headers():
@@ -342,15 +360,18 @@ def test_router_deployment_stream_chunk_size_reaches_iter_bytes(
     client: Final = HTTPHandler()
     client.post = MagicMock(return_value=mock_response)
     router: Final = litellm.Router(
-        model_list=[{"model_name": "invoke-chunked", "litellm_params": {**INVOKE_DEPLOYMENT, **deployment_extras}}]
+        model_list=[{"model_name": "invoke-chunked", "litellm_params": {**INVOKE_DEPLOYMENT, **deployment_extras}}],
+        num_retries=0,
     )
 
-    router.completion(
-        model="invoke-chunked",
-        messages=[{"role": "user", "content": "hi"}],
-        stream=True,
-        client=client,
-    )
+    # the empty body is a stream that ends before its first chunk, which the Router now reports from the call
+    with pytest.raises(litellm.BadGatewayError):
+        router.completion(
+            model="invoke-chunked",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            client=client,
+        )
 
     mock_response.iter_bytes.assert_called_once_with(chunk_size=expected_chunk_size)
     data: Final = client.post.call_args.kwargs["data"]
@@ -398,3 +419,161 @@ def test_router_deployment_with_a_non_numeric_stream_chunk_size_gets_a_400_befor
 
     assert exc_info.value.status_code == 400
     send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_provider"),
+    [
+        pytest.param("us.anthropic.claude-3-5-sonnet-20240620-v1:0", "anthropic", id="region-prefixed-model-id"),
+        pytest.param(
+            "arn:aws:bedrock:us-east-1:123:inference-profile/us.meta.llama3-2-90b-instruct-v1:0",
+            "meta",
+            id="inference-profile-arn",
+        ),
+        pytest.param("my-anthropic-and-cohere-model", "cohere", id="two-providers-named-earliest-listed-wins"),
+        pytest.param("us.twelvelabs.pegasus-1-2-v1:0", "twelvelabs", id="provider-listed-late"),
+        pytest.param("unknown-model", None, id="no-provider-named"),
+        pytest.param("", None, id="empty-model"),
+    ],
+)
+def test_get_bedrock_invoke_provider_finds_a_provider_named_anywhere_in_the_model(
+    model: str, expected_provider: str | None
+) -> None:
+    assert AmazonInvokeConfig.get_bedrock_invoke_provider(model) == expected_provider
+
+
+@pytest.mark.respx(assert_all_called=False)
+def test_transform_request_meta_llama(monkeypatch, respx_mock):
+    monkeypatch.setattr(litellm, "known_tokenizer_config", dict(litellm.known_tokenizer_config))
+    respx_mock.get(host="huggingface.co").respond(404, text="Entry not found")
+    bedrock_transformer = AmazonInvokeConfig()
+    messages = [{"role": "user", "content": "Hello"}]
+
+    result = bedrock_transformer.transform_request(
+        model="meta.llama2-70b",
+        messages=messages,
+        optional_params={"max_gen_len": 2048},
+        litellm_params={},
+        headers={},
+    )
+
+    expected_result = {"prompt": "Hello", "max_gen_len": 2048}
+    assert result == expected_result
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_custom_prompt_roles_wrap_the_mistral_invoke_prompt(respx_mock: respx.Router) -> None:
+    route: Final = respx_mock.post(
+        "https://bedrock-runtime.us-west-2.amazonaws.com/model/mistral.mistral-7b-instruct-v0:2/invoke"
+    ).mock(return_value=httpx.Response(200, json={"outputs": [{"text": "ok", "stop_reason": "stop"}]}))
+    response: Final = litellm.completion(
+        model="bedrock/mistral.mistral-7b-instruct-v0:2",
+        messages=[{"role": "user", "content": "What's AWS?"}],
+        roles={
+            "system": {"pre_message": "<|im_start|>system\n", "post_message": "<|im_end|>"},
+            "assistant": {"pre_message": "<|im_start|>assistant\n", "post_message": "<|im_end|>"},
+            "user": {"pre_message": "<|im_start|>user\n", "post_message": "<|im_end|>"},
+        },
+        bos_token="<s>",
+        eos_token="<|im_end|>",
+        aws_access_key_id="AKIAEXAMPLEKEY",
+        aws_secret_access_key="example-secret-key",
+        aws_region_name="us-west-2",
+        client=HTTPHandler(),
+    )
+
+    assert json.loads(route.calls[0].request.content)["prompt"] == "<|im_start|>user\nWhat's AWS?<|im_end|>"
+    assert response.choices[0].message.content == "ok"
+
+
+@pytest.mark.respx(assert_all_called=True)
+def test_imported_llama_model_arn_is_encoded_and_max_tokens_become_max_gen_len(respx_mock: respx.Router) -> None:
+    expected_url: Final = (
+        "https://bedrock-runtime.us-east-1.amazonaws.com/model/"
+        "arn%3Aaws%3Abedrock%3Aus-east-1%3A086734376398%3Aimported-model%2Fr4c4kewx2s0n/invoke"
+    )
+    route: Final = respx_mock.post(expected_url).mock(
+        return_value=httpx.Response(200, json={"generation": "Here's a joke...", "stop_reason": "stop"})
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/llama/arn:aws:bedrock:us-east-1:086734376398:imported-model/r4c4kewx2s0n",
+        messages=[{"role": "user", "content": "Tell me a joke"}],
+        max_tokens=100,
+        aws_access_key_id="AKIALLAMAKEY",
+        aws_secret_access_key="llama-secret",
+        client=HTTPHandler(),
+    )
+
+    assert response.choices[0].message.content == "Here's a joke..."
+    assert str(route.calls[0].request.url) == expected_url
+    assert json.loads(route.calls[0].request.content) == {"prompt": "Tell me a joke", "max_gen_len": 100}
+
+
+@pytest.mark.parametrize(
+    ("partition", "region", "host"),
+    [
+        ("aws", "us-east-1", "bedrock-runtime.us-east-1.amazonaws.com"),
+        ("aws-iso", "us-iso-west-1", "bedrock-runtime.us-iso-west-1.c2s.ic.gov"),
+    ],
+)
+@pytest.mark.respx(assert_all_called=True)
+def test_region_path_invoke_with_a_model_id_arn_goes_to_and_signs_for_the_arn_region(
+    partition: str, region: str, host: str, respx_mock: respx.Router
+) -> None:
+    route: Final = respx_mock.post(
+        f"https://{host}/model/"
+        f"arn%3A{partition}%3Abedrock%3A{region}%3A123456789012%3Aapplication-inference-profile%2Fabc123/invoke"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": f"from {region}"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 4},
+            },
+        )
+    )
+
+    response: Final = litellm.completion(
+        model="bedrock/invoke/us-west-2/us.anthropic.claude-sonnet-5-5",
+        model_id=f"arn:{partition}:bedrock:{region}:123456789012:application-inference-profile/abc123",
+        messages=[{"role": "user", "content": "hi"}],
+        aws_access_key_id="<AWS_ACCESS_KEY_ID>",
+        aws_secret_access_key="<AWS_SECRET_ACCESS_KEY>",
+        client=HTTPHandler(),
+    )
+
+    assert response.choices[0].message.content == f"from {region}"
+    assert f"/{region}/bedrock/aws4_request" in route.calls[0].request.headers["authorization"]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic.claude-sonnet-4-6",
+        "amazon.titan-text-express-v1",
+        "mistral.mistral-7b-instruct-v0:2",
+    ],
+)
+def test_a_native_service_tier_sends_no_tier_header_to_invoke_models_whose_replies_do_not_report_it(model: str) -> None:
+    send: Final = MagicMock(return_value=httpx.Response(200))
+    client: Final = HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(send)))
+
+    litellm.completion(
+        model=f"bedrock/invoke/{model}",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        max_tokens=10,
+        client=client,
+        aws_access_key_id="fake",
+        aws_secret_access_key="fake",
+        aws_region_name="us-east-1",
+        serviceTier={"type": "priority"},
+    )
+
+    assert "X-Amzn-Bedrock-Service-Tier" not in send.call_args.args[0].headers

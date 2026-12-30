@@ -11,6 +11,7 @@ import httpx
 from pydantic import ConfigDict, Field
 from typing_extensions import ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.url_utils import redirect_keeps_credentials
 from litellm.types.llms.base import HiddenParams, LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -73,6 +74,8 @@ def validate_mcp_protocol_transport(protocol_version: MCPUpstreamProtocol, trans
 
 MCPAdvertisedVersion: TypeAlias = MCPLegacyVersion | Literal["2026-07-28"]
 MCPAdvertisedVersions: TypeAlias = Annotated[tuple[MCPAdvertisedVersion, ...], Field(min_length=1)]
+MCPDisableableCapability: TypeAlias = Literal["prompts", "resources"]
+MCPDisabledCapabilities: TypeAlias = tuple[MCPDisableableCapability, ...]
 MCPSpecVersionType = Literal[
     MCPSpecVersion.nov_2024,
     MCPSpecVersion.mar_2025,
@@ -246,6 +249,21 @@ class MCPCredentials(TypedDict, total=False):
     Optional RFC 8707 resource indicator sent on ID-JAG leg 1
     """
 
+    id_jag_subject_source: ReadOnly[str | None]
+    """
+    Which token ID-JAG leg 1 presents as its RFC 8693 subject_token. ``login_assertion`` (the default) is the
+    identity assertion captured at SSO login, an OIDC id_token or a SAML assertion. ``refresh_token`` exchanges
+    that assertion at the IdP token endpoint once, at login, for a refresh token and presents the refresh token
+    on every leg 1 instead, which is how a SAML requesting app works at IdPs whose ID-JAG exchange does not take
+    a saml2 subject directly.
+    """
+
+    id_jag_resource_client_id: ReadOnly[str | None]
+    """OAuth client identifier used at the ID-JAG resource authorization server."""
+
+    id_jag_resource_client_secret: str | None  # writable-ok: encrypt_credentials updates this field
+    """OAuth client secret used at the ID-JAG resource authorization server."""
+
     upstream_resource: str | None
     """
     Optional RFC 8707 resource indicator sent on the upstream oauth2 legs (authorize, both token
@@ -360,11 +378,7 @@ def crosses_origin(configured: str, target: str) -> bool:
     b: Final = urlsplit(target)
     port_a: Final = a.port or _DEFAULT_PORTS.get(a.scheme)
     port_b: Final = b.port or _DEFAULT_PORTS.get(b.scheme)
-    if a.scheme == b.scheme and a.hostname == b.hostname and port_a == port_b:
-        return False
-    return not (
-        a.hostname == b.hostname and a.scheme == "http" and port_a == 80 and b.scheme == "https" and port_b == 443
-    )
+    return not redirect_keeps_credentials((a.scheme, a.hostname, port_a), (b.scheme, b.hostname, port_b))
 
 
 def custom_credential_slot(headers: Mapping[str, str] | None) -> str | None:

@@ -25,7 +25,16 @@ _PASS_THROUGH_PROTECTED_HEADERS: Final[frozenset] = frozenset(
 )
 
 # Header name prefix used to block AWS SigV4 signing headers from being overridden.
-_PASS_THROUGH_PROTECTED_HEADER_PREFIXES: Final[tuple] = ("x-amz-",)
+_PASS_THROUGH_PROTECTED_HEADER_PREFIXES: Final[tuple[str, ...]] = ("x-amz-",)
+
+
+def _is_forwarded_pass_through_header(header_name: str) -> bool:
+    if not header_name.lower().startswith(PASS_THROUGH_HEADER_PREFIX):
+        return False
+    forwarded_name: Final = header_name[len(PASS_THROUGH_HEADER_PREFIX) :].lower()
+    return forwarded_name not in _PASS_THROUGH_PROTECTED_HEADERS and not any(
+        forwarded_name.startswith(prefix) for prefix in _PASS_THROUGH_PROTECTED_HEADER_PREFIXES
+    )
 
 
 class BasePassthroughUtils:
@@ -54,6 +63,10 @@ class BasePassthroughUtils:
         merged_params.update(request_query_params)
 
         return merged_params
+
+    @staticmethod
+    def pass_through_prefixed_headers(request_headers: Mapping[str, str]) -> Mapping[str, str]:
+        return {name: value for name, value in request_headers.items() if _is_forwarded_pass_through_header(name)}
 
     @staticmethod
     def forward_headers_from_request(
@@ -134,7 +147,8 @@ class CommonUtils:
         # Handle all patterns in one go - more efficient and cleaner
         patterns: Final = [
             # Custom model with 2 slashes (order matters - do this first)
-            (r"(custom-model)/([a-z0-9.-]+)/([a-z0-9]+)", r"\1%2F\2%2F\3"),
+            (r"(custom-model)/([a-z0-9.:-]+)/([a-z0-9]+)", r"\1%2F\2%2F\3"),
+            (r"(:custom-model-deployment)/", r"\1%2F"),
             # All other resource types with 1 slash
             (r"(:application-inference-profile)/", r"\1%2F"),
             (r"(:inference-profile)/", r"\1%2F"),

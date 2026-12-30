@@ -1,9 +1,12 @@
 import asyncio
 import importlib
+import logging
 import subprocess
 import sys
 import textwrap
 import types
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from contextlib import nullcontext
 from typing import Any, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,13 +18,23 @@ from mcp.types import Tool as MCPTool
 from openai.types.responses.tool_param import Mcp
 
 import litellm
+from litellm._logging import verbose_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._experimental.mcp_server import operations as mcp_operations
+from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.proxy._experimental.mcp_server.faults.list_outcomes import AggregateToolListing
 from litellm.proxy._experimental.mcp_server.mcp_server_manager import ListedToolsCaller, MCPServerManager
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import (
+    LiteLLM_ObjectPermissionTable,
+    LiteLLM_TeamTableCachedObj,
+    LitellmUserRoles,
+    UserAPIKeyAuth,
+)
+from litellm.proxy._experimental.mcp_server.ui_session_utils import GrantedToolsetIds, granted_toolset_ids
+from litellm.proxy.common_utils.user_api_key_cache import object_permission_cache_key
+from litellm.types.mcp_server.mcp_toolset import MCPToolset
 from litellm.proxy.utils import ProxyLogging
 from litellm.responses import main as responses_main
 from litellm.responses.mcp import litellm_proxy_mcp_handler as mcp_handler_module
@@ -950,6 +963,28 @@ async def test_gateway_served_names_matches_alias_server_name_name_access_group_
 
 
 @pytest.mark.asyncio
+async def test_gateway_served_names_leaves_out_a_name_whose_toolset_read_fails() -> None:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import _gateway_served_names
+
+    prisma: Final = MagicMock()
+    prisma.writer_db = prisma.db
+    prisma.db.litellm_mcpservertable.find_many = AsyncMock(return_value=[])
+    prisma.db.litellm_config.find_unique = AsyncMock(return_value=None)
+    prisma.db.litellm_mcptoolsettable.find_first = AsyncMock(side_effect=RuntimeError("toolset table unavailable"))
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", prisma),
+        patch("litellm.proxy.proxy_server.general_settings", {}),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", DualCache()),
+        patch(
+            "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager", MCPServerManager()
+        ),
+    ):
+        served: Final = await _gateway_served_names({"research"}, servers=lambda: ())
+
+    assert served == frozenset()
+
+
+@pytest.mark.asyncio
 async def test_gateway_served_names_matches_server_id_short_prefix_and_alias_case_like_the_gateway():
     from litellm.proxy._experimental.mcp_server.utils import compute_short_server_prefix
     from litellm.responses.mcp.litellm_proxy_mcp_handler import _gateway_served_names
@@ -1433,7 +1468,11 @@ async def test_concurrent_bridge_calls_use_their_own_served_metadata(monkeypatch
     manager: Final = MCPServerManager()
     server: Final = MCPServer(server_id="bridge", name="bridge", transport=MCPTransport.http, url="http://upstream")
     manager.registry = {server.server_id: server}
-    user: Final = UserAPIKeyAuth(api_key="sk-bridge", user_id="bridge-user")
+    user: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        user_id="bridge-user",
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-bridge", mcp_servers=["bridge"]),
+    )
     upstream: Final = [
         MCPTool(
             name="echo",
@@ -1498,7 +1537,9 @@ def _toolset_gateway_manager(toolset_id: str, server_id: str) -> types.SimpleNam
     return types.SimpleNamespace(
         catalog=types.SimpleNamespace(operation=nullcontext),
         get_registry=MagicMock(return_value={}),
-        get_allowed_mcp_servers=AsyncMock(return_value=[]),
+        get_allowed_mcp_servers=AsyncMock(return_value=[server_id]),
+        expand_permission_list=list,
+        expand_tool_permissions=lambda permissions: dict(permissions or {}),
         get_mcp_servers_from_ids=MagicMock(return_value=[]),
         get_mcp_server_by_name=MagicMock(return_value=None),
         get_toolset_by_name_cached=AsyncMock(return_value=types.SimpleNamespace(toolset_id=toolset_id)),
@@ -1558,6 +1599,10 @@ async def test_apply_toolset_permissions_pins_the_auth_to_explicit_grants_only(m
 
     fake_manager = types.SimpleNamespace(
         resolve_toolset_tool_permissions=AsyncMock(return_value={"srv-1": ["add"]}),
+        get_allowed_mcp_servers=AsyncMock(return_value=["srv-1"]),
+        expand_permission_list=list,
+        get_mcp_servers_from_ids=lambda ids: [],
+        expand_tool_permissions=lambda permissions: dict(permissions or {}),
     )
     monkeypatch.setattr(
         "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager",
@@ -1574,3 +1619,894 @@ async def test_apply_toolset_permissions_pins_the_auth_to_explicit_grants_only(m
     assert scoped.object_permission is not None
     assert scoped.object_permission.mcp_servers == ["srv-1"]
     assert scoped.object_permission.mcp_tool_permissions == {"srv-1": ["add"]}
+
+
+@pytest.mark.asyncio
+async def test_apply_toolset_permissions_keeps_a_tool_grant_keyed_by_server_name(monkeypatch: pytest.MonkeyPatch):
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+    from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
+
+    names: Final = {"calc": "srv-1"}
+    fake_manager = types.SimpleNamespace(
+        resolve_toolset_tool_permissions=AsyncMock(return_value={"srv-1": ["add"]}),
+        get_allowed_mcp_servers=AsyncMock(return_value=["srv-1"]),
+        expand_permission_list=lambda ids: [names.get(i, i) for i in ids],
+        get_mcp_servers_from_ids=lambda ids: [],
+        expand_tool_permissions=lambda permissions: {names.get(k, k): v for k, v in (permissions or {}).items()},
+    )
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager",
+        fake_manager,
+    )
+    monkeypatch.setattr(MCPRequestHandler, "get_allowed_tools_for_server", AsyncMock(return_value=None))
+    granted: Final = LiteLLM_ObjectPermissionTable(
+        object_permission_id="op-1", mcp_servers=["calc"], mcp_tool_permissions={"calc": ["read"]}
+    )
+
+    scoped = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"],
+        resolved_mcp_servers=[],
+        user_api_key_auth=UserAPIKeyAuth(api_key=STUB_KEY, user_id="u1", object_permission=granted),
+    )
+
+    assert scoped.object_permission is not None
+    assert sorted(scoped.object_permission.mcp_tool_permissions["srv-1"]) == ["add", "read"]
+
+
+TOOLSET_ROWS: Final = (
+    MCPToolset(
+        toolset_id="ts-granted", toolset_name="team-toolset", tools=[{"server_id": "srv-1", "tool_name": "add"}]
+    ),
+    MCPToolset(
+        toolset_id="ts-other", toolset_name="other-toolset", tools=[{"server_id": "srv-2", "tool_name": "lookup"}]
+    ),
+    MCPToolset(toolset_id="ts-shouty", toolset_name="CALC", tools=[{"server_id": "srv-2", "tool_name": "lookup"}]),
+    MCPToolset(toolset_id="ts-group", toolset_name="reference", tools=[{"server_id": "srv-1", "tool_name": "add"}]),
+    MCPToolset(
+        toolset_id="ts-prefixed",
+        toolset_name="prefixed-toolset",
+        tools=[{"server_id": "srv-1", "tool_name": "add"}, {"server_id": "srv-1", "tool_name": "calc-subtract"}],
+    ),
+    MCPToolset(
+        toolset_id="ts-subtract",
+        toolset_name="subtract-toolset",
+        tools=[{"server_id": "srv-1", "tool_name": "subtract"}],
+    ),
+)
+
+
+GATEWAY_SERVERS: Final = (
+    MCPServer(server_id="srv-1", name="calc", alias="calc", transport=MCPTransport.http, access_groups=["wiki"]),
+    MCPServer(server_id="srv-2", name="docs", alias="docs", transport=MCPTransport.http, access_groups=["reference"]),
+)
+
+
+UPSTREAM_TOOLS: Final = MappingProxyType(
+    {
+        "calc": (
+            MCPTool(name="add", inputSchema={"type": "object"}),
+            MCPTool(name="subtract", inputSchema={"type": "object"}),
+        ),
+        "docs": (MCPTool(name="lookup", inputSchema={"type": "object"}),),
+    }
+)
+
+
+def _toolset_table(lookup_error: Exception | None = None) -> types.SimpleNamespace:
+    async def find_first(*, where: Mapping[str, str]) -> MCPToolset | None:
+        if lookup_error is not None:
+            raise lookup_error
+        return next((row for row in TOOLSET_ROWS if row.toolset_name == where["toolset_name"]), None)
+
+    async def find_many(*, where: Mapping[str, Mapping[str, Sequence[str]]]) -> list[MCPToolset]:
+        return [row for row in TOOLSET_ROWS if row.toolset_id in where["toolset_id"]["in"]]
+
+    return types.SimpleNamespace(find_first=find_first, find_many=find_many)
+
+
+async def _listing_through_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    user_api_key_auth: UserAPIKeyAuth,
+    mcp_tools: Sequence[Mapping[str, object]],
+    granted_toolsets: GrantedToolsetIds,
+    toolset_table: types.SimpleNamespace | None = None,
+    agent_permission: LiteLLM_ObjectPermissionTable | None = None,
+    servers: Sequence[MCPServer] = GATEWAY_SERVERS,
+) -> tuple[list[MCPTool], list[str]]:
+    async def upstream_listing(_client: object, server_name: str) -> list[MCPTool]:
+        return list(UPSTREAM_TOOLS[server_name])
+
+    manager: Final = MCPServerManager()
+    manager.registry = {server.server_id: server for server in servers}
+    manager.config_mcp_servers = dict(manager.registry)
+    manager.create_mcp_client = AsyncMock(return_value=object())
+    manager._fetch_tools_with_timeout = AsyncMock(side_effect=upstream_listing)
+    tables: Final = types.SimpleNamespace(litellm_mcptoolsettable=toolset_table or _toolset_table())
+    monkeypatch.setattr("litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", types.SimpleNamespace(db=tables, writer_db=tables))
+    cache: Final = DualCache()
+    named_in_entries: Final = {str(tool.get("server_url", "")).rsplit("/", 1)[-1] for tool in mcp_tools}
+    team_toolsets: Final = [row.toolset_id for row in TOOLSET_ROWS if row.toolset_name in named_in_entries]
+    await cache.async_set_cache(
+        key="team_id:team-1",
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="team-1",
+            object_permission=(
+                LiteLLM_ObjectPermissionTable(object_permission_id="op-team", mcp_toolsets=team_toolsets)
+                if team_toolsets
+                else None
+            ),
+        ),
+    )
+    if agent_permission is not None:
+        await cache.async_set_cache(
+            key=f"agent_object_permission_id:{user_api_key_auth.agent_id}",
+            value=agent_permission.object_permission_id,
+        )
+        await cache.async_set_cache(
+            key=object_permission_cache_key(agent_permission.object_permission_id), value=agent_permission
+        )
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {"supported_db_objects": []})
+    try:
+        return await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
+            user_api_key_auth=user_api_key_auth,
+            mcp_tools_with_litellm_proxy=mcp_tools,
+            granted_toolsets=granted_toolsets,
+        )
+    finally:
+        for server in servers:
+            manager._drop_listed_tools(server.server_id)
+
+
+def _team_grants(*toolset_ids: str) -> GrantedToolsetIds:
+    async def team_permission(context: UserAPIKeyAuth) -> LiteLLM_ObjectPermissionTable:
+        return LiteLLM_ObjectPermissionTable(object_permission_id="op-team", mcp_toolsets=list(toolset_ids))
+
+    async def granted_through_team(context: UserAPIKeyAuth) -> frozenset[str]:
+        return await granted_toolset_ids(context, team_object_permission=team_permission, require_key_access=False)
+
+    return granted_through_team
+
+
+async def _calls_the_gateway_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    labeled_server_urls: Mapping[str, str],
+    allowed_label: str,
+    called: tuple[str, ...],
+    unresolvable_tools: Mapping[str, str] = MappingProxyType({}),
+) -> tuple[str, ...]:
+    return await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="sk-team", team_id="team-1", user_role=LitellmUserRoles.INTERNAL_USER),
+        [{"type": "mcp", "server_label": label, "server_url": url} for label, url in labeled_server_urls.items()],
+        allowed_label,
+        called,
+        unresolvable_tools,
+    )
+
+
+async def _calls_the_entries_run(
+    monkeypatch: pytest.MonkeyPatch,
+    user: UserAPIKeyAuth,
+    mcp_tools: Sequence[Mapping[str, object]],
+    allowed_label: str,
+    called: tuple[str, ...],
+    unresolvable_tools: Mapping[str, str] = MappingProxyType({}),
+    servers: Sequence[MCPServer] = GATEWAY_SERVERS,
+    granted_toolsets: tuple[str, ...] = ("ts-granted",),
+) -> tuple[str, ...]:
+    tools, server_names = await _listing_through_the_gateway(
+        monkeypatch, user, mcp_tools, _team_grants(*granted_toolsets), servers=servers
+    )
+    _deduplicated, tool_server_map = LiteLLM_Proxy_MCP_Handler._deduplicate_mcp_tools(tools, server_names)
+    tool_choice: Final = {
+        "type": "allowed_tools",
+        "mode": "auto",
+        "tools": [{"type": "mcp", "server_label": allowed_label}],
+    }
+    gateway: Final = await LiteLLM_Proxy_MCP_Handler.gateway_tools(
+        tool_choice, {**tool_server_map, **unresolvable_tools}, mcp_tools, user, _team_grants(*granted_toolsets)
+    )
+    return tuple(
+        name
+        for name in called
+        if LiteLLM_Proxy_MCP_Handler.tool_calls_to_run(
+            ({"type": "function_call", "name": name, "call_id": f"call_{name}", "arguments": "{}"},),
+            tool_choice,
+            gateway,
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("labeled_server_urls", "allowed_label", "runs"),
+    [
+        ({"team": "litellm_proxy/mcp/team-toolset", "docs": "litellm_proxy/mcp/docs"}, "team", ("calc-add",)),
+        ({"team": "litellm_proxy/mcp/team-toolset", "docs": "litellm_proxy/mcp/docs"}, "docs", ()),
+        ({"team": "litellm_proxy/mcp/team-toolset", "other": "litellm_proxy/mcp/other-toolset"}, "other", ()),
+    ],
+    ids=["granted_toolset", "server_beside_a_toolset_the_key_does_not_hold", "ungranted_toolset"],
+)
+async def test_an_mcp_entry_allows_only_the_tools_its_labels_toolset_or_server_serves(
+    monkeypatch: pytest.MonkeyPatch,
+    labeled_server_urls: Mapping[str, str],
+    allowed_label: str,
+    runs: tuple[str, ...],
+):
+    ran: Final = await _calls_the_gateway_runs(
+        monkeypatch, labeled_server_urls, allowed_label, ("calc-add", "docs-lookup")
+    )
+
+    assert ran == runs
+
+
+_READER_AND_WRITER_ON_CALC: Final = (
+    {"type": "mcp", "server_label": "reader", "server_url": "litellm_proxy/mcp/calc", "allowed_tools": ["add"]},
+    {"type": "mcp", "server_label": "writer", "server_url": "litellm_proxy/mcp/calc", "allowed_tools": ["subtract"]},
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entries", "allowed_label", "runs"),
+    [
+        (_READER_AND_WRITER_ON_CALC, "reader", ("calc-add",)),
+        (_READER_AND_WRITER_ON_CALC, "writer", ("calc-subtract",)),
+        (
+            ({"type": "mcp", "server_label": "all", "server_url": "litellm_proxy", "allowed_tools": ["add"]},),
+            "all",
+            ("calc-add",),
+        ),
+    ],
+    ids=["reader_on_a_shared_server", "writer_on_a_shared_server", "whole_gateway"],
+)
+async def test_an_mcp_entry_allows_only_the_tools_its_own_allowed_tools_lists(
+    monkeypatch: pytest.MonkeyPatch,
+    entries: tuple[Mapping[str, object], ...],
+    allowed_label: str,
+    runs: tuple[str, ...],
+):
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="sk-team",
+            team_id="team-1",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-key", mcp_servers=["srv-1"]),
+        ),
+        entries,
+        allowed_label,
+        ("calc-add", "calc-subtract", "ghost-remove"),
+        MappingProxyType({"ghost-remove": "ghost"}),
+    )
+
+    assert ran == runs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("allowed_tools", "runs"), [(["add"], ("calc-add",)), (["subtract"], ())])
+async def test_a_toolset_entry_allows_only_the_toolset_tools_its_own_allowed_tools_lists(
+    monkeypatch: pytest.MonkeyPatch, allowed_tools: list[str], runs: tuple[str, ...]
+):
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="sk-team", team_id="team-1", user_role=LitellmUserRoles.INTERNAL_USER),
+        (
+            {
+                "type": "mcp",
+                "server_label": "team",
+                "server_url": "litellm_proxy/mcp/team-toolset",
+                "allowed_tools": allowed_tools,
+            },
+        ),
+        "team",
+        ("calc-add", "calc-subtract"),
+    )
+
+    assert ran == runs
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_label_allows_no_tool_whose_prefixed_name_only_matches_a_tool_the_toolset_grants(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(api_key="sk-team", team_id="team-1", user_role=LitellmUserRoles.INTERNAL_USER),
+        (
+            {"type": "mcp", "server_label": "team", "server_url": "litellm_proxy/mcp/prefixed-toolset"},
+            {"type": "mcp", "server_label": "writer", "server_url": "litellm_proxy/mcp/subtract-toolset"},
+        ),
+        "team",
+        ("calc-add", "calc-subtract"),
+        granted_toolsets=("ts-prefixed", "ts-subtract"),
+    )
+
+    assert ran == ("calc-add",)
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_entry_allows_a_tool_its_allowed_tools_names_by_display_name(monkeypatch: pytest.MonkeyPatch):
+    calc_showing_add_as_plus: Final = GATEWAY_SERVERS[0].model_copy(
+        update={"tool_name_to_display_name": {"add": "plus"}}
+    )
+
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="sk-team",
+            team_id="team-1",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-key", mcp_servers=["srv-1"]),
+        ),
+        ({"type": "mcp", "server_label": "reader", "server_url": "litellm_proxy/mcp/calc", "allowed_tools": ["plus"]},),
+        "reader",
+        ("plus", "calc-subtract"),
+        servers=(calc_showing_add_as_plus, GATEWAY_SERVERS[1]),
+    )
+
+    assert ran == ("plus",)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_url", ["litellm_proxy/mcp/calc", "litellm_proxy"], ids=["one_server", "whole_gateway"])
+async def test_an_mcp_entry_allows_no_tool_whose_hyphenated_display_name_ends_in_a_name_it_lists(
+    monkeypatch: pytest.MonkeyPatch, server_url: str
+):
+    calc_showing_add_as_not_subtract: Final = GATEWAY_SERVERS[0].model_copy(
+        update={"tool_name_to_display_name": {"add": "not-subtract"}}
+    )
+
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="sk-team",
+            team_id="team-1",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-key", mcp_servers=["srv-1", "srv-2"]
+            ),
+        ),
+        ({"type": "mcp", "server_label": "reader", "server_url": server_url, "allowed_tools": ["subtract"]},),
+        "reader",
+        ("not-subtract", "calc-subtract"),
+        servers=(calc_showing_add_as_not_subtract, GATEWAY_SERVERS[1]),
+    )
+
+    assert ran == ("calc-subtract",)
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_entry_allows_no_tool_whose_display_name_carries_a_server_prefix_before_a_name_it_lists(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    calc_showing_add_as_srv_1_subtract: Final = GATEWAY_SERVERS[0].model_copy(
+        update={"tool_name_to_display_name": {"add": "srv-1-subtract"}}
+    )
+
+    ran: Final = await _calls_the_entries_run(
+        monkeypatch,
+        UserAPIKeyAuth(
+            api_key="sk-team",
+            team_id="team-1",
+            user_role=LitellmUserRoles.INTERNAL_USER,
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-key", mcp_servers=["srv-1", "srv-2"]
+            ),
+        ),
+        (
+            {
+                "type": "mcp",
+                "server_label": "reader",
+                "server_url": "litellm_proxy/mcp/calc",
+                "allowed_tools": ["subtract"],
+            },
+            {
+                "type": "mcp",
+                "server_label": "writer",
+                "server_url": "litellm_proxy/mcp/calc",
+                "allowed_tools": ["srv-1-subtract"],
+            },
+        ),
+        "reader",
+        ("srv-1-subtract", "calc-subtract"),
+        servers=(calc_showing_add_as_srv_1_subtract, GATEWAY_SERVERS[1]),
+    )
+
+    assert ran == ("calc-subtract",)
+
+
+@pytest.mark.asyncio
+async def test_an_mcp_entry_allows_no_call_on_a_server_the_gateway_cannot_resolve(monkeypatch: pytest.MonkeyPatch):
+    ran: Final = await _calls_the_gateway_runs(
+        monkeypatch,
+        {"team": "litellm_proxy/mcp/team-toolset"},
+        "team",
+        ("calc-add", "ghost-add"),
+        MappingProxyType({"ghost-add": "ghost"}),
+    )
+
+    assert ran == ("calc-add",)
+
+
+async def _install_named_server_registry(monkeypatch: pytest.MonkeyPatch) -> MCPServerManager:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    manager: Final = MCPServerManager()
+    manager.registry = {
+        server_id: MCPServer(
+            server_id=server_id, name=f"{server_id[3:]}-name", transport=MCPTransport.http, url="http://a"
+        )
+        for server_id in ("id-direct", "id-team", "id-key-toolset", "id-toolset", "id-other")
+    }
+    manager.config_mcp_servers = {
+        "id-group": MCPServer(
+            server_id="id-group", name="group-name", transport=MCPTransport.http, url="http://b", access_groups=["grp"]
+        ),
+        "id-open": MCPServer(
+            server_id="id-open", name="open-name", transport=MCPTransport.http, url="http://c", allow_all_keys=True
+        ),
+    }
+    cache: Final = UserApiKeyCache()
+    await cache.async_set_cache(key="toolset_perms:ts-1", value={"id-toolset": ["add"]})
+    await cache.async_set_cache(key="toolset_perms:ts-key", value={"id-key-toolset": ["read"]})
+    await cache.async_set_cache(
+        key="toolset_perms:ts-1,ts-key", value={"id-toolset": ["add"], "id-key-toolset": ["read"]}
+    )
+    await cache.async_set_cache(
+        key="team_id:t1",
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t1",
+            object_permission=LiteLLM_ObjectPermissionTable(
+                object_permission_id="op-team", mcp_servers=["id-team"], mcp_toolsets=["ts-1"]
+            ),
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    await cache.async_set_cache(
+        key="team_id:t2",
+        value=LiteLLM_TeamTableCachedObj(
+            team_id="t2",
+            object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-team-2", mcp_servers=["id-team"]),
+        ),
+        model_type=LiteLLM_TeamTableCachedObj,
+    )
+    monkeypatch.setattr("litellm.proxy._experimental.mcp_server.mcp_server_manager.global_mcp_server_manager", manager)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
+    monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_request_holding_none_of_its_servers_lists_none_of_the_team_servers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    team_key: Final = UserAPIKeyAuth(api_key=STUB_KEY, team_id="t2")
+    assert sorted(await manager.get_allowed_mcp_servers(team_key)) == ["id-open", "id-team"]
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=["other-name"], user_api_key_auth=team_key
+    )
+
+    assert await manager.get_allowed_mcp_servers(scoped) == []
+
+
+@pytest.mark.parametrize(
+    ("requested", "key_tools", "kept"),
+    [
+        (None, None, None),
+        (["add"], None, ["add"]),
+        (None, ["read"], ["read"]),
+        (["add", "read"], ["read"], ["read"]),
+        (["*", "add"], ["read", "add"], ["read", "add"]),
+        (["add"], ["*"], ["add"]),
+    ],
+    ids=["no-limits", "request-only", "key-only", "both", "wildcard-request", "wildcard-key"],
+)
+def test_toolset_tool_grants_are_narrowed_to_what_the_key_may_call(
+    requested: list[str] | None, key_tools: list[str] | None, kept: list[str] | None
+) -> None:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import _tools_within
+
+    assert _tools_within(requested, key_tools) == kept
+
+
+STUB_KEY: Final = "key-a"
+STUB_ADMIN_KEY: Final = "key-admin"
+
+
+def _key_with(**permission: list[str]) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        object_permission=LiteLLM_ObjectPermissionTable(object_permission_id="op-key", **permission),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "named", "lookup_fails", "servers"),
+    [
+        (
+            _key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]),
+            ["direct-name", "other-name", "nope"],
+            False,
+            ["id-direct", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=[], mcp_access_groups=["grp"], mcp_toolsets=["ts-1"]),
+            ["group-name", "other-name"],
+            False,
+            ["id-group", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=[], mcp_access_groups=["grp"], mcp_toolsets=["ts-1"]),
+            ["grp"],
+            False,
+            ["id-group", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]),
+            ["grp"],
+            False,
+            ["id-toolset"],
+        ),
+        (
+            UserAPIKeyAuth(api_key=STUB_KEY, team_id="t1"),
+            ["team-name", "other-name"],
+            False,
+            ["id-team", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=[], mcp_toolsets=["ts-key", "ts-1"]),
+            ["key-toolset-name"],
+            False,
+            ["id-key-toolset", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=[], mcp_toolsets=["ts-1"]),
+            ["open-name", "other-name"],
+            False,
+            ["id-open", "id-toolset"],
+        ),
+        (
+            _key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]),
+            ["other-name", "id-other", "nope"],
+            False,
+            ["id-toolset"],
+        ),
+        (
+            UserAPIKeyAuth(api_key=STUB_ADMIN_KEY, user_role=LitellmUserRoles.PROXY_ADMIN),
+            ["other-name", "nope"],
+            False,
+            ["id-other", "id-toolset"],
+        ),
+        (_key_with(mcp_servers=["no-mcp-servers"], mcp_toolsets=["ts-1"]), ["direct-name"], False, ["no-mcp-servers"]),
+        (_key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]), ["direct-name"], True, ["no-mcp-servers"]),
+    ],
+    ids=[
+        "held_directly",
+        "held_through_an_access_group",
+        "named_access_group_held",
+        "named_access_group_not_held",
+        "held_through_the_team",
+        "held_through_its_own_toolset",
+        "open_to_every_key",
+        "not_held",
+        "master_key",
+        "no_mcp_servers_key_gets_no_servers",
+        "held_lookup_fails",
+    ],
+)
+async def test_apply_toolset_permissions_adds_only_named_servers_the_key_holds(
+    monkeypatch: pytest.MonkeyPatch, key: UserAPIKeyAuth, named: list[str], lookup_fails: bool, servers: list[str]
+) -> None:
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    if lookup_fails:
+        monkeypatch.setattr(manager, "get_allowed_mcp_servers", AsyncMock(side_effect=RuntimeError("lookup failed")))
+    warnings: Final[list[logging.LogRecord]] = []
+    collector: Final = logging.Handler(level=logging.WARNING)
+    collector.emit = warnings.append  # type: ignore[method-assign]
+    verbose_logger.addHandler(collector)
+    try:
+        scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+            resolved_toolset_ids=["ts-1"], resolved_mcp_servers=named, user_api_key_auth=key
+        )
+    finally:
+        verbose_logger.removeHandler(collector)
+
+    assert [r.getMessage() for r in warnings] == (
+        ["Could not resolve the MCP servers the key holds: lookup failed"] if lookup_fails else []
+    )
+
+    assert scoped.object_permission is not None
+    assert sorted(scoped.object_permission.mcp_servers) == servers
+    assert not scoped.object_permission.mcp_access_groups
+    assert scoped.mcp_explicit_grants_only is True
+
+
+@pytest.mark.asyncio
+async def test_listing_next_to_a_toolset_keeps_the_tool_limits_the_key_holds_through_another_toolset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _install_named_server_registry(monkeypatch)
+    key: Final = _key_with(mcp_servers=[], mcp_toolsets=["ts-key"])
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=["key-toolset-name"], user_api_key_auth=key
+    )
+
+    assert await MCPRequestHandler.get_allowed_tools_for_server("id-key-toolset", scoped) == ["read"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_refuses_a_server_the_key_does_not_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.should_load_db_object", lambda _object_type: False)
+    client: Final = AsyncMock()
+    client.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ran")])
+    manager.create_mcp_client = AsyncMock(return_value=client)
+    manager._fetch_tools_with_timeout = AsyncMock(return_value=[MCPTool(name="add", inputSchema={"type": "object"})])
+
+    key: Final = _key_with(mcp_servers=["id-direct"])
+    await manager._get_tools_from_server(manager.registry["id-other"], user_api_key_auth=key, record_listing=True)
+
+    try:
+        results: Final = await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map={"id-other-add": "id-other"},
+            tool_calls=[{"type": "function_call", "name": "id-other-add", "arguments": "{}", "call_id": "c1"}],
+            user_api_key_auth=key,
+        )
+    finally:
+        manager._drop_listed_tools("id-other")
+
+    client.call_tool.assert_not_awaited()
+    assert [entry["result"] for entry in results] == ["Tool call failed: User not allowed to call this tool."]
+
+
+@pytest.mark.asyncio
+async def test_toolset_url_next_to_server_urls_lists_only_the_toolset_and_the_held_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.server._get_tools_from_mcp_servers",
+        AsyncMock(return_value=AggregateToolListing(tools=[], outcomes={})),
+    )
+    await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr(proxy_server, "should_load_db_object", lambda _object_type: False)
+    await proxy_server.user_api_key_cache.async_set_cache(
+        key="toolset_name:team-toolset",
+        value=MCPToolset(toolset_id="ts-1", toolset_name="team-toolset").model_dump(mode="json"),
+    )
+
+    async def granted(context: UserAPIKeyAuth) -> frozenset[str]:
+        return frozenset({"ts-1"})
+
+    _, server_names = await LiteLLM_Proxy_MCP_Handler._get_mcp_tools_from_manager(
+        user_api_key_auth=_key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"]),
+        mcp_tools_with_litellm_proxy=[
+            {"type": "mcp", "server_url": f"litellm_proxy/mcp/{name}"}
+            for name in ("team-toolset", "direct-name", "other-name")
+        ],
+        granted_toolsets=granted,
+    )
+
+    assert sorted(server_names) == ["direct-name", "toolset-name"]
+
+
+@pytest.mark.asyncio
+async def test_a_server_named_next_to_a_toolset_keeps_every_tool_the_key_may_call_there(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    await _install_named_server_registry(monkeypatch)
+    key_tools: Final = {"id-direct": ["read", "write"]}
+    monkeypatch.setattr(
+        MCPRequestHandler,
+        "get_allowed_tools_for_server",
+        AsyncMock(side_effect=lambda server_id, _auth: key_tools.get(server_id)),
+    )
+    key: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-key",
+            mcp_servers=["id-direct"],
+            mcp_tool_permissions={"id-direct": ["write"]},
+            mcp_toolsets=["ts-1"],
+        ),
+    )
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=["direct-name"], user_api_key_auth=key
+    )
+
+    assert scoped.object_permission is not None
+    assert sorted(scoped.object_permission.mcp_tool_permissions["id-direct"]) == ["read", "write"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("toolset_servers", "named", "held"), [(["grp"], [], set()), ([], ["grp"], {"id-group"})])
+async def test_only_names_from_the_request_are_read_as_access_groups(
+    monkeypatch: pytest.MonkeyPatch, toolset_servers: list[str], named: list[str], held: set[str]
+) -> None:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import _servers_the_key_holds
+
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    key: Final = _key_with(mcp_servers=[], mcp_access_groups=["grp"], mcp_toolsets=["ts-1"])
+
+    in_toolset, by_name = await _servers_the_key_holds(manager, toolset_servers, named, key)
+    assert in_toolset | by_name == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("group_servers", "kept"), [(["id-other"], {"id-other": ["read"]}), ([], {})])
+async def test_a_group_granted_server_outside_the_request_keeps_the_key_tool_limit(
+    monkeypatch: pytest.MonkeyPatch, group_servers: list[str], kept: dict[str, list[str]]
+) -> None:
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr(
+        MCPRequestHandler, "_get_key_access_group_mcp_server_extras", AsyncMock(return_value=group_servers)
+    )
+    key: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-key",
+            mcp_servers=["id-other"],
+            mcp_tool_permissions={"id-other": ["read"]},
+            mcp_toolsets=["ts-1"],
+        ),
+    )
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=[], user_api_key_auth=key
+    )
+
+    assert scoped.object_permission is not None
+    assert scoped.object_permission.mcp_servers == ["id-toolset"]
+    assert {k: v for k, v in scoped.object_permission.mcp_tool_permissions.items() if k != "id-toolset"} == kept
+
+
+@pytest.mark.asyncio
+async def test_a_named_server_wins_over_an_access_group_of_the_same_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import _servers_the_key_holds
+
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    manager.config_mcp_servers["id-group"].access_groups = ["direct-name"]
+    key: Final = _key_with(mcp_servers=["id-direct", "id-group"], mcp_toolsets=["ts-1"])
+
+    assert await _servers_the_key_holds(manager, [], ["direct-name"], key) == (frozenset(), {"id-direct"})
+
+
+@pytest.mark.asyncio
+async def test_a_server_named_and_in_the_toolset_offers_every_tool_the_key_may_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr(
+        MCPRequestHandler,
+        "get_allowed_tools_for_server",
+        AsyncMock(side_effect=lambda server_id, _auth: ["add", "subtract"] if server_id == "id-toolset" else None),
+    )
+    key: Final = _key_with(mcp_servers=["id-toolset"], mcp_toolsets=["ts-1"])
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=["toolset-name"], user_api_key_auth=key
+    )
+
+    assert scoped.object_permission is not None
+    assert sorted(scoped.object_permission.mcp_tool_permissions["id-toolset"]) == ["add", "subtract"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("named", ["DIRECT-NAME", "direct-name"])
+async def test_a_named_server_matches_the_way_the_gateway_reads_names(
+    monkeypatch: pytest.MonkeyPatch, named: str
+) -> None:
+    from litellm.responses.mcp.litellm_proxy_mcp_handler import _servers_the_key_holds
+
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    manager.registry["id-direct"].server_name = "direct-name"
+    key: Final = _key_with(mcp_servers=["id-direct"], mcp_toolsets=["ts-1"])
+
+    assert await _servers_the_key_holds(manager, [], [named], key) == (frozenset(), {"id-direct"})
+
+
+@pytest.mark.asyncio
+async def test_a_toolset_grant_keyed_by_server_name_still_limits_its_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr(manager, "resolve_toolset_tool_permissions", AsyncMock(return_value={"toolset-name": ["add"]}))
+    key: Final = _key_with(mcp_servers=["id-toolset"], mcp_toolsets=["ts-1"])
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=[], user_api_key_auth=key
+    )
+
+    assert scoped.object_permission is not None
+    assert scoped.object_permission.mcp_tool_permissions == {"id-toolset": ["add"]}
+
+
+@pytest.mark.asyncio
+async def test_a_dashboard_session_resolves_held_servers_as_the_signed_in_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    await _install_named_server_registry(monkeypatch)
+    signed_in_user: Final = _key_with(mcp_servers=["id-toolset"], mcp_toolsets=["ts-1"])
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.ui_session_utils.acting_user_auth",
+        AsyncMock(return_value=signed_in_user),
+    )
+    dashboard_session: Final = _key_with(mcp_servers=["no-mcp-servers"], mcp_toolsets=["ts-1"])
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=[], user_api_key_auth=dashboard_session
+    )
+
+    assert scoped.object_permission is not None
+    assert scoped.object_permission.mcp_servers == ["id-toolset"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_calls_runs_a_tool_the_signed_in_dashboard_user_holds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager: Final = await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr("litellm.proxy.proxy_server.should_load_db_object", lambda _object_type: False)
+    monkeypatch.setattr(
+        "litellm.proxy._experimental.mcp_server.ui_session_utils.acting_user_auth",
+        AsyncMock(return_value=_key_with(mcp_servers=["id-other"])),
+    )
+    client: Final = AsyncMock()
+    client.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ran")])
+    manager.create_mcp_client = AsyncMock(return_value=client)
+    manager._fetch_tools_with_timeout = AsyncMock(return_value=[MCPTool(name="add", inputSchema={"type": "object"})])
+    signed_in_user: Final = _key_with(mcp_servers=["id-other"])
+    await manager._get_tools_from_server(
+        manager.registry["id-other"], user_api_key_auth=signed_in_user, record_listing=True
+    )
+
+    try:
+        await LiteLLM_Proxy_MCP_Handler.execute_tool_calls(
+            tool_server_map={"id-other-add": "id-other"},
+            tool_calls=[{"type": "function_call", "name": "id-other-add", "arguments": "{}", "call_id": "c1"}],
+            user_api_key_auth=_key_with(mcp_servers=["no-mcp-servers"]),
+        )
+    finally:
+        manager._drop_listed_tools("id-other")
+
+    client.call_tool.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("group_servers", "groups_kept"), [([], []), (["id-other"], ["ag-1"])])
+async def test_access_groups_that_grant_no_server_are_dropped_from_the_scoped_request(
+    monkeypatch: pytest.MonkeyPatch, group_servers: list[str], groups_kept: list[str]
+) -> None:
+    from litellm.proxy._experimental.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
+
+    await _install_named_server_registry(monkeypatch)
+    monkeypatch.setattr(
+        MCPRequestHandler,
+        "_get_key_access_group_mcp_server_extras",
+        AsyncMock(return_value=group_servers),
+    )
+    key: Final = UserAPIKeyAuth(
+        api_key=STUB_KEY,
+        access_group_ids=["ag-1"],
+        object_permission=LiteLLM_ObjectPermissionTable(
+            object_permission_id="op-key", mcp_servers=["id-toolset"], mcp_toolsets=["ts-1"]
+        ),
+    )
+
+    scoped: Final = await LiteLLM_Proxy_MCP_Handler._apply_toolset_permissions(
+        resolved_toolset_ids=["ts-1"], resolved_mcp_servers=[], user_api_key_auth=key
+    )
+
+    assert (scoped.access_group_ids or []) == groups_kept

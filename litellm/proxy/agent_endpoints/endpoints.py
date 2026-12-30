@@ -21,6 +21,7 @@ from typing_extensions import ReadOnly, Required, assert_never
 
 import litellm
 from litellm._logging import verbose_proxy_logger
+from litellm.constants import AGENT_HEALTH_CHECK_GATHER_TIMEOUT_SECONDS, AGENT_HEALTH_CHECK_TIMEOUT_SECONDS
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -66,7 +67,7 @@ from litellm.proxy.agent_endpoints.kill_switch import (
 from litellm.proxy.agent_endpoints.managed_identity import raise_identity_failure
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.rbac_utils import check_feature_access_for_user
-from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity
+from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
 from litellm.types.agents import (
@@ -228,10 +229,6 @@ def _check_agent_management_permission(user_api_key_dict: UserAPIKeyAuth) -> Non
         )
 
 
-AGENT_HEALTH_CHECK_TIMEOUT_SECONDS: Final = float(os.environ.get("LITELLM_AGENT_HEALTH_CHECK_TIMEOUT", "5.0"))
-AGENT_HEALTH_CHECK_GATHER_TIMEOUT_SECONDS = float(os.environ.get("LITELLM_AGENT_HEALTH_CHECK_GATHER_TIMEOUT", "30.0"))
-
-
 class _AgentHealthResult(TypedDict, total=False):
     agent_id: Required[str]
     healthy: Required[bool]
@@ -364,10 +361,12 @@ async def resolve_agent_daily_activity_scope(
         prisma_client=prisma_client,
     )
 
-    agent_records: Final = (
-        await agents_table(prisma_client).find_many(where={})
+    agent_records: Final = await unless_database_fails(
+        agents_table(prisma_client).find_many(where={})
         if resolved_agent_ids is None
-        else await find_many_in(agents_table(prisma_client), "agent_id", resolved_agent_ids)
+        else find_many_in(agents_table(prisma_client), "agent_id", resolved_agent_ids),
+        (),
+        "its agent names",
     )
     agent_metadata: Final[Mapping[str, dict[str, object]]] = MappingProxyType(
         {agent.agent_id: {"agent_name": agent.agent_name} for agent in agent_records}
