@@ -2488,13 +2488,28 @@ class TestVertexCredentialsSource:
             pytest.param("\n".join(_ENCODED_VERTEX_KEY[i : i + 64] for i in range(0, len(_ENCODED_VERTEX_KEY), 64)), id="wrapped"),
         ],
     )
-    def test_base64_encoded_credentials_are_named_and_kept_out_of_the_log(self, encoded, caplog):
-        with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
-            with pytest.raises(ValueError, match="is base64-encoded JSON") as exc_info:
-                VertexBase().load_auth(credentials=encoded, project_id="p")
+    def test_base64_encoded_credentials_load_and_are_kept_out_of_the_log(self, encoded, caplog):
+        """h2o: upstream refuses this form, but h2oGPT deployments configure their key with ``base64 -w 0``."""
+        vertex_base = VertexBase()
+        mock_creds = MagicMock()
+        mock_creds.project_id = "from-key"
 
-        assert _ENCODED_VERTEX_KEY[8:40] not in str(exc_info.value)
+        with (
+            caplog.at_level(logging.DEBUG, logger="LiteLLM"),
+            patch.object(vertex_base, "_credentials_from_service_account", return_value=mock_creds) as from_sa,
+            patch.object(vertex_base, "refresh_auth"),
+        ):
+            creds, project_id = vertex_base.load_auth(credentials=encoded, project_id=None)
+
+        assert creds is mock_creds
+        assert project_id == "from-key"
+        assert from_sa.call_args.args[0] == json.loads(base64.b64decode(_ENCODED_VERTEX_KEY))
         assert _ENCODED_VERTEX_KEY[8:40] not in caplog.text
+
+    @pytest.mark.parametrize("decoded", ["[]", "not json"])
+    def test_base64_of_anything_but_a_json_object_is_still_refused(self, decoded):
+        with pytest.raises(ValueError, match=self.FILE_FAILURE):
+            VertexBase().load_auth(credentials=base64.b64encode(decoded.encode()).decode(), project_id="p")
 
     @pytest.mark.parametrize(
         ("wrapped", "expected"),

@@ -184,7 +184,7 @@ def written(directory: Path, name: str, contents: str | bytes) -> str:
 
 
 @pytest.mark.parametrize("endpoint", ENDPOINTS)
-@pytest.mark.parametrize("form", ("inline", "file", "brace_named_file"))
+@pytest.mark.parametrize("form", ("inline", "base64_inline", "file", "brace_named_file"))
 def test_loadable_credentials_reach_vertex_on_every_endpoint(
     gateway: Gateway, tmp_path: Path, form: str, endpoint: Endpoint
 ) -> None:
@@ -193,6 +193,7 @@ def test_loadable_credentials_reach_vertex_on_every_endpoint(
     with wire_server(vertex_peer) as wire, gateway.scenario() as scenario, proxy_cwd_file(key) as brace_name:
         credentials: Final = {
             "inline": key,
+            "base64_inline": base64.b64encode(key.encode()).decode(),
             "file": written(tmp_path, "key.json", key),
             "brace_named_file": brace_name,
         }[form]
@@ -275,7 +276,6 @@ UNLOADABLE: Final = (
         _truncated_inline,
         "The inline `vertex_credentials` value is not valid JSON: ",
     ),
-    Unloadable("base64_inline", _base64_inline, f"value is base64-encoded JSON, not the JSON itself. {VALUE_ADVICE}"),
     Unloadable("bom_inline", _bom_inline, "Remove the quotes or byte-order mark before the opening `{`."),
     Unloadable("blank", _blank, f"The `vertex_credentials` value is empty. {VALUE_ADVICE}"),
 )

@@ -567,6 +567,7 @@ _BANNED_REQUEST_BODY_PARAMS: Final[tuple[str, ...]] = (
     # the request away from the admin's pinned configuration.
     "nvcf_function_id",
     "use_ssl",
+    "ssl_verify",
     # Per-deployment opt-in that hands the whole call to the Rust core. It is a
     # deployment decision, not a request one: the Rust path uses its own client
     # rather than the one the deployment configured, and reports no post_call,
@@ -665,6 +666,9 @@ def reject_unopted_credential_document(api_key: object, general_settings: Mappin
         )
 
 
+_SERVER_SIDE_REFERENCE_PARAMS: Final = ("h2o_oauth", "client_cert", "client_key")
+
+
 def _check_banned_params(
     body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -682,6 +686,9 @@ def _check_banned_params(
     Shared between the root-level check and the nested-config check so a
     new banned param only needs to be added in one place.
     """
+    for param in _SERVER_SIDE_REFERENCE_PARAMS:
+        if param in body:
+            raise ValueError(f"Rejected Request: {param} is not allowed in request body.")
     wif_body: Final[Mapping[str, object]] = (
         MappingProxyType({key: value for key, value in body.items() if key not in oauth_token_exchange_litellm_params})
         if mcp_server_fields_allowed
