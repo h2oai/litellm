@@ -1,11 +1,12 @@
 import openai from "openai";
 import { MessageType } from "../chat_ui/types";
 import { TokenUsage } from "../chat_ui/ResponseMetrics";
-import { getProxyBaseUrl } from "@/components/networking";
+import { getGatewayBaseUrl } from "@/components/networking";
 import { toast } from "@/lib/toast";
 import { extractPromptCacheTokens } from "@/utils/promptCacheUsage";
 import { parseUsageCost } from "./usage_cost";
 import { buildPlaygroundHeaders, type CustomHeaders } from "./request_headers";
+import { buildMcpToolBlocks, type BuildMcpToolBlocksArgs } from "./mcp_tool_blocks";
 import type { MCPEvent } from "@/components/mcp_tools/types";
 import { MCPServer, MCPToolset } from "@/components/mcp_tools/types";
 import {
@@ -60,6 +61,12 @@ const responseAsEvents = (response: NonStreamedResponse): SynthesizedResponseEve
   ];
 };
 
+const responsesInput = (messages: MessageType[]) =>
+  messages.map((message) => ({ role: message.role, content: message.content, type: "message" }));
+
+const isUnresolvedPreviousResponse = (error: unknown): boolean =>
+  error instanceof openai.APIError && error.status === 400 && error.param === "previous_response_id";
+
 export async function makeOpenAIResponsesRequest(
   messages: MessageType[],
   updateTextUI: (role: string, delta: string, model?: string) => void,
@@ -87,6 +94,7 @@ export async function makeOpenAIResponsesRequest(
   streamingEnabled: boolean = true,
   onTotalLatency?: (latency: number) => void,
   customHeaders?: CustomHeaders,
+  replayHistory?: () => MessageType[],
 ) {
   if (!accessToken) {
     throw new Error("Virtual Key is required");
@@ -102,7 +110,7 @@ export async function makeOpenAIResponsesRequest(
     console.log = function () {};
   }
 
-  const proxyBaseUrl = customBaseUrl || getProxyBaseUrl();
+  const proxyBaseUrl = customBaseUrl || getGatewayBaseUrl();
   const headers = buildPlaygroundHeaders(tags, customHeaders);
 
   const client = new openai.OpenAI({
@@ -117,69 +125,14 @@ export async function makeOpenAIResponsesRequest(
     let firstTokenReceived = false;
     let servedFromResponseCache = false;
 
-    // Format messages for the API
-    const formattedInput = messages.map((message) => {
-      // If content is already an array (multimodal), use it directly
-      if (Array.isArray(message.content)) {
-        return {
-          role: message.role,
-          content: message.content,
-          type: "message",
-        };
-      }
-      // Otherwise, wrap text content in the expected format
-      return {
-        role: message.role,
-        content: message.content,
-        type: "message",
-      };
-    });
-
     // Build tools array
-    const tools: any[] = [];
-
-    // Add MCP servers if selected
-    if (selectedMCPServers && selectedMCPServers.length > 0) {
-      if (selectedMCPServers.includes("__all__")) {
-        // All MCP Servers selected
-        tools.push({
-          type: "mcp",
-          server_label: "litellm",
-          server_url: `${proxyBaseUrl}/mcp`,
-          require_approval: "never",
-        });
-      } else {
-        // Individual servers/toolsets selected - create one entry per item
-        selectedMCPServers.forEach((serverId) => {
-          if (serverId.startsWith("toolset:")) {
-            // Toolset: same /{name}/mcp pattern as individual servers
-            const toolsetId = serverId.slice("toolset:".length);
-            const toolset = mcpToolsets?.find((t) => t.toolset_id === toolsetId);
-            const toolsetName = toolset?.toolset_name || toolsetId;
-            tools.push({
-              type: "mcp",
-              server_label: toolsetName,
-              server_url: `${proxyBaseUrl}/mcp/${encodeURIComponent(toolsetName)}`,
-              require_approval: "never",
-            });
-          } else {
-            const server = mcpServers?.find((s) => s.server_id === serverId);
-            // Use server_name for both routing and labelling. server_name is the
-            // unique registered identifier; aliases can collide across servers.
-            const routeName = server?.server_name || serverId;
-            const allowedTools = mcpServerToolRestrictions?.[serverId] || [];
-
-            tools.push({
-              type: "mcp",
-              server_label: routeName, // unique per request — collisions cause silent tool-routing failures
-              server_url: `${proxyBaseUrl}/mcp/${encodeURIComponent(routeName)}`,
-              require_approval: "never",
-              ...(allowedTools.length > 0 ? { allowed_tools: allowedTools } : {}),
-            });
-          }
-        });
-      }
-    }
+    const mcpSelection: BuildMcpToolBlocksArgs = {
+      selectedMCPServers,
+      mcpServers,
+      mcpToolsets,
+      mcpServerToolRestrictions,
+    };
+    const tools: any[] = buildMcpToolBlocks(mcpSelection);
 
     // Add code_interpreter tool if enabled (OpenAI auto-creates container)
     if (codeInterpreterEnabled) {
@@ -189,28 +142,39 @@ export async function makeOpenAIResponsesRequest(
       });
     }
 
-    const requestBody = {
+    const sharedBody = {
       model: selectedModel,
-      input: formattedInput,
       litellm_trace_id: traceId,
-      ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
       ...(vector_store_ids ? { vector_store_ids } : {}),
       ...(guardrails ? { guardrails } : {}),
       ...(policies ? { policies } : {}),
       ...(tools.length > 0 ? { tools, tool_choice: "auto" } : {}),
     };
+    const requestBody = {
+      ...sharedBody,
+      input: responsesInput(messages),
+      ...(previousResponseId ? { previous_response_id: previousResponseId } : {}),
+    };
+    const sendWithHistoryReplay = async <T,>(send: (body: typeof requestBody) => Promise<T>): Promise<T> => {
+      try {
+        return await send(requestBody);
+      } catch (error) {
+        if (!previousResponseId || !replayHistory || !isUnresolvedPreviousResponse(error)) throw error;
+        return send({ ...sharedBody, input: responsesInput(replayHistory()) });
+      }
+    };
 
     // Create request to OpenAI responses API
     // Use 'any' type to avoid TypeScript issues with the experimental API
     const response = streamingEnabled
-      ? await (client as any).responses.create({ ...requestBody, stream: true }, { signal })
-      : await (async () => {
+      ? await sendWithHistoryReplay((body) => (client as any).responses.create({ ...body, stream: true }, { signal }))
+      : await sendWithHistoryReplay(async (body) => {
           const nonStreamingResponse = await (client as any).responses
-            .create({ ...requestBody, stream: false }, { signal })
+            .create({ ...body, stream: false }, { signal })
             .withResponse();
           servedFromResponseCache = nonStreamingResponse.response.headers.get("x-litellm-cache-key") !== null;
           return nonStreamingResponse.data;
-        })();
+        });
     const events = streamingEnabled ? response : responseAsEvents(response);
 
     let mcpToolUsed = "";

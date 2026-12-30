@@ -7,6 +7,7 @@ enterprise (premium) license check, but should still be applied so that
 users can intentionally clear previously-set fields.
 """
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -18,6 +19,7 @@ from pydantic import BaseModel
 
 from litellm import Router
 from litellm.proxy._types import (
+    LiteLLM_BudgetTable,
     LiteLLM_OrganizationMembershipTable,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
@@ -30,29 +32,137 @@ from litellm.proxy.management_endpoints.common_utils import (
     _org_admin_can_invite_user,
     _team_admin_can_invite_user,
     admin_can_invite_user,
+    check_require_trace_id_caller_permission,
     set_object_metadata_field,
     update_metadata_fields,
     user_api_key_has_admin_view,
     user_has_admin_privileges,
+    upsert_budget_and_membership,
 )
 from litellm.types.utils import BudgetConfig
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "budget_patch",
+    [
+        {"tpm_limit": 200},
+        {"model_max_budget": {}, "tpm_limit": 5},
+    ],
+)
+async def test_shared_default_clone_keeps_inheriting_updated_team_model_caps(
+    budget_patch: dict[str, object],
+) -> None:
+    from litellm.proxy.auth.user_api_key_auth import _load_team_member_default_model_budget
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, team_membership_reservation_cache_key
+    from litellm.proxy._types import LiteLLM_TeamMembership
+
+    source_caps = {"claude-sonnet-4-6": {"max_budget": 3.0, "budget_duration": "1d"}}
+    default_caps = {"claude-sonnet-4-6": {"max_budget": 1.0, "budget_duration": "1d"}}
+    budget_table = SimpleNamespace(
+        find_unique=AsyncMock(
+            return_value=SimpleNamespace(
+                model_dump=MagicMock(
+                    return_value={
+                        "budget_id": "default-budget",
+                        "model_max_budget": source_caps,
+                        "tpm_limit": 100,
+                    }
+                )
+            )
+        ),
+        create=AsyncMock(return_value=SimpleNamespace(budget_id="private-budget")),
+    )
+    membership_table = SimpleNamespace(upsert=AsyncMock())
+    tx = SimpleNamespace(litellm_budgettable=budget_table, litellm_teammembership=membership_table)
+    token = UserAPIKeyAuth(user_id="member-1", team_id="team-1")
+
+    await upsert_budget_and_membership(
+        tx,
+        team_id="team-1",
+        user_id="member-1",
+        existing_budget_id="default-budget",
+        user_api_key_dict=token,
+        budget_patch=budget_patch,
+        team_default_budget_id="default-budget",
+    )
+
+    budget_table.create.assert_awaited_once()
+    membership_table.upsert.assert_awaited_once()
+    assert budget_table.create.await_args.kwargs["data"]["tpm_limit"] == budget_patch["tpm_limit"]
+    model_max_budget: Final = budget_table.create.await_args.kwargs["data"]["model_max_budget"]
+    assert isinstance(model_max_budget, str)
+    assert model_max_budget == "{}"
+    membership = LiteLLM_TeamMembership(
+        user_id="member-1",
+        team_id="team-1",
+        budget_id="private-budget",
+        litellm_budget_table=LiteLLM_BudgetTable(budget_id="private-budget", model_max_budget={}),
+    )
+    user_api_key_cache: Final = UserApiKeyCache()
+    await user_api_key_cache.async_set_cache(
+        key=team_membership_reservation_cache_key(user_id="member-1", team_id="team-1"),
+        value=membership,
+        model_type=LiteLLM_TeamMembership,
+    )
+    await user_api_key_cache.async_set_cache(
+        key="team_member_default_budget:default-budget",
+        value=LiteLLM_BudgetTable(budget_id="default-budget", model_max_budget=default_caps),
+        model_type=LiteLLM_BudgetTable,
+    )
+    team_object = SimpleNamespace(
+        team_id="team-1",
+        metadata={"team_member_budget_id": "default-budget"},
+    )
+
+    await _load_team_member_default_model_budget(
+        user_api_key_auth_obj=token,
+        team_object=team_object,
+        prisma_client=MagicMock(),
+        user_api_key_cache=user_api_key_cache,
+        skip_budget_checks=False,
+        proxy_logging_obj=None,
+    )
+
+    assert token.team_member_model_max_budget == default_caps
+
+
+@pytest.mark.asyncio
+async def test_empty_model_budget_patch_on_team_default_keeps_membership_attached() -> None:
+    tx: Final = MagicMock()
+    tx.litellm_budgettable.find_unique = AsyncMock(
+        return_value=SimpleNamespace(
+            model_dump=MagicMock(
+                return_value={
+                    "budget_id": "default-budget",
+                    "max_budget": 10.0,
+                    "model_max_budget": {"claude-sonnet-4-6": {"max_budget": 1.0}},
+                }
+            )
+        )
+    )
+    tx.litellm_budgettable.create = AsyncMock()
+    tx.litellm_budgettable.update = AsyncMock()
+    tx.litellm_teammembership.upsert = AsyncMock()
+    tx.litellm_teammembership.update = AsyncMock()
+
+    await upsert_budget_and_membership(
+        tx,
+        team_id="team-1",
+        user_id="member-1",
+        existing_budget_id="default-budget",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        budget_patch={"model_max_budget": {}},
+        team_default_budget_id="default-budget",
+    )
+
+    tx.litellm_budgettable.create.assert_not_awaited()
+    tx.litellm_budgettable.update.assert_not_awaited()
+    tx.litellm_teammembership.upsert.assert_not_awaited()
+    tx.litellm_teammembership.update.assert_not_awaited()
+
+
 class TestUpdateMetadataFieldsEmptyCollections:
-    """
-    Regression tests for issue #20304.
-
-    The UI sends empty arrays (`[]`) for enterprise-only fields like
-    guardrails, policies, and logging even when the user hasn't configured
-    these features.  The backend must not treat empty collections as an
-    intent to use the feature, and therefore must not trigger the premium
-    license check.
-
-    However, empty collections must still be written into metadata so that
-    users can intentionally clear a previously-set field (e.g. removing all
-    guardrails by sending `guardrails: []`).
-    """
-
     @patch("litellm.proxy.management_endpoints.common_utils.premium_user_check")
     def test_empty_list_does_not_trigger_premium_check(self, mock_premium_check):
         """Empty lists for premium fields must not trigger the premium check."""
@@ -960,6 +1070,94 @@ class TestCheckDisableGlobalGuardrailsCallerPermission:
         )
 
 
+@pytest.mark.parametrize(
+    ("require_trace_id", "metadata", "metadata_sent", "existing_metadata"),
+    [
+        pytest.param(True, None, False, None, id="create-with-top-level-true"),
+        pytest.param(False, None, False, {"require_trace_id": True}, id="clear-stored-value-top-level"),
+        pytest.param(None, {}, True, {"require_trace_id": True}, id="replace-metadata-omitting-stored-value"),
+        pytest.param(
+            None,
+            None,
+            True,
+            {"require_trace_id": True},
+            id="explicit-null-metadata-clears-stored-value",
+        ),
+        pytest.param(
+            False,
+            {"require_trace_id": True},
+            True,
+            {"require_trace_id": True},
+            id="top-level-false-wins-over-metadata",
+        ),
+    ],
+)
+def test_non_proxy_admin_cannot_change_require_trace_id(
+    require_trace_id: bool | None,
+    metadata: dict[str, object] | None,
+    metadata_sent: bool,
+    existing_metadata: dict[str, object] | None,
+) -> None:
+    exc_info: Final[pytest.ExceptionInfo[HTTPException]]
+    with pytest.raises(HTTPException) as exc_info:
+        check_require_trace_id_caller_permission(
+            require_trace_id,
+            metadata,
+            UserAPIKeyAuth(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+            metadata_sent=metadata_sent,
+            existing_metadata=existing_metadata,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == {"error": "Only proxy admins can set `require_trace_id` on a team."}
+
+
+@pytest.mark.parametrize(
+    ("require_trace_id", "metadata", "metadata_sent", "existing_metadata"),
+    [
+        pytest.param(True, {"require_trace_id": True}, True, {"require_trace_id": True}, id="resend-stored-value"),
+        pytest.param(None, {}, True, None, id="metadata-without-stored-value"),
+        pytest.param(
+            True,
+            {},
+            True,
+            {"require_trace_id": True},
+            id="top-level-true-with-empty-metadata-keeps-stored-value",
+        ),
+        pytest.param(None, None, False, {"require_trace_id": True}, id="metadata-not-sent"),
+    ],
+)
+def test_non_proxy_admin_can_preserve_or_omit_require_trace_id(
+    require_trace_id: bool | None,
+    metadata: dict[str, object] | None,
+    metadata_sent: bool,
+    existing_metadata: dict[str, object] | None,
+) -> None:
+    assert (
+        check_require_trace_id_caller_permission(
+            require_trace_id,
+            metadata,
+            UserAPIKeyAuth(user_id="u1", user_role=LitellmUserRoles.INTERNAL_USER),
+            metadata_sent=metadata_sent,
+            existing_metadata=existing_metadata,
+        )
+        is None
+    )
+
+
+def test_proxy_admin_can_flip_stored_require_trace_id() -> None:
+    assert (
+        check_require_trace_id_caller_permission(
+            False,
+            None,
+            UserAPIKeyAuth(user_id="u2", user_role=LitellmUserRoles.PROXY_ADMIN),
+            metadata_sent=False,
+            existing_metadata={"require_trace_id": True},
+        )
+        is None
+    )
+
+
 class TestTeamMemberHasPermission:
     def test_requires_caller_to_be_a_team_member(self):
         from litellm.proxy.management_endpoints.common_utils import (
@@ -1017,6 +1215,51 @@ class TestUserHasAdminPrivilegesGuard:
                 user_api_key_dict=auth, prisma_client=MagicMock()
             )
         assert result is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["team", "organization"])
+@pytest.mark.parametrize(
+    "target_id, role, allowed",
+    [
+        ("member", LitellmUserRoles.INTERNAL_USER, True),
+        ("member", LitellmUserRoles.INTERNAL_USER_VIEW_ONLY, True),
+        ("member", LitellmUserRoles.PROXY_ADMIN, False),
+        ("member", LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
+        ("default_user_id", None, False),
+    ],
+)
+async def test_invitation_respects_current_target_role(
+    scope: str, target_id: str, role: LitellmUserRoles | None, allowed: bool
+) -> None:
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+
+    def user(user_id: str, org_role: LitellmUserRoles) -> LiteLLM_UserTable:
+        timestamp = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        membership = LiteLLM_OrganizationMembershipTable(
+            user_id=user_id, organization_id="org", user_role=org_role, created_at=timestamp, updated_at=timestamp
+        )
+        return LiteLLM_UserTable(
+            user_id=user_id,
+            teams=["team"] if scope == "team" else [],
+            organization_memberships=[membership] if scope == "organization" else [],
+        )
+
+    caller = UserAPIKeyAuth(user_id="manager", user_role=LitellmUserRoles.INTERNAL_USER)
+    manager = user("manager", LitellmUserRoles.ORG_ADMIN)
+    member = user(target_id, LitellmUserRoles.INTERNAL_USER)
+    cache = UserApiKeyCache()
+    await cache.async_set_cache(key="manager", value=manager, model_type=LiteLLM_UserTable)
+    await cache.async_set_cache(key=target_id, value=member, model_type=LiteLLM_UserTable)
+    target = member.model_copy(update={"user_role": role})
+    team = LiteLLM_TeamTable(team_id="team", members_with_roles=[Member(user_id="manager", role="admin")])
+    client = MagicMock()
+    client.writer_db.litellm_usertable.find_unique = AsyncMock(return_value=target)
+    client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+
+    assert await admin_can_invite_user(target_id, caller, client, cache) is allowed
+    proxy_admin = UserAPIKeyAuth(user_id="operator", user_role=LitellmUserRoles.PROXY_ADMIN)
+    assert await admin_can_invite_user(target_id, proxy_admin, client, cache) is True
 
 
 class TestAdminCanInviteUserGuard:
@@ -1360,3 +1603,138 @@ def test_validate_team_model_max_budget_is_license_gated_only_when_set() -> None
             model_max_budget={"gpt-4o": BudgetConfig(max_budget=1.0, budget_duration="1d")}, premium_user=False
         )
     assert exc.value.status_code == 403
+
+
+_OPT_OUT: Final = "opted_out_global_guardrails"
+_OPT_OUTS_ON: Final = {"allow_non_admin_guardrail_opt_outs": True}
+
+
+@pytest.mark.parametrize(
+    "role, flag, sent, stored, settings, entity, refused",
+    [
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, None, {}, "key", True, id="add on a key"),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii", "tox"]}, None, {}, "team", True, id="add on a team"),
+        pytest.param("internal_user", None, {_OPT_OUT: [""]}, None, {}, "key", True, id="empty name"),
+        pytest.param(
+            "internal_user", None, {_OPT_OUT: ["pii", "tox"]}, {_OPT_OUT: ["pii"]}, {}, "key", True, id="add to stored"
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {"disable_global_guardrails": False, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="flag turned off",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {_OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="flag left out",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {_OPT_OUT: ["pii"]},
+            None,
+            {"allow_non_admin_guardrail_opt_outs": "true"},
+            "key",
+            True,
+            id="setting not true",
+        ),
+        pytest.param(
+            "internal_user",
+            True,
+            {"disable_global_guardrails": True, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="stored flag kept with new opt-out, top level",
+        ),
+        pytest.param(
+            "internal_user",
+            None,
+            {"disable_global_guardrails": True, _OPT_OUT: ["pii"]},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            True,
+            id="stored flag kept with new opt-out, metadata",
+        ),
+        pytest.param(
+            "internal_user",
+            True,
+            {"disable_global_guardrails": True},
+            {"disable_global_guardrails": True},
+            {},
+            "key",
+            False,
+            id="stored flag kept without new opt-out",
+        ),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="resent"),
+        pytest.param(
+            "internal_user", None, {_OPT_OUT: ["pii"]}, {_OPT_OUT: ["tox", "pii"]}, {}, "key", False, id="narrowed"
+        ),
+        pytest.param("internal_user", None, {_OPT_OUT: []}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="cleared"),
+        pytest.param("internal_user", None, {_OPT_OUT: []}, None, {}, "key", False, id="empty, none stored"),
+        pytest.param("internal_user", None, {}, {_OPT_OUT: ["pii"]}, {}, "key", False, id="left out"),
+        pytest.param("internal_user", None, {_OPT_OUT: "pii"}, None, {}, "key", False, id="not a list"),
+        pytest.param("proxy_admin", None, {_OPT_OUT: ["pii"]}, None, {}, "key", False, id="proxy admin"),
+        pytest.param("internal_user", None, {_OPT_OUT: ["pii"]}, None, _OPT_OUTS_ON, "key", False, id="setting on"),
+    ],
+)
+def test_only_a_proxy_admin_adds_a_default_guardrail_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    flag: bool | None,
+    sent: Mapping[str, object],
+    stored: Mapping[str, object] | None,
+    settings: Mapping[str, object],
+    entity: str,
+    refused: bool,
+) -> None:
+    from litellm.proxy.management_endpoints.common_utils import check_disable_global_guardrails_caller_permission
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(settings))
+    caller: Final = UserAPIKeyAuth(user_id="u1", api_key="test-token", user_role=LitellmUserRoles(role))
+
+    if not refused:
+        check_disable_global_guardrails_caller_permission(flag, sent, caller, entity=entity, existing_metadata=stored)
+        return
+    with pytest.raises(HTTPException) as exc_info:
+        check_disable_global_guardrails_caller_permission(flag, sent, caller, entity=entity, existing_metadata=stored)
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == {"error": f"Only proxy admins can set `{_OPT_OUT}` on a {entity}."}
+
+
+@pytest.mark.parametrize(
+    "role, sent, settings, denial",
+    [
+        ("org_admin", {_OPT_OUT: ["pii"]}, {}, f"Only proxy admins can set `{_OPT_OUT}` on a key."),
+        ("org_admin", {"disable_global_guardrails": True}, {}, None),
+        ("proxy_admin", {_OPT_OUT: ["pii"]}, {}, None),
+        ("org_admin", {_OPT_OUT: ["pii"]}, _OPT_OUTS_ON, None),
+    ],
+)
+def test_the_opt_out_denial_checks_only_the_names(
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+    sent: Mapping[str, object],
+    settings: Mapping[str, object],
+    denial: str | None,
+) -> None:
+    from litellm.proxy.management_endpoints.common_utils import opted_out_global_guardrails_denial
+
+    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", dict(settings))
+
+    assert (
+        opted_out_global_guardrails_denial(sent, UserAPIKeyAuth(user_id="u1", user_role=LitellmUserRoles(role)))
+        == denial
+    )

@@ -1,31 +1,39 @@
 # What is this?
 ## Translates OpenAI call to Anthropic `/v1/messages` format
 import copy
-import json
+import itertools
 import traceback
 from collections import deque
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
     Final,
     Literal,
     Protocol,
+    TypeAlias,
     cast,
     get_args,
 )
 
+from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
 from litellm._logging import verbose_logger
 from litellm._uuid import uuid
-from litellm.exceptions import MidStreamFallbackError
+from litellm.exceptions import ContextWindowExceededError, MidStreamFallbackError
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
+from litellm.llms.anthropic.pass_through.safeguards import StreamedSafeguardResults
+from litellm.llms.anthropic.pass_through.utils import anthropic_sse_frame
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.types.llms.anthropic import (
     AppliedEdit,
     CompactionBlock,
     ContentBlockDelta,
+    ContentThinkingSignatureBlockDelta,
     ContextManagementResponse,
     MessageBlockDelta,
     MessageDelta,
@@ -33,15 +41,18 @@ from litellm.types.llms.anthropic import (
     UsageDelta,
     UsageIteration,
 )
-from litellm.types.utils import AdapterCompletionStreamWrapper, Delta
+from litellm.types.utils import AdapterCompletionStreamWrapper, ChatCompletionDeltaToolCall, Delta, Function
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObject
+    from litellm.llms.anthropic.pass_through.safeguards import SafeguardsEvaluator
     from litellm.types.llms.openai import AllMessageValues
     from litellm.types.utils import ModelResponseStream
 
 
 _STREAMING_DELTA_TYPES: Final = frozenset(get_args(StreamingContentBlockDeltaType))
+_SSE_EVENT: Final = TypeAdapter(Mapping[str, object])
+_AnthropicStreamEvent: TypeAlias = dict[str, object] | MessageBlockDelta | ContentBlockDelta
 
 
 class _UsageDeltaWithIterations(UsageDelta, total=False):
@@ -63,8 +74,53 @@ def _optional_attr_sequence(obj: object, name: str) -> Sequence[object]:
     return value if value else ()
 
 
+def _first_thinking_block(chunk: "ModelResponseStream") -> Mapping[str, object] | None:
+    delta: Final = _optional_attr(chunk.choices[0], "delta") if chunk.choices else None
+    blocks: Final = _optional_attr_sequence(delta, "thinking_blocks")
+    return as_str_mapping(blocks[0]) if blocks else None
+
+
+def _thinking_block_index(block: Mapping[str, object] | None) -> int | None:
+    index: Final = block.get("index") if block is not None else None
+    return index if isinstance(index, int) else None
+
+
+def _closes_thinking_block(block: Mapping[str, object] | None) -> bool:
+    return block is not None and _thinking_block_index(block) is not None and bool(block.get("signature"))
+
+
+def _is_blank_delta(chunk: "ModelResponseStream") -> bool:
+    from litellm.llms.anthropic.common_utils import is_empty_unsigned_thinking_block
+    from litellm.llms.anthropic.pass_through.messages.utils import (
+        openai_chat_refusal_text,
+    )
+
+    choice: Final = chunk.choices[0]
+    if choice.finish_reason is not None:
+        return False
+    delta: Final = choice.delta
+    if getattr(delta, "tool_calls", None):
+        return False
+    if getattr(delta, "content", None):
+        return False
+    if openai_chat_refusal_text(delta):
+        return False
+    if getattr(delta, "reasoning_content", None):
+        return False
+    # thinking_blocks whose entries are all empty AND unsigned must not
+    # open a block: the emitted {"type": "thinking", "thinking": ""} gets
+    # replayed as history and Anthropic rejects it (LIT-6357). A signed
+    # entry opens the block so the client receives the replay signature.
+    thinking_blocks: Final = getattr(delta, "thinking_blocks", None)
+    if thinking_blocks and any(
+        isinstance(b, dict) and not is_empty_unsigned_thinking_block(b) for b in thinking_blocks
+    ):
+        return False
+    return True
+
+
 def _error_status_and_message(exc: Exception) -> tuple[int, str]:
-    if isinstance(exc, (BaseLLMException, MidStreamFallbackError)):
+    if isinstance(exc, (BaseLLMException, MidStreamFallbackError, ContextWindowExceededError)):
         return exc.status_code, exc.message
     return 500, str(exc) or "Upstream stream ended before completion"
 
@@ -98,11 +154,55 @@ def _delta_payload_field(delta_type: StreamingContentBlockDeltaType) -> str:
             assert_never(delta_type)
 
 
+def _optional_str_attr(obj: object, name: str) -> str | None:
+    value: Final = _optional_attr(obj, name)
+    return value if isinstance(value, str) else None
+
+
+def _optional_int_attr(obj: object, name: str, *, default: int) -> int:
+    value: Final = _optional_attr(obj, name)
+    return value if isinstance(value, int) else default
+
+
+@dataclass(frozen=True, slots=True)
+class _ToolCallPart:
+    index: int
+    call_id: str | None
+    call_type: str | None
+    name: str | None
+    arguments: str
+
+    @staticmethod
+    def from_entries(index: int, entries: Sequence[object]) -> "_ToolCallPart":
+        functions: Final = tuple(_optional_attr(entry, "function") for entry in entries)
+        return _ToolCallPart(
+            index=index,
+            call_id=next(filter(None, (_optional_str_attr(entry, "id") for entry in entries)), None),
+            call_type=next(filter(None, (_optional_str_attr(entry, "type") for entry in entries)), None),
+            name=next(filter(None, (_optional_str_attr(function, "name") for function in functions)), None),
+            arguments="".join(_optional_str_attr(function, "arguments") or "" for function in functions),
+        )
+
+    def extended(self, parts: "Sequence[_ToolCallPart]") -> "_ToolCallPart":
+        return replace(
+            self, arguments=self.arguments + "".join(part.arguments for part in parts if part.index == self.index)
+        )
+
+    def to_tool_call(self) -> ChatCompletionDeltaToolCall:
+        return ChatCompletionDeltaToolCall(
+            id=self.call_id,
+            type=self.call_type,
+            function=Function(name=self.name, arguments=self.arguments),
+            index=self.index,
+        )
+
+
 class _CombinedChunkSplitter:
     """
     Splits a streaming chunk that carries BOTH response content and a
     ``finish_reason`` into two chunks: a content-only chunk followed by a
-    finish-only chunk.
+    finish-only chunk, and a chunk that carries several tool calls into one chunk
+    per call (see ``_route_tool_calls``).
 
     ``AnthropicStreamWrapper`` (via ``translate_streaming_openai_response_to_anthropic``)
     assumes content and ``finish_reason`` never arrive in the same chunk — true for
@@ -123,6 +223,8 @@ class _CombinedChunkSplitter:
         self._sync_iter: Iterator[ModelResponseStream] | None = None
         self._async_iter: AsyncIterator[ModelResponseStream] | None = None
         self._buffer: deque[ModelResponseStream] = deque()
+        self._held_calls: Mapping[int, tuple[ModelResponseStream, _ToolCallPart]] = MappingProxyType({})
+        self._live_call_index: int | None = None
 
     @property
     def chunks(self) -> "list[ModelResponseStream] | None":
@@ -214,35 +316,87 @@ class _CombinedChunkSplitter:
         pieces: Final = tuple(copy.deepcopy(chunk) for _ in present_groups)
         for index, (piece, group) in enumerate(zip(pieces, present_groups)):
             copied_delta = piece.choices[0].delta
-            fields = {field: value for field in group if (value := getattr(copied_delta, field, None))}
-            fields = _CombinedChunkSplitter._normalize_reasoning_fields(fields)
+            reasoning_content = (
+                getattr(copied_delta, "reasoning_content", None) if "reasoning_content" in group else None
+            )
+            thinking_blocks = getattr(copied_delta, "thinking_blocks", None) if "thinking_blocks" in group else None
+            unsigned_text = _CombinedChunkSplitter._unsigned_thinking_text(thinking_blocks) if thinking_blocks else None
+            if unsigned_text:
+                reasoning_content = unsigned_text
+                thinking_blocks = None
             role = getattr(copied_delta, "role", None) if index == 0 else None
-            piece.choices[0].delta = Delta(role=role, **fields)
+            piece.choices[0].delta = Delta(
+                role=role,
+                reasoning_content=reasoning_content if reasoning_content else None,
+                thinking_blocks=thinking_blocks if thinking_blocks else None,
+                content=(copied_delta.content if "content" in group and copied_delta.content else None),
+                tool_calls=(copied_delta.tool_calls if "tool_calls" in group and copied_delta.tool_calls else None),
+            )
         return pieces
 
     @staticmethod
-    def _normalize_reasoning_fields(fields: "dict[str, Any]") -> "dict[str, Any]":
-        """Collapse signature-less ``thinking_blocks`` into ``reasoning_content``.
-
-        The block opener seeds a ``thinking_blocks`` start body with the full
-        thinking text while the delta re-emits it, so SSE accumulators would
-        collect it twice; the ``reasoning_content`` branch opens an empty body.
-        Signature-carrying blocks are kept intact so ``signature_delta``
-        suppression of the full-text snapshot still applies.
-        """
-        thinking_blocks: Final = fields.get("thinking_blocks")
-        if not thinking_blocks:
-            return fields
-        if any(block.get("signature") for block in thinking_blocks if isinstance(block, dict)):
-            return fields
-        thinking_text: Final = "".join(
-            block.get("thinking") or ""
-            for block in thinking_blocks
-            if isinstance(block, dict) and block.get("type") == "thinking"
+    def _tool_call_parts(tool_calls: Sequence[object]) -> "tuple[_ToolCallPart, ...]":
+        indexed: Final = tuple(
+            (_optional_int_attr(tool_call, "index", default=position), tool_call)
+            for position, tool_call in enumerate(tool_calls)
         )
-        if not thinking_text:
-            return fields
-        return {"reasoning_content": thinking_text}
+        return tuple(
+            _ToolCallPart.from_entries(index, tuple(entry for entry_index, entry in indexed if entry_index == index))
+            for index in dict.fromkeys(index for index, _ in indexed)
+        )
+
+    @staticmethod
+    def _with_tool_call(
+        chunk: "ModelResponseStream", part: "_ToolCallPart", *, keep_role: bool
+    ) -> "ModelResponseStream":
+        piece: Final = copy.deepcopy(chunk)
+        role: Final = getattr(piece.choices[0].delta, "role", None) if keep_role else None
+        piece.choices[0].delta = Delta(role=role, tool_calls=[part.to_tool_call()])
+        return piece
+
+    def _release_held_calls(self) -> "tuple[ModelResponseStream, ...]":
+        released: Final = tuple(
+            self._with_tool_call(template, part, keep_role=False)
+            for _, (template, part) in sorted(self._held_calls.items())
+        )
+        self._held_calls = MappingProxyType({})
+        self._live_call_index = None
+        return released
+
+    def _route_tool_calls(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+        """Anthropic ``tool_use`` blocks are sequential, so only the first call a chunk opens streams live.
+
+        Later calls are held, gather their fragments by ``index``, and are written whole on the next
+        non-tool chunk or at stream end.
+        """
+        choices: Final = _optional_attr_sequence(chunk, "choices")
+        tool_calls: Final = (
+            _optional_attr_sequence(_optional_attr(choices[0], "delta"), "tool_calls") if len(choices) == 1 else ()
+        )
+        if not tool_calls:
+            return (*self._release_held_calls(), chunk) if choices else (chunk,)
+        parts: Final = self._tool_call_parts(tool_calls)
+        held: Final = self._held_calls
+        if not held and len(parts) == 1:
+            if parts[0].name:
+                self._live_call_index = parts[0].index
+            return (chunk,)
+
+        new_parts: Final = tuple(part for part in parts if part.index not in held)
+        live_index: Final = (
+            self._live_call_index
+            if self._live_call_index is not None
+            else next((part.index for part in new_parts if part.name), None)
+        )
+        self._live_call_index = live_index
+        live: Final = tuple(part for part in new_parts if not part.name or part.index == live_index)
+        self._held_calls = MappingProxyType(
+            {
+                **{index: (template, held_part.extended(parts)) for index, (template, held_part) in held.items()},
+                **{part.index: (chunk, part) for part in new_parts if part.name and part.index != live_index},
+            }
+        )
+        return tuple(self._with_tool_call(chunk, part, keep_role=position == 0) for position, part in enumerate(live))
 
     @staticmethod
     def _split(chunk: "ModelResponseStream") -> "list[ModelResponseStream]":
@@ -267,20 +421,64 @@ class _CombinedChunkSplitter:
             finish_delta.thinking_blocks = None
         return [content_chunk, finish_chunk]
 
+    @staticmethod
+    def _carries_only_unrenderable_reasoning_details(chunk: "ModelResponseStream") -> bool:
+        choices: Final = _optional_attr_sequence(chunk, "choices")
+        return (
+            len(choices) == 1
+            and getattr(chunk, "usage", None) is None
+            and bool(_optional_attr_sequence(_optional_attr(choices[0], "delta"), "reasoning_details"))
+            and _is_blank_delta(chunk)
+        )
+
+    def _expand(self, chunk: "ModelResponseStream") -> "tuple[ModelResponseStream, ...]":
+        if self._carries_only_unrenderable_reasoning_details(chunk):
+            return ()
+        split_chunks: Final = tuple(
+            split_chunk
+            for combined_chunk in self._split(chunk)
+            for split_chunk in self._split_by_payload_kind(combined_chunk)  # comprehension-ok: flattens nested splits
+        )
+        return tuple(itertools.chain.from_iterable(self._route_tool_calls(split_chunk) for split_chunk in split_chunks))
+
     def __iter__(self) -> "Iterator[ModelResponseStream]":
         return self
+
+    @staticmethod
+    def _unsigned_thinking_text(
+        blocks: Sequence[Mapping[str, Any]],
+    ) -> str | None:
+        """Return the combined thinking text when no block carries a signature.
+
+        The block opener seeds a ``thinking_blocks`` start body with the full
+        thinking text while the delta re-emits it, so SSE accumulators would
+        collect it twice; the ``reasoning_content`` branch opens an empty body.
+        Signature-carrying blocks are kept intact so ``signature_delta``
+        suppression of the full-text snapshot still applies.
+        """
+        if any(block.get("signature") for block in blocks if isinstance(block, dict)):
+            return None
+        thinking_text: Final = "".join(
+            block.get("thinking") or ""
+            for block in blocks
+            if isinstance(block, dict) and block.get("type") == "thinking"
+        )
+        return thinking_text or None
 
     def __next__(self) -> "ModelResponseStream":
         if self._buffer:
             return self._buffer.popleft()
         if self._sync_iter is None:
             self._sync_iter = iter(self._stream)
-        chunk: Final = next(self._sync_iter)  # propagates StopIteration when exhausted
-        self._buffer.extend(
-            split_chunk
-            for combined_chunk in self._split(chunk)
-            for split_chunk in self._split_by_payload_kind(combined_chunk)
-        )
+        while not self._buffer:
+            try:
+                chunk = next(self._sync_iter)
+            except StopIteration:
+                self._buffer.extend(self._release_held_calls())
+                if not self._buffer:
+                    raise
+                break
+            self._buffer.extend(self._expand(chunk))
         return self._buffer.popleft()
 
     def __aiter__(self) -> "AsyncIterator[ModelResponseStream]":
@@ -291,12 +489,15 @@ class _CombinedChunkSplitter:
             return self._buffer.popleft()
         if self._async_iter is None:
             self._async_iter = self._stream.__aiter__()
-        chunk: Final = await self._async_iter.__anext__()  # propagates StopAsyncIteration
-        self._buffer.extend(
-            split_chunk
-            for combined_chunk in self._split(chunk)
-            for split_chunk in self._split_by_payload_kind(combined_chunk)
-        )
+        while not self._buffer:
+            try:
+                chunk = await self._async_iter.__anext__()
+            except StopAsyncIteration:
+                self._buffer.extend(self._release_held_calls())
+                if not self._buffer:
+                    raise
+                break
+            self._buffer.extend(self._expand(chunk))
         return self._buffer.popleft()
 
 
@@ -317,12 +518,14 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
     sent_first_chunk: bool = False
     sent_content_block_start: bool = False
     sent_content_block_finish: bool = False
-    current_content_block_type: Literal["text", "tool_use", "thinking"] = "text"
+    current_content_block_type: Literal["text", "tool_use", "thinking", "redacted_thinking"] = "text"
     sent_last_message: bool = False
     holding_chunk: ContentBlockDelta | None = None
     holding_stop_reason_chunk: MessageBlockDelta | None = None
     queued_usage_chunk: bool = False
     current_content_block_index: int = 0
+    current_thinking_block_index: int | None = None
+    current_thinking_block_closed: bool = False
 
     def __init__(
         self,
@@ -333,6 +536,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         compaction_block: CompactionBlock | None = None,
         iterations_usage: list[UsageIteration] | None = None,
         litellm_logging_obj: "LiteLLMLoggingObject | None" = None,
+        safeguards_evaluator: "SafeguardsEvaluator | None" = None,
     ):
         # Wrap the upstream stream so chunks that carry both content and a
         # finish_reason (fake-streamed providers) are split into two — see
@@ -343,6 +547,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
         if litellm_logging_obj is not None:
             litellm_logging_obj.record_streamed_anthropic_message_id(self._message_id)
         self.litellm_logging_obj = litellm_logging_obj
+        self.safeguards_evaluator: Final = safeguards_evaluator
         # Mapping of truncated tool names to original names (for OpenAI's 64-char limit)
         self.tool_name_mapping = tool_name_mapping or {}
         # Polyfill applied_edits on final message_delta.
@@ -372,6 +577,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             type="text",
             text="",
         )
+        self._unsigned_thinking_block_index: int | None = None
 
     @property
     def chunks(self) -> "list[ModelResponseStream] | None":
@@ -553,7 +759,36 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             cache_read_input_tokens=0,
         )
 
-    def __next__(self):
+    def __next__(self) -> _AnthropicStreamEvent:
+        return self._signed_thinking_event(self._next_event())
+
+    async def __anext__(self) -> _AnthropicStreamEvent:
+        return self._signed_thinking_event(await self._anext_event())
+
+    def _signed_thinking_event(self, event: _AnthropicStreamEvent) -> _AnthropicStreamEvent:
+        match event:
+            case {"type": "content_block_start", "index": int() as index, "content_block": {"type": "thinking"}}:
+                self._unsigned_thinking_block_index = index
+                return event
+            case {"type": "content_block_delta", "index": int() as index, "delta": {"type": "signature_delta"}} if (
+                index == self._unsigned_thinking_block_index
+            ):
+                self._unsigned_thinking_block_index = None
+                return event
+            case {"type": "content_block_stop", "index": int() as index} if (
+                index == self._unsigned_thinking_block_index
+            ):
+                self._unsigned_thinking_block_index = None
+                self.chunk_queue.appendleft(event)
+                return ContentBlockDelta(
+                    type="content_block_delta",
+                    index=index,
+                    delta=ContentThinkingSignatureBlockDelta(type="signature_delta", signature=""),
+                )
+            case _:
+                return event
+
+    def _next_event(self) -> _AnthropicStreamEvent:
         from .transformation import LiteLLMAnthropicMessagesAdapter
 
         try:
@@ -597,7 +832,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
                 should_start_new_block = self._should_start_new_content_block(chunk)
                 is_opening_first_block = self.sent_content_block_start is False
-                if is_opening_first_block and self._is_blank_delta(chunk):
+                if is_opening_first_block and _is_blank_delta(chunk):
                     continue
                 if is_opening_first_block:
                     self.sent_content_block_start = True
@@ -784,11 +1019,8 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                 self.sent_last_message = True
                 return {"type": "message_stop"}
             raise StopIteration
-        except Exception as e:
-            verbose_logger.error("Anthropic Adapter - %s\n%s", e, traceback.format_exc())
-            raise StopIteration
 
-    async def __anext__(self):
+    async def _anext_event(self) -> _AnthropicStreamEvent:
         from .transformation import LiteLLMAnthropicMessagesAdapter
 
         try:
@@ -832,7 +1064,7 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
                 should_start_new_block = self._should_start_new_content_block(chunk)
                 is_opening_first_block = self.sent_content_block_start is False
-                if is_opening_first_block and self._is_blank_delta(chunk):
+                if is_opening_first_block and _is_blank_delta(chunk):
                     continue
                 if is_opening_first_block:
                     self.sent_content_block_start = True
@@ -1025,28 +1257,27 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
 
         This wrapper ensures dict chunks are SSE formatted with both event and data lines.
         """
-        for chunk in self:
-            if isinstance(chunk, dict):
-                event_type: str = str(chunk.get("type", "message"))
-                payload = f"event: {event_type}\ndata: {json.dumps(chunk)}\n\n"
-                yield payload.encode()
-            else:
-                # For non-dict chunks, forward the original value unchanged
-                yield chunk
+        try:
+            for chunk in self:
+                yield anthropic_sse_frame(chunk)
+        except Exception as e:  # noqa: BLE001  # boundary before the caller: any upstream failure becomes an Anthropic error event
+            verbose_logger.exception("Anthropic Adapter - mid-stream error: %s", e)
+            yield _mid_stream_error_sse_event(e)
 
     async def async_anthropic_sse_wrapper(self) -> AsyncIterator[bytes]:
         """
         Async version of anthropic_sse_wrapper.
         Convert AnthropicStreamWrapper dict chunks to Server-Sent Events format.
         """
+        safeguard_results: Final = (
+            StreamedSafeguardResults(self.safeguards_evaluator) if self.safeguards_evaluator is not None else None
+        )
         try:
             async for chunk in self:
-                if isinstance(chunk, dict):
-                    event_type: str = str(chunk.get("type", "message"))
-                    payload = f"event: {event_type}\ndata: {json.dumps(chunk)}\n\n"
-                    yield payload.encode()
+                if safeguard_results is None:
+                    yield anthropic_sse_frame(chunk)
                 else:
-                    yield chunk
+                    yield anthropic_sse_frame(await safeguard_results.observe(_SSE_EVENT.validate_python(chunk)))
         except Exception as e:  # noqa: BLE001  # boundary before the socket: any upstream failure becomes an Anthropic error event
             verbose_logger.exception("Anthropic Adapter - mid-stream error: %s", e)
             logging_obj: Final = self.litellm_logging_obj
@@ -1132,36 +1363,6 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
             return False
         return bool(delta.get(_delta_payload_field(delta_type)))
 
-    @staticmethod
-    def _is_blank_delta(chunk: "ModelResponseStream") -> bool:
-        from litellm.llms.anthropic.common_utils import is_empty_unsigned_thinking_block
-        from litellm.llms.anthropic.pass_through.messages.utils import (
-            openai_chat_refusal_text,
-        )
-
-        choice: Final = chunk.choices[0]
-        if choice.finish_reason is not None:
-            return False
-        delta: Final = choice.delta
-        if getattr(delta, "tool_calls", None):
-            return False
-        if getattr(delta, "content", None):
-            return False
-        if openai_chat_refusal_text(delta):
-            return False
-        if getattr(delta, "reasoning_content", None):
-            return False
-        # thinking_blocks whose entries are all empty AND unsigned must not
-        # open a block: the emitted {"type": "thinking", "thinking": ""} gets
-        # replayed as history and Anthropic rejects it (LIT-6357). A signed
-        # entry opens the block so the client receives the replay signature.
-        thinking_blocks: Final = getattr(delta, "thinking_blocks", None)
-        if thinking_blocks and any(
-            isinstance(b, dict) and not is_empty_unsigned_thinking_block(b) for b in thinking_blocks
-        ):
-            return False
-        return True
-
     def _should_start_new_content_block(self, chunk: "ModelResponseStream") -> bool:
         """
         Determine if we should start a new content block based on the processed chunk.
@@ -1206,8 +1407,28 @@ class AnthropicStreamWrapper(AdapterCompletionStreamWrapper):
                 original_name: Final = self.tool_name_mapping.get(truncated_name, truncated_name)
                 tool_block["name"] = original_name
 
+        thinking_block: Final = _first_thinking_block(chunk)
+        thinking_block_index: Final = _thinking_block_index(thinking_block)
+        previous_thinking_block_index: Final = self.current_thinking_block_index
+        follows_closed_thinking_block: Final = self.current_thinking_block_closed and block_type == "thinking"
+        self.current_thinking_block_closed = _closes_thinking_block(thinking_block)
+        if (
+            thinking_block_index is not None
+            or block_type != self.current_content_block_type
+            or follows_closed_thinking_block
+        ):
+            self.current_thinking_block_index = thinking_block_index
+
         if block_type != self.current_content_block_type:
             self.current_content_block_type = block_type
+            self.current_content_block_start = content_block_start
+            return True
+
+        if follows_closed_thinking_block or (
+            thinking_block_index is not None
+            and previous_thinking_block_index is not None
+            and thinking_block_index != previous_thinking_block_index
+        ):
             self.current_content_block_start = content_block_start
             return True
 
@@ -1251,6 +1472,10 @@ class AnthropicSSEStream(AsyncIterator[bytes]):
     @property
     def model(self) -> str:
         return self._anthropic_wrapper.model
+
+    @property
+    def litellm_logging_obj(self) -> "LiteLLMLoggingObject | None":
+        return self._anthropic_wrapper.litellm_logging_obj
 
     async def __anext__(self) -> bytes:
         return await self._byte_stream.__anext__()

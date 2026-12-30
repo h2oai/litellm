@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from pydantic import TypeAdapter
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.pass_through_endpoints.streaming_handler import (
@@ -16,7 +18,10 @@ from litellm.proxy.pass_through_endpoints.streaming_handler import (
 from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
-from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
+from litellm.types.passthrough_endpoints.pass_through_endpoints import (
+    EndpointType,
+    PassthroughStandardLoggingPayload,
+)
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
@@ -201,6 +206,65 @@ async def test_handle_logging_runs_async_handler_for_passthrough():
 
     mock_async.assert_awaited_once()
     mock_sync.assert_not_called()
+
+
+@pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
+@pytest.mark.asyncio
+async def test_unhandled_route_passes_passthrough_payload_to_custom_logger():
+    class _PayloadLogger(CustomLogger):
+        def __init__(self) -> None:
+            super().__init__()
+            self.payload: PassthroughStandardLoggingPayload | None = None
+
+        async def async_log_success_event(
+            self,
+            kwargs: dict[str, object],
+            response_obj: object,
+            start_time: datetime,
+            end_time: datetime,
+        ) -> None:
+            self.payload = TypeAdapter(PassthroughStandardLoggingPayload).validate_python(
+                kwargs["passthrough_logging_payload"]
+            )
+
+    start_time: Final = datetime(2025, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    end_time: Final = datetime(2025, 1, 2, 3, 4, 9, tzinfo=timezone.utc)
+    url: Final = "https://upstream.example/v1/moderations"
+    request_body: Final = {"model": "omni-moderation-latest", "input": "check this"}
+    response_body: Final = {"id": "moderation-1", "results": [{"flagged": False}]}
+    payload: Final = PassthroughStandardLoggingPayload(
+        url=url,
+        request_body=request_body,
+        request_method="POST",
+        response_body=response_body,
+    )
+    logger: Final = _PayloadLogger()
+    logging_obj: Final = LiteLLMLoggingObj(
+        model="omni-moderation-latest",
+        messages=[],
+        stream=False,
+        call_type="pass_through_endpoint",
+        start_time=start_time,
+        litellm_call_id="moderation-1",
+        function_id="moderations",
+        dynamic_async_success_callbacks=[logger],
+    )
+    response: Final = httpx.Response(200, request=httpx.Request("POST", url), json=response_body)
+
+    await PassThroughEndpointLogging().pass_through_async_success_handler(
+        httpx_response=response,
+        response_body=response_body,
+        logging_obj=logging_obj,
+        url_route="/v1/moderations",
+        result="",
+        start_time=start_time,
+        end_time=end_time,
+        cache_hit=False,
+        request_body=request_body,
+        passthrough_logging_payload=payload,
+    )
+
+    assert logger.payload == payload
 
 
 @pytest.mark.usefixtures("_drain_logging_worker", "_vcr_outcome_gate")
@@ -584,3 +648,40 @@ def test_vertex_ai_live_route_without_usage_frames_yields_no_logging_response(
 
     assert normalized["standard_logging_response_object"] is None
     assert normalized["kwargs"] == {"model": _LIVE_MODEL}
+
+
+def _normalize_vertex_route(url_route: str, request_body: dict[str, object]) -> dict:
+    logging_obj: Final = MagicMock(model_call_details={}, litellm_call_id="call-fake")
+    return PassThroughEndpointLogging().normalize_llm_passthrough_logging_payload(
+        httpx_response=MagicMock(spec=httpx.Response),
+        response_body={"records": []},
+        request_body=request_body,
+        logging_obj=logging_obj,
+        url_route=url_route,
+        result="",
+        start_time=_START,
+        end_time=_END,
+        cache_hit=False,
+        litellm_call_id="call-fake",
+    )
+
+
+_DISCOVERY_RANK_PATH: Final = "/v1/projects/p/locations/global/rankingConfigs/default_ranking_config:rank"
+_RANKER: Final = "semantic-ranker-default-004"
+
+
+@pytest.mark.parametrize(
+    ("url", "request_body", "priced"),
+    (
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}?alt=json", {"model": _RANKER}, True),
+        (f"https://discoveryengine.googleapis.com{_DISCOVERY_RANK_PATH}", {}, False),
+        (f"https://other.example{_DISCOVERY_RANK_PATH}", {"model": _RANKER}, False),
+        ("https://discoveryengine.googleapis.com/v1/jobs/x:rank", {"model": _RANKER}, False),
+    ),
+)
+def test_only_discovery_ranking_configs_receive_rerank_pricing(
+    url: str, request_body: dict[str, str], priced: bool
+) -> None:
+    normalized: Final = _normalize_vertex_route(url, {**request_body, "records": [{"id": "a"}]})
+    expected: Final = litellm.model_cost[f"vertex_ai/{_RANKER}"]["input_cost_per_query"] if priced else None
+    assert normalized["kwargs"].get("response_cost") == expected

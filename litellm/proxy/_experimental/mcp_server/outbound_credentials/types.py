@@ -109,6 +109,11 @@ class Unauthorized:
     claims: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class OAuthEndpointRefusal:
+    field: str
+
+
 @tagged_union(frozen=True)
 class CredError:
     """Why a credential could not be produced. Fail-closed: an arm yields this or an `httpx2.Auth`.
@@ -130,7 +135,7 @@ class CredError:
     unauthorized: Unauthorized = case()  # no usable credential for this (subject, server) -> 401 challenge
     misconfigured: str = case()  # the declared mode is missing required config -> 5xx (operator)
     url_credentials_not_allowed: None = case()
-    upstream_unavailable: str = case()  # the IdP / token endpoint could not be reached -> 503
+    upstream_unavailable: str | OAuthEndpointRefusal = case()
     unsupported_mode: str = case()  # a raw mode string did not parse into AuthSpecKind (boundary)
     precondition_required: str = case()  # a required per-user value (e.g. an env var) has not been provided -> 412
     not_implemented: str = case()  # the declared mode's resolver arm is not built yet -> 501 (not operator error)
@@ -161,8 +166,12 @@ class CredError:
         return CredError(url_credentials_not_allowed=None)
 
     @staticmethod
-    def of_upstream_unavailable(detail: str) -> CredError:
+    def of_upstream_unavailable(detail: str | OAuthEndpointRefusal) -> CredError:
         return CredError(upstream_unavailable=detail)
+
+    @staticmethod
+    def of_oauth_endpoint_refused(field: str) -> CredError:
+        return CredError.of_upstream_unavailable(OAuthEndpointRefusal(field))
 
     @staticmethod
     def of_unsupported_mode(detail: str) -> CredError:
@@ -192,7 +201,10 @@ class CredError:
                     "auth_value: username:password"
                 )
             case "upstream_unavailable":
-                return f"upstream unavailable: {self.upstream_unavailable}"
+                failure: Final = self.upstream_unavailable
+                if isinstance(failure, OAuthEndpointRefusal):
+                    return f"OAuth {failure.field} was refused"
+                return f"upstream unavailable: {failure}"
             case "unsupported_mode":
                 return self.unsupported_mode
             case "precondition_required":
@@ -247,6 +259,13 @@ class HeaderCarrier(LiteLLMBaseModel):
         return self.header_name, formatted
 
 
+class OAuthEndpointTrust(LiteLLMBaseModel):
+    """Immutable admin-approved destination trust for an OAuth token endpoint."""
+
+    model_config = ConfigDict(frozen=True)
+    configured_urls: tuple[str, ...] = ()
+
+
 class AuthorizationCodeConfig(HeaderCarrier):
     """Per-user 3LO; the gateway is the OAuth client and stores the user's token.
 
@@ -287,6 +306,7 @@ class ClientCredentialsConfig(HeaderCarrier):
     audience: str | None = None
     upstream_resource: str | None = None
     token_endpoint_auth_method: Literal["client_secret_post", "client_secret_basic"] | None = None
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
 
 
 class TokenExchangeConfig(HeaderCarrier):
@@ -313,11 +333,13 @@ class TokenExchangeConfig(HeaderCarrier):
     profile: Literal["rfc8693", "entra_obo"] = "rfc8693"
     subject_token_type: str = DEFAULT_SUBJECT_TOKEN_TYPE
     token_exchange_endpoint: str | None = None
+    token_exchange_endpoint_field: Literal["token_exchange_endpoint", "token_url"] = "token_exchange_endpoint"
     audience: str | None = None
     client_id: str | None = None
     client_secret: SecretStr | None = None
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post"] | None = None
     scopes: tuple[str, ...] = ()
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
 
 
 class PrivateKeyJwtAuth(LiteLLMBaseModel):
@@ -341,14 +363,31 @@ class ClientSecretAuth(LiteLLMBaseModel):
 ClientAuth = Annotated[PrivateKeyJwtAuth | ClientSecretAuth, Field(discriminator="source")]
 
 
+class IdJagResourceClient(LiteLLMBaseModel):
+    """The identity the gateway presents to the resource AS on leg 2."""
+
+    model_config = ConfigDict(frozen=True)
+    client_id: str
+    client_auth: ClientAuth
+
+
+class IdJagSubjectSource(str, Enum):
+    """What ID-JAG leg 1 presents as the RFC 8693 subject_token: the identity assertion captured at SSO
+    login, or the refresh token that assertion was exchanged for at the IdP when the user logged in."""
+
+    login_assertion = "login_assertion"
+    refresh_token = "refresh_token"
+
+
 class IdJagConfig(HeaderCarrier):
     """draft-ietf-oauth-identity-assertion-authz-grant (Okta "AI agent token exchange").
 
     Two legs: leg 1 is an RFC 8693 token exchange at the IdP org AS (`org_token_endpoint`) that
     swaps the caller's identity token for an ID-JAG assertion; leg 2 is an RFC 7523 jwt-bearer at
     the upstream resource AS (`resource_token_endpoint`) that swaps the assertion for the access
-    token. The gateway authenticates to both endpoints as `client_id` via `client_auth`. Required
-    fields are enforced at construction so a half-configured server cannot reach the arm.
+    token. The gateway authenticates to the org AS as `client_id` via `client_auth`, and to the
+    resource AS as `resource_client`. Required fields are enforced at construction so a
+    half-configured server cannot reach the arm.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -357,7 +396,10 @@ class IdJagConfig(HeaderCarrier):
     resource_token_endpoint: str
     client_id: str
     client_auth: ClientAuth
+    resource_client: IdJagResourceClient
     subject_token_type: str = "urn:ietf:params:oauth:token-type:id_token"
+    subject_source: IdJagSubjectSource = IdJagSubjectSource.login_assertion
+    endpoint_trust: OAuthEndpointTrust = OAuthEndpointTrust()
     audience: str | None = None
     resource: str | None = None
     scopes: tuple[str, ...] = ()

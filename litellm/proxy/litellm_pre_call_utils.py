@@ -1,5 +1,7 @@
 import asyncio
 import copy
+import hashlib
+import itertools
 import json
 import re
 import time
@@ -7,7 +9,15 @@ from collections import OrderedDict
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Final,
+    Literal,
+    TypeAlias,
+    cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
+)
+from weakref import WeakSet
 
 from fastapi import HTTPException, Request
 from pydantic import TypeAdapter
@@ -19,10 +29,14 @@ from litellm._logging import verbose_logger, verbose_proxy_logger
 from litellm._service_logger import ServiceLogging
 from litellm._uuid import uuid
 from litellm.constants import (
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
     CLIENT_OUTPUT_CEILING_METADATA_KEY,
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
+    EXACT_CACHE_NO_PARTITION,
+    EXACT_CACHE_PARTITION_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     LITELLM_PROXY_MASTER_KEY_ALIAS,
+    MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     OTEL_SERVICE_NAME_METADATA_KEYS,
     PRE_CALL_EXECUTED_GUARDRAILS_KEY,
     ROUTER_USAGE_COUNTED_TOKENS_METADATA_KEY,
@@ -31,6 +45,7 @@ from litellm.constants import (
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
+    UI_SESSION_TOKEN_TEAM_ID,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     X_LITELLM_DISABLE_CALLBACKS,
 )
@@ -43,6 +58,8 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     iter_client_callback_metadata_dicts,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.litellm_core_utils.llm_cost_calc.guardrail_cost import object_mapping
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.litellm_core_utils.url_utils import (
     is_url_destination_allowed_by_host,
@@ -61,7 +78,7 @@ from litellm.proxy._types import (
     TeamCallbackMetadata,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import get_request_route
+from litellm.proxy.auth.auth_utils import get_request_route, reject_unopted_credential_document
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.common_utils.callback_utils import (
     decrypt_callback_vars,
@@ -73,12 +90,14 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     safe_get_request_headers,
 )
 from litellm.proxy.spend_tracking.carried_budget_state import carried_budget_metadata
+from litellm.types.caching import ExactCacheScope
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 
 # Cache special headers as a frozenset for O(1) lookup performance
 _SPECIAL_HEADERS_CACHE: Final = frozenset(str(v.value).lower() for v in SpecialHeaders)
 
 _REDACTED_HEADER_VALUE: Final = "***REDACTED***"
+_DECODED_JSON: Final = TypeAdapter(object)
 _CREDENTIAL_HEADER_NAMES: Final = SpecialHeaders.litellm_credential_header_names() | frozenset(
     {"cookie", "proxy-authorization"}
 )
@@ -122,7 +141,7 @@ def _trace_id_from_otel_span(span: "OtelSpan | None") -> str | None:
     try:
         span_context: Final = span.get_span_context()
         is_valid: Final = span_context.is_valid
-        trace_id: Final = span_context.trace_id
+        trace_id: Final = cast(object, span_context.trace_id)  # cast-ok: trace_id is int at runtime; tests mock it
     except AttributeError:
         return None
     if not is_valid or not isinstance(trace_id, int):
@@ -217,9 +236,12 @@ def sanitize_for_log(value: object) -> str:
 
 from litellm.router import Router
 from litellm.secret_managers.main import get_secret_bool
+from litellm.types.litellm_params import AGENTIC_LOOP_KWARG_NAMES
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.types.services import ServiceTypes
 from litellm.types.utils import (
+    CAPTURE_MESSAGE_CONTENT_VAR,
+    EXCLUDED_SERVICES_VAR,
     CustomPricingLiteLLMParams,
     LlmProviders,
     ProviderSpecificHeader,
@@ -227,6 +249,8 @@ from litellm.types.utils import (
     StandardLoggingUserAPIKeyMetadata,
     SupportedCacheControls,
 )
+
+_DESTINATION_ONLY_CALLBACK_VARS: Final[frozenset[str]] = frozenset({CAPTURE_MESSAGE_CONTENT_VAR, EXCLUDED_SERVICES_VAR})
 
 _CALLBACK_CREDENTIAL_KEYS: Final = frozenset(StandardCallbackDynamicParams.__annotations__) | frozenset(
     {TRUSTED_CALLBACK_VARS_FIELD}
@@ -289,6 +313,11 @@ LITELLM_TRACE_CONTROL_METADATA_FIELDS: Final = frozenset(
     }
 )
 
+
+def _exact_cache_partition_digest(tenant: tuple[str | None, ...]) -> str:
+    return hashlib.sha256(json.dumps(tenant).encode("utf-8")).hexdigest()
+
+
 _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "weights",
     "_router_weights",
@@ -298,6 +327,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     "proxy_server_request",
     "standard_logging_object",
     "secret_fields",
+    "github_copilot_user_session",
     "mock_response",
     "mock_tool_calls",
     "disable_global_guardrails",
@@ -335,14 +365,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     # re-wrapped as a synthetic stream the caller never asked for, or raise the
     # loop ceiling to drive many upstream model calls and sandbox executions
     # from a single request.
-    "_agentic_loop_depth",
-    "_agentic_loop_fingerprints",
-    "_code_interpreter_interception_active",
-    "_code_interpreter_interception_converted_stream",
-    "_code_interpreter_interception_sandbox_key",
-    "_code_interpreter_interception_session_scoped",
-    "_headroom_interception_converted_stream",
-    "max_agentic_loops",
+    *AGENTIC_LOOP_KWARG_NAMES,
     # Recomputed below from the actual caller-controlled timeout sources (headers and
     # body fields); a client-forged value here would let a request either dodge cooldown
     # protection on a real deployment failure or force a false "not caller-controlled"
@@ -372,6 +395,8 @@ _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
     CONSUMED_REQUEST_TAGS_METADATA_KEY,
     ROUTING_REQUEST_TAGS_METADATA_KEY,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
+    MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     "standard_logging_object",
     "litellm_roi_estimator",
     "proxy_server_request",
@@ -402,10 +427,7 @@ _ALLOW_CLIENT_MESSAGE_REDACTION_OPT_OUT_METADATA_KEY: Final = "allow_client_mess
 _CLIENT_PRICING_CONTROL_FIELDS: Final = frozenset(CustomPricingLiteLLMParams.model_fields.keys()) | {"base_model"}
 # ``model_info`` carries the same pricing fields when read by
 # ``use_custom_pricing_for_model``; strip from metadata for the same reason.
-# ``standard_logging_guardrail_information`` is proxy-written telemetry summed
-# into response_cost and spend; a client seeding it forges (even negative)
-# guardrail cost.
-_CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info", "standard_logging_guardrail_information"})
+_CLIENT_PRICING_METADATA_FIELDS: Final = frozenset({"model_info"})
 # ``attempted_fallbacks`` and ``original_model_group`` are written by the router
 # and read by spend logs as fact; a client value has no legitimate meaning and no
 # key or team setting keeps it, so the strip is never gated.
@@ -497,7 +519,7 @@ def _normalized_metadata_object(field: str, value: object) -> Mapping[str, objec
     """
     if isinstance(value, dict):
         return value
-    if isinstance(value, str) and isinstance((parsed := safe_json_loads(value)), dict):
+    if isinstance(value, str) and isinstance((parsed := _DECODED_JSON.validate_python(safe_json_loads(value))), dict):
         return parsed
     raise _invalid_metadata_type_error(field=field, value=value)
 
@@ -579,13 +601,17 @@ def _key_or_team_allows_client_pricing_override(
     )
 
 
+def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
+    return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
+
+
 def _strip_client_message_redaction_opt_out(data: dict[str, object]) -> None:
     stripped: Final[list[str]] = []
-    if "turn_off_message_logging" in data and _is_false_like(data["turn_off_message_logging"]):
+    if _opts_out_of_message_redaction(data):
         stripped.append("turn_off_message_logging")
         data.pop("turn_off_message_logging", None)
     for slot_label, metadata in iter_client_callback_metadata_dicts(data):
-        if "turn_off_message_logging" in metadata and _is_false_like(metadata["turn_off_message_logging"]):
+        if _opts_out_of_message_redaction(metadata):
             stripped.append(f"{slot_label}.turn_off_message_logging")
             metadata.pop("turn_off_message_logging", None)
     if stripped:
@@ -659,6 +685,62 @@ def _strip_client_pricing_overrides(data: dict[str, object]) -> None:
             "metadata to keep these values.",
             ", ".join(stripped),
         )
+
+
+_GUARDRAIL_BILLING_BUCKETS: Final = ("metadata", "litellm_metadata", "proxy_server_request")
+_PREPARED_LOGGING_OBJS: Final[WeakSet[LiteLLMLoggingObj]] = WeakSet()
+
+
+class GuardrailBillingMetadata(dict[str, object]):
+    """A metadata or request-context bucket marked after incoming guardrail entries were removed."""
+
+
+def prepare_custom_guardrail_billing(data: dict[str, object]) -> None:  # mutable-ok: prepares the hook input in place
+    for name in ("metadata", "litellm_metadata"):
+        if (bucket := object_mapping(data.get(name))) is not None:
+            data[name] = GuardrailBillingMetadata(  # rebind-ok: subsequent hooks write charges into this clean bucket
+                (key, value) for key, value in bucket.items() if key != "standard_logging_guardrail_information"
+            )
+    if (proxy_req := object_mapping(data.get("proxy_server_request"))) is not None:
+        data["proxy_server_request"] = GuardrailBillingMetadata(proxy_req)  # rebind-ok: survives metadata reassignment
+    if isinstance(logging_obj := data.get("litellm_logging_obj"), LiteLLMLoggingObj):
+        _PREPARED_LOGGING_OBJS.add(logging_obj)
+
+
+def is_custom_guardrail_billing_prepared(fields: Mapping[str, object]) -> bool:
+    if any(isinstance(fields.get(name), GuardrailBillingMetadata) for name in _GUARDRAIL_BILLING_BUCKETS):
+        return True
+    litellm_params: Final = object_mapping(fields.get("litellm_params"))
+    if litellm_params is not None and isinstance(litellm_params.get("proxy_server_request"), GuardrailBillingMetadata):
+        return True
+    logging_obj: Final = fields.get("litellm_logging_obj")
+    return isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj in _PREPARED_LOGGING_OBJS
+
+
+def carry_custom_guardrail_billing_provenance(
+    request_data: dict[str, object],  # mutable-ok: preserves provenance on failure hook input
+    logging_obj: object,
+) -> None:
+    """Keep prepared-request provenance on ``request_data`` after ``litellm_logging_obj`` is popped."""
+    if not (isinstance(logging_obj, LiteLLMLoggingObj) and logging_obj in _PREPARED_LOGGING_OBJS):
+        return
+    if any(isinstance(request_data.get(name), GuardrailBillingMetadata) for name in _GUARDRAIL_BILLING_BUCKETS):
+        return
+    proxy_req: Final = object_mapping(request_data.get("proxy_server_request"))
+    request_data["proxy_server_request"] = GuardrailBillingMetadata(proxy_req or {})  # rebind-ok: keep provenance
+
+
+def strip_client_guardrail_information(data: dict[str, object]) -> None:  # mutable-ok: strips the request body in place
+    """Guardrail hooks write this field and its cost is billed, so no key or team setting keeps a caller's value."""
+    for metadata_key in ("metadata", "litellm_metadata"):
+        if (
+            isinstance(metadata := data.get(metadata_key), dict)
+            and "standard_logging_guardrail_information" in metadata
+        ):
+            del metadata["standard_logging_guardrail_information"]
+            verbose_proxy_logger.debug(
+                "Stripped client-supplied guardrail information from request body: %s", metadata_key
+            )
 
 
 def _strip_router_reserved_metadata(
@@ -909,7 +991,9 @@ def apply_missing_session_id_policy(
             )
 
 
-def should_auto_drop_params_for_agentic_cli(user_agent: str, data: dict, proxy_config: ProxyConfig) -> bool:
+def should_auto_drop_params_for_agentic_cli(
+    user_agent: str, caller_set_drop_params: bool, proxy_config: ProxyConfig
+) -> bool:
     """drop_params defaults to on for agentic CLIs so their client-specific
     params (e.g. Claude Code's thinking, Codex's service_tier) don't fail
     requests routed to providers that reject them. An explicit drop_params
@@ -919,7 +1003,7 @@ def should_auto_drop_params_for_agentic_cli(user_agent: str, data: dict, proxy_c
 
     if not (is_claude_code_user_agent(user_agent) or is_codex_user_agent(user_agent)):
         return False
-    if "drop_params" in data:
+    if caller_set_drop_params:
         return False
     config: Final = getattr(proxy_config, "config", None)
     litellm_settings: Final = config.get("litellm_settings") if isinstance(config, dict) else None
@@ -976,6 +1060,8 @@ def convert_key_logging_metadata_to_callback(
             team_callback_settings_obj.callbacks.append(data.callback_name)
 
     for var, value in data.callback_vars.items():
+        if var in _DESTINATION_ONLY_CALLBACK_VARS:
+            continue
         # New Relic routing reads these from the trusted-vars overlay with no
         # callback-name check, so scope them to the newrelic entry: a team that
         # put newrelic_* under a different callback never asked for New Relic and
@@ -1085,6 +1171,36 @@ def get_dynamic_logging_metadata(
     return callback_settings_obj
 
 
+def _callback_settings_fields(callback_settings_obj: TeamCallbackMetadata) -> Mapping[str, object]:
+    callback_vars: Final = callback_settings_obj.callback_vars
+    return {
+        "success_callback": callback_settings_obj.success_callback,
+        "failure_callback": callback_settings_obj.failure_callback,
+        **({**callback_vars, TRUSTED_CALLBACK_VARS_FIELD: callback_vars} if callback_vars is not None else {}),
+    }
+
+
+def _key_metadata(user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, object]:
+    return user_api_key_dict.metadata or {}  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # bare dict field
+
+
+def key_and_team_logging_fields(user_api_key_dict: UserAPIKeyAuth, proxy_config: ProxyConfig) -> Mapping[str, object]:
+    callback_settings_obj: Final = get_dynamic_logging_metadata(
+        user_api_key_dict=user_api_key_dict, proxy_config=proxy_config
+    )
+    disabled_callbacks: Final = _key_metadata(user_api_key_dict).get("litellm_disabled_callbacks")
+    return MappingProxyType(
+        {
+            **(_callback_settings_fields(callback_settings_obj) if callback_settings_obj is not None else {}),
+            **(
+                {"litellm_disabled_callbacks": disabled_callbacks}
+                if disabled_callbacks and isinstance(disabled_callbacks, list)
+                else {}
+            ),
+        }
+    )
+
+
 _get_dynamic_logging_metadata: Final = get_dynamic_logging_metadata
 
 
@@ -1163,7 +1279,6 @@ def resolve_tenant_otel_destinations(
     span still routes to the tenant's credentials the way it did then.
     """
     from litellm.integrations.otel.model.config import is_otel_v2_enabled
-    from litellm.integrations.otel.presets.destinations import destination_for
 
     if not is_otel_v2_enabled():
         return ()
@@ -1187,23 +1302,29 @@ def resolve_tenant_otel_destinations(
         for name in dict.fromkeys(
             callback.callback_name for callback in callbacks if callback.callback_type != "failure"
         )
-        if (
-            destination := destination_for(
-                name,
-                _tenant_otel_params(
-                    MappingProxyType(
-                        {
-                            var: value
-                            for callback in callbacks
-                            if callback.callback_name == name
-                            for var, value in callback.callback_vars.items()
-                        }
-                    )
-                ),
-                _tenant_service_name(user_api_key_dict),
+        if (destination := _tenant_destination(name, callbacks, _tenant_service_name(user_api_key_dict))) is not None
+    )
+
+
+def _tenant_destination(
+    name: str, callbacks: Sequence[AddTeamCallback], service_name: str | None
+) -> "OtelDestination | None":
+    from litellm.integrations.otel.model.config import parse_capture_message_content, parse_excluded_services
+    from litellm.integrations.otel.presets.destinations import destination_for
+
+    callback_vars: Final = MappingProxyType(
+        dict(
+            itertools.chain.from_iterable(
+                callback.callback_vars.items() for callback in callbacks if callback.callback_name == name
             )
         )
-        is not None
+    )
+    return destination_for(
+        name,
+        _tenant_otel_params(callback_vars),
+        service_name,
+        parse_capture_message_content(callback_vars.get(CAPTURE_MESSAGE_CONTENT_VAR)),
+        parse_excluded_services(callback_vars.get(EXCLUDED_SERVICES_VAR)),
     )
 
 
@@ -1540,7 +1661,7 @@ class LiteLLMProxyRequestSetup:
         headers: dict,
         request_data: Mapping[str, object],
         user_api_key_dict: UserAPIKeyAuth,
-        general_settings: dict[str, Any] | None = None,
+        general_settings: dict[str, object] | None = None,
     ) -> LitellmDataForBackendLLMCall:
         """
         - Adds user from headers
@@ -1686,6 +1807,34 @@ class LiteLLMProxyRequestSetup:
         if isinstance(data[_metadata_variable_name], dict):
             data[_metadata_variable_name].update(metadata_from_headers)
         return data
+
+    @staticmethod
+    def get_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, scope: ExactCacheScope) -> str:
+        """The caller's exact-cache partition, or ``EXACT_CACHE_NO_PARTITION`` for a caller with no key or user."""
+        team: Final = user_api_key_dict.team_id
+        if scope == ExactCacheScope.TEAM and team and team != UI_SESSION_TOKEN_TEAM_ID:
+            return _exact_cache_partition_digest((scope.value, team))
+        api_key: Final = LiteLLMProxyRequestSetup.get_logged_api_key(user_api_key_dict)
+        if not (api_key or user_api_key_dict.user_id or user_api_key_dict.user_email):
+            return EXACT_CACHE_NO_PARTITION
+        return _exact_cache_partition_digest(
+            (
+                ExactCacheScope.KEY.value,
+                user_api_key_dict.org_id,
+                team,
+                api_key,
+                user_api_key_dict.user_id,
+                user_api_key_dict.user_email,
+            )
+        )
+
+    @staticmethod
+    def get_configured_exact_cache_partition(user_api_key_dict: UserAPIKeyAuth, proxy_config: object) -> str:
+        """The partition for ``user_api_key_dict`` under the proxy's ``exact_cache_scope``; read it before header mappings."""
+        configured: Final[object] = getattr(proxy_config, "exact_cache_scope", None)
+        return LiteLLMProxyRequestSetup.get_exact_cache_partition(
+            user_api_key_dict, configured if isinstance(configured, ExactCacheScope) else ExactCacheScope.KEY
+        )
 
     @staticmethod
     def get_logged_api_key(user_api_key_dict: UserAPIKeyAuth) -> str | None:
@@ -1952,7 +2101,9 @@ class LiteLLMProxyRequestSetup:
         return TeamCallbackMetadata(
             success_callback=team_config.get("success_callback", None),
             failure_callback=team_config.get("failure_callback", None),
-            callback_vars=callback_vars_dict,
+            callback_vars=cast(  # cast-ok: callback_vars_dict values are str-coerced above
+                "dict[str, str]", callback_vars_dict
+            ),
         )
 
     @staticmethod
@@ -2117,6 +2268,15 @@ def refresh_proxy_server_request_body_snapshot(
         )
 
 
+def _reject_unopted_credential_document(api_key: str, general_settings: Mapping[str, object] | None) -> None:
+    try:
+        reject_unopted_credential_document(api_key, general_settings or {})
+    except ValueError as e:
+        raise ProxyException(
+            message=f"Authentication Error, {e}", type=ProxyErrorTypes.auth_error, param="None", code=401
+        )
+
+
 async def add_litellm_data_to_request(
     data: dict,
     request: Request,
@@ -2211,6 +2371,7 @@ async def add_litellm_data_to_request(
     verbose_proxy_logger.debug("Raw Headers: %s", _raw_headers)
 
     if forward_llm_auth and "x-api-key" in _headers:
+        _reject_unopted_credential_document(_headers["x-api-key"], general_settings)
         data["api_key"] = _headers["x-api-key"]
         verbose_proxy_logger.debug(
             "Setting client-provided x-api-key as api_key parameter (will override deployment key)"
@@ -2282,6 +2443,14 @@ async def add_litellm_data_to_request(
         data=data, headers=_headers, user_api_key_dict=user_api_key_dict
     )
 
+    # Header mappings can overwrite user_id below; the key/JWT identity is the only
+    # one allowed to load per-user provider credentials or choose the cache partition.
+    authenticated_user_id: Final = user_api_key_dict.user_id
+    exact_cache_partition: Final = (
+        None
+        if litellm.cache is None
+        else LiteLLMProxyRequestSetup.get_configured_exact_cache_partition(user_api_key_dict, proxy_config)
+    )
     user_api_key_dict = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
         general_settings, user_api_key_dict, _headers
     )
@@ -2364,6 +2533,7 @@ async def add_litellm_data_to_request(
     # would silently skip the field.
     if not _key_or_team_allows_client_pricing_override(user_api_key_dict):
         _strip_client_pricing_overrides(data)
+    strip_client_guardrail_information(data)
     _strip_router_reserved_metadata(data)
 
     # Same reason as the strips above: runs after the metadata string-to-dict parse
@@ -2425,6 +2595,10 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         _metadata_variable_name=_metadata_variable_name,
     )
+    if exact_cache_partition is not None:
+        data[_metadata_variable_name][EXACT_CACHE_PARTITION_METADATA_KEY] = (  # rebind-ok: data is an out-param
+            exact_cache_partition
+        )
     data[_metadata_variable_name]["litellm_api_version"] = version
 
     if general_settings is not None:
@@ -2504,6 +2678,9 @@ async def add_litellm_data_to_request(
     data[_metadata_variable_name]["user_api_key_user_max_budget"] = user_api_key_dict.user_max_budget
     user_model_budget: Final = user_api_key_dict.user_model_max_budget
     data[_metadata_variable_name]["user_api_key_user_model_max_budget"] = user_model_budget  # rebind-ok: out-param
+    data[_metadata_variable_name][  # rebind-ok: adds member budget for spend tracking
+        "user_api_key_team_member_model_max_budget"
+    ] = user_api_key_dict.team_member_model_max_budget
     data[_metadata_variable_name].update(carried_budget_metadata(user_api_key_dict))
 
     data[_metadata_variable_name]["user_api_key_metadata"] = strip_callback_config(user_api_key_dict.metadata)
@@ -2541,27 +2718,21 @@ async def add_litellm_data_to_request(
         if (
             general_settings is not None
             and general_settings.get("use_x_forwarded_for") is True
-            and request is not None
             and hasattr(request, "headers")
             and "x-forwarded-for" in request.headers
         ):
             requester_ip_address = request.headers["x-forwarded-for"]
-        elif (
-            request is not None
-            and hasattr(request, "client")
-            and hasattr(request.client, "host")
-            and request.client is not None
-        ):
+        elif hasattr(request, "client") and hasattr(request.client, "host") and request.client is not None:
             requester_ip_address = request.client.host
     data[_metadata_variable_name]["requester_ip_address"] = requester_ip_address
 
     # Add User-Agent
     user_agent = ""
-    if request is not None and hasattr(request, "headers") and "user-agent" in request.headers:
+    if hasattr(request, "headers") and "user-agent" in request.headers:
         user_agent = request.headers["user-agent"]
     data[_metadata_variable_name]["user_agent"] = user_agent
 
-    if should_auto_drop_params_for_agentic_cli(user_agent, data, proxy_config):
+    if should_auto_drop_params_for_agentic_cli(user_agent, "drop_params" in data, proxy_config):
         data["drop_params"] = True
 
     # Merge caller-supplied tags (x-litellm-tags header, data["tags"] root-level)
@@ -2649,15 +2820,33 @@ async def add_litellm_data_to_request(
         getattr(request.state, "litellm_roi_estimator", False) is True
     )
 
-    verbose_proxy_logger.debug("[PROXY] returned data from litellm_pre_call_utils: %s", data)
+    verbose_proxy_logger.debug(
+        "[PROXY] returned data from litellm_pre_call_utils: %s",
+        data,
+    )
 
     # Team/Project credential overrides from model_config
     # Placed after the debug log to avoid leaking credential secrets in logs
     _apply_credential_overrides_from_model_config(
         data=data,
         user_api_key_dict=user_api_key_dict,
-        pre_alias_model_name=_pre_alias_model,
+        pre_alias_model_name=cast("str | None", _pre_alias_model),  # cast-ok: the pre-alias model name arrives as a str
         llm_router=llm_router,
+    )
+
+    await _resolve_user_provider_credentials_for_request(
+        data=cast("dict[str, object]", data),  # cast-ok: data is the untyped request body dict
+        authenticated_user_id=authenticated_user_id,
+        team_id=user_api_key_dict.team_id,
+        llm_router=llm_router,
+        router_settings=(
+            cast("dict[str, object]", rs)  # cast-ok: router_settings is a plain config dict
+            if isinstance(
+                rs := cast("object", user_api_key_dict.router_settings),  # cast-ok: config dict
+                dict,
+            )
+            else None
+        ),
     )
 
     ## ENFORCED PARAMS CHECK
@@ -2669,6 +2858,9 @@ async def add_litellm_data_to_request(
         user_api_key_dict=user_api_key_dict,
         premium_user=premium_user,
     )
+
+    if general_settings is not None and general_settings.get("bill_all_guardrail_entries_on_failure") is True:
+        prepare_custom_guardrail_billing(cast("dict[str, object]", data))  # cast-ok: proxy request JSON object
 
     end_time: Final = time.time()
     asyncio.create_task(
@@ -2683,6 +2875,405 @@ async def add_litellm_data_to_request(
     )
 
     return data
+
+
+_REQUEST_FALLBACK_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_FALLBACK_DISCOVERY_LIMIT: Final = 256
+
+
+def _per_user_oauth_configured() -> bool:
+    """Whether any configured credential opted into per-user GitHub OAuth.
+
+    Cheap in-memory precondition for all of the fallback discovery below: with
+    no per-user credential there is nothing to discover, so every code path in
+    this section (traversal, request-list size limit) must stay byte-identical
+    to shared-mode behavior."""
+    from litellm.constants import (
+        GITHUB_COPILOT_AUTH_TYPE_KEY,
+        GITHUB_COPILOT_PER_USER_AUTH_TYPE,
+    )
+
+    return any(
+        credential.credential_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+        for credential in (litellm.credential_list or ())
+    )
+
+
+def _all_per_user_credential_names() -> tuple[str, ...]:
+    """Every credential name configured for per-user GitHub OAuth, so one DB
+    query can prefetch all of the caller's connections when an auto-router
+    deployment may route to a Copilot group at request time."""
+    from litellm.constants import (
+        GITHUB_COPILOT_AUTH_TYPE_KEY,
+        GITHUB_COPILOT_PER_USER_AUTH_TYPE,
+    )
+
+    return tuple(
+        credential.credential_name
+        for credential in (litellm.credential_list or ())
+        if credential.credential_name
+        and credential.credential_values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE
+    )
+
+
+def _fallback_entry_target_count(entry: object) -> int:
+    """Work units one fallback entry carries, floored so nothing counts as zero:
+    a bare string or any non-dict counts 1; a dict entry counts one unit per
+    key plus one per target in its value lists, so empty lists and scalar
+    values still cost what the router scan costs."""
+    if isinstance(entry, dict):
+        entry_dict: Final = cast("dict[object, object]", entry)  # cast-ok: fallback entries are plain dicts at runtime
+        return sum(
+            max(1, len(cast("Sequence[object]", value)))  # cast-ok: fallback values are scalar or list entries
+            if isinstance(value, list)
+            else 1
+            for value in entry_dict.values()
+        )
+    return 1
+
+
+def _fallback_lists(
+    data: Mapping[str, object],
+    llm_router: litellm.Router,
+    router_settings: Mapping[str, object] | None,
+    team_router_settings: Mapping[str, object] | None,
+) -> tuple[Sequence[object], ...]:
+    """Every fallback list the router can route this request through: the three
+    router-level lists, the same three keys from the request body (which replace
+    the router's when present, so the union is the safe superset), and the
+    key/team ``router_settings.fallbacks`` the proxy prefers over router-level
+    fallbacks in ``_configured_fallbacks``."""
+    lists: Final[list[Sequence[object]]] = []  # mutable-ok: accumulates each fallback list found
+    for router_list in (
+        cast("object", llm_router.fallbacks),  # cast-ok: router fallback attrs are untyped
+        cast("object", llm_router.context_window_fallbacks),  # cast-ok: router fallback attrs are untyped
+        cast("object", llm_router.content_policy_fallbacks),  # cast-ok: router fallback attrs are untyped
+    ):
+        if isinstance(router_list, list):
+            lists.append(cast("Sequence[object]", router_list))  # cast-ok: fallback lists hold mixed entry shapes
+    for key in _REQUEST_FALLBACK_KEYS:
+        entries: object = data.get(key)
+        if isinstance(entries, list):
+            lists.append(cast("Sequence[object]", entries))  # cast-ok: request fallback lists hold mixed entry shapes
+    for settings in (router_settings, team_router_settings):
+        key_fallbacks: object = settings.get("fallbacks") if settings is not None else None
+        if isinstance(key_fallbacks, list):
+            lists.append(
+                cast("Sequence[object]", key_fallbacks)  # cast-ok: settings fallback lists hold mixed entry shapes
+            )
+    return tuple(lists)
+
+
+_FallbackIndex: TypeAlias = tuple[Mapping[str, tuple[str, ...]], tuple[object, ...]]
+
+
+def _index_fallback_list(fallback_list: Sequence[object]) -> _FallbackIndex:
+    """Index one fallback list once: an exact ``{source_key: targets}`` map for
+    bare keys (duplicate keys union their targets, a superset of the router's
+    first-wins resolution), plus the entries only the router matcher can score
+    ("*" keys, provider-prefixed keys, bare-string generic targets)."""
+    exact: Final[dict[str, tuple[str, ...]]] = {}  # mutable-ok: one entry per bare source key
+    fuzzy: Final[list[object]] = []  # mutable-ok: accumulates matcher-only entries
+    for entry in fallback_list:
+        if isinstance(entry, dict) and entry:
+            entry_dict = cast("dict[object, object]", entry)  # cast-ok: fallback entries are plain dicts at runtime
+            key = next(iter(entry_dict))
+            raw = entry_dict[key]
+            values = (
+                cast("Sequence[object]", raw)  # cast-ok: fallback values are scalar or list entries
+                if isinstance(raw, list)
+                else ([raw] if raw is not None else [])
+            )
+            targets = tuple(name for value in values if (name := _fallback_target_name(value)) is not None)
+            if isinstance(key, str) and not ("*" in key or "/" in key):
+                exact[key] = exact.get(key, ()) + targets
+            else:
+                fuzzy.append(entry)
+        else:
+            fuzzy.append(entry)
+    return exact, tuple(fuzzy)
+
+
+def _fuzzy_entry_matched(entry: object, resolved: object) -> bool:
+    """Whether a fuzzy entry is the one the router matcher returned for a group,
+    so its targets never get expanded a second time."""
+    if isinstance(entry, dict) and entry:
+        entry_dict: Final = cast("dict[object, object]", entry)  # cast-ok: fallback entries are plain dicts at runtime
+        value: Final = entry_dict[next(iter(entry_dict))]
+        return value is resolved or value == resolved
+    if isinstance(entry, str):
+        return resolved == [entry]
+    return False
+
+
+def _fallback_edges(
+    indexed_lists: Sequence[_FallbackIndex],
+    model_group: str,
+    fired_fuzzy: set[tuple[int, int]],  # mutable-ok: records which fuzzy entries already expanded
+) -> frozenset[str]:
+    """Targets routing would pick for ``model_group``: exact-map hits on the group
+    and its provider-stripped suffix, plus the router matcher run over the fuzzy
+    entries that have not fired yet (tracked in ``fired_fuzzy`` by
+    ``(list_index, entry_index)``), so each entry's targets are expanded once."""
+    from litellm.router_utils.fallback_event_handlers import get_fallback_model_group
+
+    stripped: Final = model_group.split("/", 1)[1] if "/" in model_group else None
+    targets: Final[set[str]] = set()  # mutable-ok: accumulates fallback targets
+    for list_index, (exact, fuzzy) in enumerate(indexed_lists):
+        targets.update(exact.get(model_group, ()))
+        if stripped is not None:
+            targets.update(exact.get(stripped, ()))
+        pending = tuple(index for index in range(len(fuzzy)) if (list_index, index) not in fired_fuzzy)
+        if not pending:
+            continue
+        resolved = get_fallback_model_group(fallbacks=[fuzzy[index] for index in pending], model_group=model_group)[0]
+        values = resolved if isinstance(resolved, list) else ([resolved] if resolved is not None else [])
+        targets.update(name for value in values if (name := _fallback_target_name(value)) is not None)
+        if resolved is not None:
+            fired_fuzzy.update((list_index, index) for index in pending if _fuzzy_entry_matched(fuzzy[index], resolved))
+    return frozenset(targets)
+
+
+def _fallback_target_name(value: object) -> str | None:
+    """The group a single fallback target names: a bare string, or the
+    ``{"model": "..."}`` advanced entry the router accepts."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict):
+        model_value: Final = cast("dict[str, object]", value).get(  # cast-ok: fallback dict entries are str-keyed
+            "model"
+        )
+        return model_value if isinstance(model_value, str) else None
+    return None
+
+
+def _fallback_target_groups(
+    llm_router: litellm.Router,
+    data: Mapping[str, object],
+    router_settings: Mapping[str, object] | None,
+    team_router_settings: Mapping[str, object] | None,
+    model_group: str,
+) -> frozenset[str]:
+    """Transitive closure over every fallback graph that can route this request:
+    a chain like A -> B -> C must still surface C's per-user credential. Every
+    entry the router could match is indexed or matcher-scored, so discovery is
+    a faithful superset of what routing can reach; the only bound is the 400 on
+    caller-supplied fallback lists in the resolver. A fuzzy entry whose targets
+    already expanded once is marked fired in ``fired_fuzzy`` and never matched
+    or expanded again, so total target visits stay O(total targets)."""
+    indexed: Final = tuple(
+        _index_fallback_list(fallback_list)
+        for fallback_list in _fallback_lists(data, llm_router, router_settings, team_router_settings)
+    )
+    seen: Final[set[str]] = set()  # mutable-ok: BFS visited set
+    frontier: Final[list[str]] = [model_group]  # mutable-ok: BFS work list
+    fired_fuzzy: Final[set[tuple[int, int]]] = set()  # mutable-ok: fired (list, entry) indexes
+    while frontier:
+        group = frontier.pop()
+        for target in _fallback_edges(indexed, group, fired_fuzzy):
+            if target not in seen and target != model_group:
+                seen.add(target)
+                frontier.append(target)
+    return frozenset(seen)
+
+
+def _per_user_credential_names_for_groups(
+    llm_router: litellm.Router,
+    model_groups: frozenset[str],
+    team_id: str | None,
+) -> tuple[str, ...]:
+    from litellm.constants import (
+        GITHUB_COPILOT_AUTH_TYPE_KEY,
+        GITHUB_COPILOT_PER_USER_AUTH_TYPE,
+    )
+    from litellm.router_utils.auto_router_model_naming import classify_strategy_router_model
+
+    names: Final[list[str]] = []  # mutable-ok: accumulates one name per per-user deployment
+    for group in model_groups:
+        by_name = llm_router.get_model_list(model_name=group, team_id=team_id) or ()
+        deployment_id_match = llm_router.get_deployment(model_id=group)
+        deployments: Sequence[object] = (
+            *by_name,
+            *((deployment_id_match,) if deployment_id_match is not None else ()),
+        )
+        for deployment in deployments:
+            dep_map = (
+                cast("Mapping[str, object]", deployment)  # cast-ok: deployments are str-keyed dicts or objects
+                if isinstance(deployment, Mapping)
+                else None
+            )
+            litellm_params: object = (
+                dep_map.get("litellm_params") if dep_map is not None else getattr(deployment, "litellm_params", None)
+            )
+            lp_map = (
+                cast("Mapping[str, object]", litellm_params)  # cast-ok: deployment litellm_params is a str-keyed dict
+                if isinstance(litellm_params, Mapping)
+                else None
+            )
+            deployment_model: object = (
+                lp_map.get("model")
+                if lp_map is not None
+                else getattr(
+                    litellm_params,
+                    "model",
+                    None,
+                )
+            )
+            if isinstance(deployment_model, str) and classify_strategy_router_model(deployment_model) is not None:
+                return _all_per_user_credential_names()
+            credential_name_obj: object = (
+                lp_map.get("litellm_credential_name")
+                if lp_map is not None
+                else getattr(
+                    litellm_params,
+                    "litellm_credential_name",
+                    None,
+                )
+            )
+            if not isinstance(credential_name_obj, str) or not credential_name_obj or credential_name_obj in names:
+                continue
+            credential = CredentialAccessor.find_credential(credential_name_obj)
+            if credential is None:
+                continue
+            values = cast(  # cast-ok: credential_values is a plain dict at runtime
+                Mapping[object, object], credential.credential_values
+            )
+            if values.get(GITHUB_COPILOT_AUTH_TYPE_KEY) == GITHUB_COPILOT_PER_USER_AUTH_TYPE:
+                names.append(credential_name_obj)
+    return tuple(names)
+
+
+async def _team_router_settings(user_api_key_dict_team_id: str | None) -> Mapping[str, object] | None:
+    """The team's router_settings, which _configured_fallbacks prefers after the
+    key's (hierarchical Key > Team). Mirrors the cached get_team_object lookup the
+    proxy uses so no extra DB read lands on the hot path."""
+    if not user_api_key_dict_team_id:
+        return None
+    try:
+        from litellm.proxy.auth.auth_checks import get_team_object
+        from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+
+        if prisma_client is None:
+            return None
+        team_obj: Final = await get_team_object(
+            team_id=user_api_key_dict_team_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+        settings: Final = getattr(team_obj, "router_settings", None)
+        return (
+            cast("Mapping[str, object]", settings)  # cast-ok: team router_settings is a plain config dict
+            if isinstance(settings, Mapping)
+            else None
+        )
+    except Exception:  # noqa: BLE001  # advisory discovery must never break the request
+        return None
+
+
+async def _resolve_user_provider_credentials_for_request(
+    data: dict[str, object],  # mutable-ok: writes resolved credentials into the nested secret_fields dict
+    authenticated_user_id: str | None,
+    team_id: str | None,
+    llm_router: litellm.Router | None,
+    router_settings: Mapping[str, object] | None = None,
+) -> None:
+    """Resolve the calling user's per-user provider connections into secret_fields.
+
+    Runs after model alias rewrites so ``data['model']`` is the final requested
+    model. ``authenticated_user_id`` is the identity established by the validated
+    API key or JWT, never a header-mapped value, so a caller cannot load another
+    user's stored token. Never raises for "not connected": shared deployments in
+    the same group still serve the request, so the provider-side helper is the
+    one that fails the call with a 401 when per-user mode applies."""
+    user_id: Final = authenticated_user_id
+    model: Final = data.get("model")
+    if llm_router is None or not isinstance(model, str):
+        return
+    # With no per-user credential configured there is nothing to discover: no
+    # traversal, no size check, identical behavior to a shared-mode-only proxy.
+    if not _per_user_oauth_configured():
+        return
+    # The one caller-controlled input to discovery is the request body's own
+    # fallback lists, so the size bound lives here instead of on the scan: admin
+    # lists (router, key/team router_settings) are always read in full. The
+    # bound is on aggregate target names, not outer entries, so a single dict
+    # holding thousands of targets is counted honestly.
+    request_fallback_targets: Final = sum(
+        sum(
+            _fallback_entry_target_count(entry)
+            for entry in cast("Sequence[object]", entries)  # cast-ok: request fallback lists hold mixed entry shapes
+        )
+        for key in _REQUEST_FALLBACK_KEYS
+        if isinstance(entries := data.get(key), list)
+    )
+    if request_fallback_targets > _FALLBACK_DISCOVERY_LIMIT:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"fallback lists in the request body cannot exceed {_FALLBACK_DISCOVERY_LIMIT} entries"),
+        )
+    from litellm.router_utils.common_utils import resolve_model_group_alias
+
+    # Discovery must see the group the router actually routes to, so include the
+    # post-alias name from every alias map that may still rewrite data["model"]
+    # after this function (litellm.model_alias_map, router_settings.model_group_alias).
+    requested_groups: Final = frozenset(
+        target
+        for target in (
+            model,
+            litellm.model_alias_map.get(model),
+            (
+                resolve_model_group_alias(router_settings.get("model_group_alias"), model)
+                if router_settings is not None
+                else None
+            ),
+        )
+        if isinstance(target, str) and target
+    )
+    team_router_settings: Final = await _team_router_settings(user_api_key_dict_team_id=team_id)
+    model_groups: Final = frozenset(
+        itertools.chain.from_iterable(
+            (requested_groups,)
+            + tuple(
+                _fallback_target_groups(llm_router, data, router_settings, team_router_settings, group)
+                for group in requested_groups
+            )
+        )
+    )
+    credential_names: Final = _per_user_credential_names_for_groups(llm_router, model_groups, team_id)
+    if credential_names and "litellm_credential_name" in data:
+        raise HTTPException(
+            status_code=400,
+            detail="litellm_credential_name cannot be set in the request body for a model that uses per-user GitHub OAuth",
+        )
+    if not isinstance(user_id, str) or not user_id or not credential_names:
+        return
+
+    from litellm.proxy.proxy_server import prisma_client, user_api_key_cache
+    from litellm.types.proxy.litellm_pre_call_utils import RedactedDict
+
+    from .credential_endpoints.user_provider_credentials import aget_user_provider_credentials
+
+    if prisma_client is None:
+        return
+    try:
+        connections: Final = await aget_user_provider_credentials(
+            prisma_client=prisma_client,
+            cache=user_api_key_cache,
+            user_id=user_id,
+            credential_names=credential_names,
+        )
+    except Exception:  # noqa: BLE001  # credential lookup failures degrade to the shared deployment, never break the request
+        verbose_proxy_logger.exception(
+            "_resolve_user_provider_credentials_for_request: failed to load user provider credentials"
+        )
+        return
+
+    secret_fields: Final = data.get("secret_fields")
+    if not isinstance(secret_fields, dict):
+        return
+    secret_fields["user_provider_credentials"] = RedactedDict(dict(connections))
+    secret_fields["user_provider_credentials_user_id"] = user_id
 
 
 def _warn_stale_team_alias_once(warning_key: str, message: str, *args: str) -> None:

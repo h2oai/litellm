@@ -1,4 +1,5 @@
 import ast, asyncio, importlib, time
+import contextlib
 import copy
 import functools
 import gc
@@ -9,10 +10,11 @@ import os
 import sys
 import threading
 import warnings
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Final, Literal
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
+from typing import TYPE_CHECKING, Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import httpx
@@ -25,9 +27,10 @@ from pydantic import BaseModel
 
 import litellm
 from litellm import APIConnectionError, Router
+from litellm._logging import verbose_logger, verbose_router_logger
 from litellm.caching import RedisCache, RedisClusterCache
 from litellm.caching.caching import DualCache
-from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.caching.in_memory_cache import DEFAULT_MAX_SIZE_IN_MEMORY, InMemoryCache
 from litellm.caching.redis_cache import _redis_circuit_breaker_guard
 from litellm.exceptions import GuardrailRaisedException, MidStreamFallbackError, ModifyResponseException
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
@@ -35,31 +38,37 @@ from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.plumbing.context import set_request_root_span
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.llms.anthropic.pass_through.messages.streaming_iterator import closing_superseded_attempt
 from litellm.llms.anthropic.pass_through.messages.agentic_streaming_iterator import (
     SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES,
 )
 from litellm.llms.bedrock.common_utils import BedrockError
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, ProxyException, UserAPIKeyAuth
 from litellm.router import (
     MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS,
     MAX_HELD_PRE_OUTPUT_RESPONSES_EVENTS,
     FallbackAwareAnthropicMessagesStream,
-    _anthropic_stream_commits_now,
+    _stream_commits_now,
     _anthropic_stream_error_is_gateway_verdict,
-    _anthropic_stream_fallback_error_for_raised,
-    _anthropic_stream_forwards_ping_live,
-    _anthropic_stream_raised_error_status,
+    _stream_fallback_error_for_raised,
+    _AnthropicStreamProgress,
+    _stream_raised_error_status,
     _anthropic_stream_should_decline_fallback,
     _is_retriable_anthropic_status,
     _responses_stream_holds_event,
     _without_line_breaks,
+    _carries_provider_output,
+    _search_tool_support,
     Span,
 )
 from litellm.router_strategy import simple_shuffle
+from litellm.router_utils.common_utils import provider_for_generic_call
 from litellm.router_utils.client_initalization_utils import MaxParallelRequestsLimit
 from litellm.router_utils.cooldown_handlers import (
     _async_get_cooldown_deployments,
+    _is_cooldown_required,
     async_get_cooldown_deployments,
     get_cooldown_deployments,
 )
@@ -67,9 +76,23 @@ from litellm.router_utils.fallback_event_handlers import (
     DISABLE_FALLBACKS_METADATA_KEY,
     MID_STREAM_FALLBACK_CONTROLS_KEY,
 )
+from litellm.router_utils.prompt_caching_cache import PromptCachingCache
+from litellm.router_utils.reasoning_effort_capability import (
+    REASONING_EFFORT_ADVERTISEMENT_ORDER,
+    declared_reasoning_efforts_for_map_key,
+)
 from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_successes_for_current_minute
 from litellm.scheduler import FlowItem
-from litellm.types.llms.openai import ChatCompletionRequest
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
+from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
+from litellm.types.decisions import OpenAIDecisionInputMessage
+from litellm.types.llms.openai import (
+    AllMessageValues,
+    ChatCompletionRequest,
+    ResponseIncompleteEvent,
+    ResponsesAPIResponse,
+    ResponsesAPIStreamEvents,
+)
 from litellm.types.router import (
     CustomRoutingStrategyBase,
     Deployment,
@@ -79,6 +102,7 @@ from litellm.types.router import (
     ModelInfo,
     PreRoutingHookResponse,
     RetryPolicy,
+    RouterRateLimitError,
     RoutingContext,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
@@ -89,6 +113,7 @@ from litellm.llms.base_llm.vector_store.transformation import(
 from litellm.types.utils import CallTypes, CredentialItem
 from litellm.utils import _invalidate_model_cost_lowercase_map
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from tests.large_text import text
 import traceback
 import inspect
@@ -98,6 +123,321 @@ if TYPE_CHECKING:
     from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
     from litellm.integrations.otel.logger import OpenTelemetryV2
+
+
+_ROUTER_DECISIONS_RESPONSE: Final[Mapping[str, object]] = {
+    "model": "gpt-6-luna",
+    "answers": [{"type": "predicate", "name": "damaged", "probability": 0.9}],
+    "usage": {
+        "input_tokens": 1,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+        "output_tokens": 1,
+        "output_tokens_details": {"reasoning_tokens": 0},
+        "total_tokens": 2,
+    },
+}
+
+
+_OPENAI_DECISIONS_PARAMS: Final[Mapping[str, object]] = {
+    "model": "openai/gpt-6-luna",
+    "api_base": "https://api.openai.com/v1",
+    "api_key": "k",
+}
+_BEDROCK_DECISIONS_PARAMS: Final[Mapping[str, object]] = {
+    "model": "bedrock/us.openai.gpt-5.6-terra",
+    "aws_access_key_id": "fake",
+    "aws_secret_access_key": "fake",
+    "aws_region_name": "us-east-1",
+}
+
+
+def _decisions_leg(leg_id: str, params: Mapping[str, object], weight: int | None = None) -> dict[str, object]:
+    return {
+        "model_name": "decision-group",
+        "litellm_params": params if weight is None else {**params, "weight": weight},
+        "model_info": {"id": leg_id},
+    }
+
+
+_OPENAI_DECISIONS_LEG: Final = _decisions_leg("openai-leg", _OPENAI_DECISIONS_PARAMS)
+_BEDROCK_DECISIONS_LEG: Final = _decisions_leg("bedrock-leg", _BEDROCK_DECISIONS_PARAMS)
+
+
+def _mixed_decisions_group_router(*legs: dict[str, object]) -> Router:
+    return Router(model_list=list(legs), routing_strategy="simple-shuffle")
+
+
+@pytest.fixture
+def _router_httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.asyncio
+async def test_decisions_on_a_mixed_group_never_routes_to_a_leg_without_decisions_support(
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+) -> None:
+    router: Final = _mixed_decisions_group_router(_OPENAI_DECISIONS_LEG, _BEDROCK_DECISIONS_LEG)
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+
+    for _ in range(20):
+        await router.adecisions(
+            model="decision-group",
+            input=[{"role": "user", "content": "The package arrived with a broken screen."}],
+            questions=[
+                {"type": "predicate", "name": "damaged", "instructions": "Does the customer report a damaged item?"}
+            ],
+        )
+
+    assert route.call_count == 20
+
+
+def test_decisions_on_a_mixed_group_never_routes_to_a_leg_without_decisions_support_sync(
+    respx_mock: respx.MockRouter,
+) -> None:
+    router: Final = _mixed_decisions_group_router(_OPENAI_DECISIONS_LEG, _BEDROCK_DECISIONS_LEG)
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+
+    for _ in range(20):
+        router.decisions(
+            model="decision-group",
+            input=[{"role": "user", "content": "The package arrived with a broken screen."}],
+            questions=[
+                {"type": "predicate", "name": "damaged", "instructions": "Does the customer report a damaged item?"}
+            ],
+        )
+
+    assert route.call_count == 20
+
+
+_TYPESAFE_DECISIONS_RESPONSE: Final[Mapping[str, object]] = {
+    "model": "jev-1.13",
+    "answers": {"damaged": {"type": "noul", "noul": 0.9}},
+    "usage": {"input_tokens": 1, "output_tokens": 0},
+}
+_TICKET_PART: Final = {"type": "input_text", "text": "Refund the duplicate charge."}
+_EVIDENCE_PART: Final = {"type": "input_json", "data": {"order_id": "A1", "charges": [49, 49]}}
+_RECEIPT_PART: Final = {"type": "input_image", "image_url": "https://example.com/receipt.png"}
+_DAMAGED_QUESTIONS: Final = [
+    {"type": "predicate", "name": "damaged", "instructions": "Does the customer report a damaged item?"}
+]
+
+
+def _json_decisions_router(**router_arguments: object) -> Router:
+    """``typesafe-leg`` takes no JSON input and weighs more; ``openai-leg`` takes it."""
+    return Router(
+        model_list=[
+            _decisions_leg("typesafe-leg", {"model": "typesafe/jev-1.13", "api_key": "k"}, weight=1),
+            _decisions_leg("openai-leg", _OPENAI_DECISIONS_PARAMS, weight=0),
+        ],
+        routing_strategy="simple-shuffle",
+        **router_arguments,
+    )
+
+
+_JSON_INPUTS: Final = pytest.mark.parametrize(
+    "decision_input",
+    [
+        [{"role": "user", "content": [_TICKET_PART, _EVIDENCE_PART]}],
+        ({"role": "user", "content": (_TICKET_PART, _EVIDENCE_PART)},),
+        [OpenAIDecisionInputMessage.model_validate({"content": [_TICKET_PART, _EVIDENCE_PART]})],
+    ],
+    ids=["as-sent", "as-sent-tuple", "validated"],
+)
+
+
+@_JSON_INPUTS
+@pytest.mark.asyncio
+async def test_decisions_carrying_json_input_skip_the_leg_refusing_it(
+    decision_input: object, respx_mock: respx.MockRouter, _router_httpx_transport: None
+) -> None:
+    router: Final = _json_decisions_router()
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+
+    for _ in range(5):
+        await router.adecisions(model="decision-group", input=decision_input, questions=_DAMAGED_QUESTIONS)
+
+    assert route.call_count == 5
+
+
+@_JSON_INPUTS
+def test_decisions_carrying_json_input_skip_the_leg_refusing_it_sync(
+    decision_input: object, respx_mock: respx.MockRouter
+) -> None:
+    router: Final = _json_decisions_router()
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+
+    for _ in range(5):
+        router.decisions(model="decision-group", input=decision_input, questions=_DAMAGED_QUESTIONS)
+
+    assert route.call_count == 5
+
+
+@pytest.mark.parametrize(
+    ("router_arguments", "request_extra", "content"),
+    [
+        ({}, {}, [_TICKET_PART]),
+        ({"default_litellm_params": {"drop_params": True}}, {}, [_TICKET_PART, _EVIDENCE_PART]),
+        ({}, {"drop_params": True}, [_TICKET_PART, _EVIDENCE_PART]),
+    ],
+    ids=["text-only", "router-default-drop-params", "request-drop-params"],
+)
+@pytest.mark.asyncio
+async def test_decisions_keep_the_leg_refusing_json_input_when_nothing_needs_it(
+    router_arguments: dict[str, object],
+    request_extra: dict[str, object],
+    content: list[object],
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+) -> None:
+    router: Final = _json_decisions_router(**router_arguments)
+    route: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_TYPESAFE_DECISIONS_RESPONSE)
+
+    await router.adecisions(
+        model="decision-group",
+        input=[{"role": "user", "content": content}],
+        questions=_DAMAGED_QUESTIONS,
+        **request_extra,
+    )
+
+    assert route.call_count == 1
+    assert "input_json" not in route.calls.last.request.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("router_arguments", "request_extra"),
+    [({"default_litellm_params": {"drop_params": True}}, {}), ({}, {"drop_params": True})],
+    ids=["router-default-drop-params", "request-drop-params"],
+)
+@pytest.mark.parametrize(
+    "content",
+    [[_EVIDENCE_PART], [_RECEIPT_PART, _EVIDENCE_PART]],
+    ids=["only-json", "dropped-image-and-json"],
+)
+@pytest.mark.asyncio
+async def test_decisions_with_only_json_input_skip_the_leg_that_would_drop_it_all(
+    content: list[object],
+    router_arguments: dict[str, object],
+    request_extra: dict[str, object],
+    respx_mock: respx.MockRouter,
+    _router_httpx_transport: None,
+) -> None:
+    router: Final = _json_decisions_router(**router_arguments)
+    route: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+
+    for _ in range(5):
+        await router.adecisions(
+            model="decision-group",
+            input=[{"role": "user", "content": content}],
+            questions=_DAMAGED_QUESTIONS,
+            **request_extra,
+        )
+
+    assert route.call_count == 5
+
+
+_GIF_RECEIPT: Final = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+_PNG_RECEIPT: Final = (
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+@pytest.mark.parametrize(
+    ("image_url", "answering_url"),
+    [
+        (_GIF_RECEIPT, "https://api.openai.com/v1/decisions"),
+        (_PNG_RECEIPT, "https://api.typesafe.ai/v1/systemone"),
+        ("https://example.com/receipt.gif", "https://api.openai.com/v1/decisions"),
+        ("data:image/png;base64,", "https://api.openai.com/v1/decisions"),
+    ],
+    ids=["gif-the-leg-drops", "png-the-leg-keeps", "remote-url-of-unknown-type", "malformed-data-url"],
+)
+@pytest.mark.asyncio
+async def test_decisions_with_json_and_an_image_count_only_the_image_types_a_leg_keeps(
+    image_url: str, answering_url: str, respx_mock: respx.MockRouter, _router_httpx_transport: None
+) -> None:
+    router: Final = _json_decisions_router()
+    openai: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_ROUTER_DECISIONS_RESPONSE)
+    typesafe: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(
+        json=_TYPESAFE_DECISIONS_RESPONSE
+    )
+
+    for _ in range(5):
+        await router.adecisions(
+            model="decision-group",
+            input=[{"role": "user", "content": [{"type": "input_image", "image_url": image_url}, _EVIDENCE_PART]}],
+            questions=_DAMAGED_QUESTIONS,
+            drop_params=True,
+            extra_headers={"typesafe-danger-zone-images": "true"},
+        )
+
+    assert {str(route.calls.last.request.url) for route in (openai, typesafe) if route.call_count == 5} == {
+        answering_url
+    }
+
+
+@pytest.mark.asyncio
+async def test_decisions_with_json_input_on_a_group_where_every_leg_refuses_it_name_input_json() -> None:
+    router: Final = Router(
+        model_list=[
+            _decisions_leg("typesafe-a", {"model": "typesafe/jev-1.13", "api_key": "k"}),
+            _decisions_leg("typesafe-b", {"model": "typesafe/jev-1.13", "api_key": "k"}),
+        ],
+        routing_strategy="simple-shuffle",
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError, match="input_json"):
+        await router.adecisions(
+            model="decision-group",
+            input=[{"role": "user", "content": [_TICKET_PART, _EVIDENCE_PART]}],
+            questions=_DAMAGED_QUESTIONS,
+        )
+
+
+@pytest.mark.asyncio
+async def test_decisions_on_a_group_with_no_capable_leg_still_returns_the_provider_error() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "bedrock-only",
+                "litellm_params": {
+                    "model": "bedrock/us.openai.gpt-5.6-terra",
+                    "aws_access_key_id": "fake",
+                    "aws_secret_access_key": "fake",
+                    "aws_region_name": "us-east-1",
+                },
+                "model_info": {"id": "bedrock-leg"},
+            }
+        ]
+    )
+
+    with pytest.raises(litellm.BadRequestError, match="Unknown Decisions provider 'bedrock'"):
+        await router.adecisions(
+            model="bedrock-only",
+            input=[{"role": "user", "content": "The package arrived with a broken screen."}],
+            questions=[
+                {"type": "predicate", "name": "damaged", "instructions": "Does the customer report a damaged item?"}
+            ],
+        )
+
+
+@pytest.mark.asyncio
+async def test_chat_on_a_mixed_group_still_reaches_the_leg_without_decisions_support() -> None:
+    router: Final = _mixed_decisions_group_router(
+        _decisions_leg("openai-leg", _OPENAI_DECISIONS_PARAMS, weight=0),
+        _decisions_leg("bedrock-leg", _BEDROCK_DECISIONS_PARAMS, weight=1),
+    )
+
+    response: Final = await router.acompletion(
+        model="decision-group",
+        messages=[{"role": "user", "content": "Say hi"}],
+        mock_response="hi",
+    )
+
+    assert response._hidden_params["model_id"] == "bedrock-leg"
 
 
 def test_update_kwargs_does_not_mutate_defaults_and_merges_metadata():
@@ -572,6 +912,30 @@ async def test_async_router_acreate_file_with_jsonl():
 
         # Verify the non-JSONL content was not modified
         assert first_call_content == non_jsonl_content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "litellm_params, uploaded_rows",
+    [
+        ({"model": "gpt-5.5"}, ["a", "c"]),
+        ({"model": "vertex_ai/gemini-3.8-flash", "vertex_project": "p"}, [None, "a", None, "c"]),
+    ],
+    ids=["openai", "vertex_ai"],
+)
+async def test_async_router_acreate_file_keeps_blank_lines_only_for_vertex(litellm_params, uploaded_rows):
+    import json
+    from io import BytesIO
+    from unittest.mock import MagicMock, patch
+
+    content = b'\n{"custom_id": "a", "body": {"model": "batch-model"}}\n\n{"custom_id": "c", "body": {"model": "batch-model"}}\n'
+    router = litellm.Router(model_list=[{"model_name": "batch-model", "litellm_params": litellm_params}])
+
+    with patch("litellm.acreate_file", return_value=MagicMock()) as mock_acreate_file:
+        await router.acreate_file(model="batch-model", purpose="batch", file=BytesIO(content))
+
+    lines = mock_acreate_file.call_args.kwargs["file"].read().decode("utf-8").split("\n")
+    assert [json.loads(line)["custom_id"] if line else None for line in lines] == uploaded_rows
 
 
 @pytest.mark.asyncio
@@ -1635,7 +1999,8 @@ def test_arouter_responses_api_bridge():
     )
 
     ## CONFIRM BRIDGE IS CALLED
-    with patch.object(litellm, "responses", return_value=AsyncMock()) as mock_responses:
+    # an empty stream: the Router reads the first chunk before returning, and a stream of mocks never produces one
+    with patch.object(litellm, "responses", return_value=iter([])) as mock_responses:
         result = router.completion(
             model="[IP-approved] o3-pro",
             messages=[{"role": "user", "content": "Hello, world!"}],
@@ -2313,6 +2678,31 @@ def test_model_group_info_cost_none_for_unpriced_deployment_but_zero_when_declar
     assert priced is not None
     assert priced.input_cost_per_token is not None and priced.input_cost_per_token > 0
     assert priced.output_cost_per_token is not None and priced.output_cost_per_token > 0
+
+
+def test_model_group_info_description_from_model_info():
+    """
+    model_info.description set in the config should surface on ModelGroupInfo,
+    including when only a later deployment in the group carries it.
+    """
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": "fake"},
+                "model_info": {},
+            },
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {"model": "gpt-4", "api_key": "fake2"},
+                "model_info": {"description": "State-of-the-art language model."},
+            },
+        ]
+    )
+
+    result = router.get_model_group_info("gpt-4")
+    assert result is not None
+    assert result.description == "State-of-the-art language model."
 
 
 def _alias_cost_router() -> Router:
@@ -3992,11 +4382,10 @@ async def test_acompletion_mid_stream_fallback_honors_a_per_request_fallbacks_no
         return _stream_for(**kwargs)
 
     with patch("litellm.acompletion", side_effect=fake_acompletion) as provider_calls:
-        response: Final = await router.acompletion(
-            model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, fallbacks=None
-        )
         with pytest.raises(litellm.InternalServerError, match="provider 500 from openai/primary-model"):
-            [chunk async for chunk in response]
+            await router.acompletion(
+                model="primary", messages=[{"role": "user", "content": "hi"}], stream=True, fallbacks=None
+            )
 
     assert _groups_called(provider_calls) == ["primary"]
 
@@ -4664,6 +5053,33 @@ class _InjectedFallbackRouter(Router):
 
 
 @pytest.mark.asyncio
+async def test_aresponses_fallback_that_answered_without_a_stream_fills_no_missing_usage_counts() -> None:
+    from litellm.exceptions import MidStreamFallbackError
+
+    answer: Final = ResponsesAPIResponse.model_validate(
+        {
+            "id": "resp_fallback",
+            "object": "response",
+            "created_at": 1,
+            "status": "completed",
+            "model": "gpt-4o-mini",
+            "output": [],
+        }
+    )
+    primary: Final = _make_responses_iterator(
+        error=MidStreamFallbackError(
+            message="overloaded", model="primary", llm_provider="openai", is_pre_first_chunk=True, generated_content=""
+        )
+    )
+    wrapped: Final = await _InjectedFallbackRouter(answer)._aresponses_streaming_iterator(
+        response=primary, initial_kwargs={"model": "primary"}
+    )
+
+    assert [item async for item in wrapped] == [answer]
+    assert wrapped.usage_with_missing_counts_filled({"input_tokens": 30, "output_tokens": None}) is None
+
+
+@pytest.mark.asyncio
 async def test_aresponses_streaming_iterator_fallback():
     """Catches MidStreamFallbackError, re-enters the fallback chain via
     async_function_with_fallbacks_common_utils with the per-attempt helper
@@ -5020,6 +5436,151 @@ async def test_aresponses_streaming_content_policy_error_event_routes_to_content
     assert collected == fallback_chunks
     fallback_call.assert_awaited_once()
     assert fallback_call.await_args.kwargs["model"] == "gemini/gemini-2.5-flash"
+
+
+@pytest.mark.asyncio
+async def test_aresponses_stream_keeps_numbering_after_a_mid_stream_fallback():
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    def delta(sequence_number: int, text: str) -> OutputTextDeltaEvent:
+        return OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta=text,
+            sequence_number=sequence_number,
+        )
+
+    from litellm.exceptions import MidStreamFallbackError
+
+    router: Final = _InjectedFallbackRouter(_AsyncList([delta(0, "c"), delta(1, "d")]))
+    primary: Final = _make_responses_iterator(
+        chunks=[delta(0, "a"), delta(1, "b")],
+        error=MidStreamFallbackError(
+            message="primary died",
+            model="primary",
+            llm_provider="anthropic",
+            is_pre_first_chunk=False,
+            generated_content="ab",
+        ),
+        model="primary",
+    )
+
+    wrapped: Final = await router._aresponses_streaming_iterator(
+        response=primary,
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": litellm.aresponses},
+    )
+    events: Final = [event async for event in wrapped]
+
+    assert [(event.delta, event.sequence_number) for event in events] == [("a", 0), ("b", 1), ("c", 2), ("d", 3)]
+
+
+
+@pytest.mark.asyncio
+async def test_aresponses_stream_fallback_keeps_higher_numbers_and_passes_unnumbered_events():
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    def delta(text: str) -> OutputTextDeltaEvent:
+        return OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA, item_id="msg_1", output_index=0, content_index=0, delta=text
+        )
+
+    def numbered(sequence_number: int, text: str) -> OutputTextDeltaEvent:
+        return delta(text).model_copy(update={"sequence_number": sequence_number})
+
+    router: Final = _InjectedFallbackRouter(_AsyncList([numbered(7, "c"), delta("d"), numbered(8, "e")]))
+    primary: Final = _make_responses_iterator(
+        chunks=[numbered(0, "a"), numbered(1, "b")],
+        error=MidStreamFallbackError(
+            message="primary died",
+            model="primary",
+            llm_provider="anthropic",
+            is_pre_first_chunk=False,
+            generated_content="ab",
+        ),
+        model="primary",
+    )
+
+    wrapped: Final = await router._aresponses_streaming_iterator(
+        response=primary,
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": litellm.aresponses},
+    )
+    events: Final = [event async for event in wrapped]
+
+    assert [(event.delta, event.get("sequence_number")) for event in events] == [
+        ("a", 0),
+        ("b", 1),
+        ("c", 7),
+        ("d", None),
+        ("e", 8),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_aresponses_stream_without_fallback_passes_upstream_numbers_unchanged():
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    def delta(sequence_number: int, text: str) -> OutputTextDeltaEvent:
+        return OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta=text,
+            sequence_number=sequence_number,
+        )
+
+    router: Final = _InjectedFallbackRouter(_AsyncList([]))
+    primary: Final = _make_responses_iterator(
+        chunks=[delta(0, "a"), delta(1, "b"), delta(1, "c"), delta(0, "d")], model="primary"
+    )
+
+    wrapped: Final = await router._aresponses_streaming_iterator(
+        response=primary,
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": litellm.aresponses},
+    )
+    events: Final = [event async for event in wrapped]
+
+    assert [(event.delta, event.sequence_number) for event in events] == [("a", 0), ("b", 1), ("c", 1), ("d", 0)]
+
+
+@pytest.mark.asyncio
+async def test_aresponses_stream_fallback_continues_above_the_highest_number_the_primary_sent():
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
+
+    def delta(sequence_number: int, text: str) -> OutputTextDeltaEvent:
+        return OutputTextDeltaEvent(
+            type=ResponsesAPIStreamEvents.OUTPUT_TEXT_DELTA,
+            item_id="msg_1",
+            output_index=0,
+            content_index=0,
+            delta=text,
+            sequence_number=sequence_number,
+        )
+
+    router: Final = _InjectedFallbackRouter(_AsyncList([delta(0, "d")]))
+    primary: Final = _make_responses_iterator(
+        chunks=[delta(0, "a"), delta(3, "b"), delta(1, "c")],
+        error=MidStreamFallbackError(
+            message="primary died",
+            model="primary",
+            llm_provider="anthropic",
+            is_pre_first_chunk=False,
+            generated_content="abc",
+        ),
+        model="primary",
+    )
+
+    wrapped: Final = await router._aresponses_streaming_iterator(
+        response=primary,
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": litellm.aresponses},
+    )
+    events: Final = [event async for event in wrapped]
+
+    assert [(event.delta, event.sequence_number) for event in events] == [("a", 0), ("b", 3), ("c", 1), ("d", 4)]
 
 
 @pytest.mark.asyncio
@@ -6930,10 +7491,92 @@ def test_add_deployment_model_to_endpoint_rewrites_the_model_group_only_as_whole
     router = litellm.Router(model_list=[{"model_name": model, "litellm_params": litellm_params}])
 
     result = router._add_deployment_model_to_endpoint_for_llm_passthrough_route(
-        kwargs={"endpoint": endpoint}, model=model, model_name=litellm_params["model"]
+        kwargs={"endpoint": endpoint},
+        model=model,
+        model_name=litellm_params["model"],
+        deployment_provider=provider_for_generic_call(litellm_params),
     )
 
     assert result["endpoint"] == expected
+
+
+@pytest.mark.parametrize(
+    ("deployment_model", "action", "upstream_path"),
+    [
+        (
+            "bedrock/converse/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        ("bedrock/invoke/us.anthropic.claude-sonnet-5-5", "invoke", "/model/us.anthropic.claude-sonnet-5-5/invoke"),
+        (
+            "bedrock/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/us-west-2/us.anthropic.claude-sonnet-5-5",
+            "converse",
+            "/model/us.anthropic.claude-sonnet-5-5/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:application-inference-profile%2Fabc123/converse",
+        ),
+        (
+            "bedrock/arn:aws:bedrock:us-east-1:123456789012:custom-model/amazon.nova-micro-v1:0:128k/abc123",
+            "converse",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model%2Famazon.nova-micro-v1:0:128k%2Fabc123/converse",
+        ),
+        (
+            "bedrock/converse/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment/abc123",
+            "converse-stream",
+            "/model/arn:aws:bedrock:us-east-1:123456789012:custom-model-deployment%2Fabc123/converse-stream",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_bedrock_passthrough_sends_the_model_id_without_route_marker_or_region_path(
+    deployment_model, action, upstream_path
+):
+    sent: Final[list[httpx.Request]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+                "usage": {"inputTokens": 1, "outputTokens": 1, "totalTokens": 2},
+                "stopReason": "end_turn",
+            },
+        )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "bedrock-group",
+                "litellm_params": {
+                    "model": deployment_model,
+                    "aws_access_key_id": "<AWS_ACCESS_KEY_ID>",
+                    "aws_secret_access_key": "example-secret",
+                    "aws_region_name": "us-east-1",
+                },
+            }
+        ]
+    )
+
+    await router.allm_passthrough_route(
+        model="bedrock-group",
+        endpoint=f"/model/bedrock-group/{action}",
+        method="POST",
+        json={"messages": [{"role": "user", "content": [{"text": "hi"}]}]},
+        custom_llm_provider="bedrock",
+        client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(bedrock))),
+    )
+
+    assert [request.url.raw_path.decode() for request in sent] == [upstream_path]
 
 
 def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
@@ -6960,6 +7603,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -6975,6 +7619,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="special-bedrock-model",
         model_name="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"]
@@ -6990,6 +7635,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="bedrock-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/converse"
@@ -7003,6 +7649,7 @@ def test_add_deployment_model_to_endpoint_for_llm_passthrough_route():
         kwargs=kwargs,
         model="router-model",
         model_name="bedrock/us.meta.llama3-8b-instruct-v1:0",
+        deployment_provider="bedrock",
     )
     assert (
         result["endpoint"] == "/model/us.meta.llama3-8b-instruct-v1:0/invoke"
@@ -7307,6 +7954,82 @@ def test_get_wildcard_deployment_usable_by_team_prefers_the_team_pattern():
     assert anonymous_match is not None and anonymous_match.model_info.id == "shared-wildcard"
     assert router._get_wildcard_deployment_usable_by_team(model_id="openai/gpt-5.6", team_id="team-a") is None
     assert router.get_credential_deployment(model_id=ocr, team_id="team-b").model_info.id == "shared-wildcard"
+
+
+@pytest.mark.parametrize(
+    ("with_catch_all", "requested", "team_id", "expected_ids"),
+    [
+        pytest.param(False, "rwild-chat", "team-r", ("team-r-wildcard",), id="team-pattern-when-no-proxy-wide-match"),
+        pytest.param(False, "rwild-chat", "team-b", (), id="another-teams-pattern-never-serves"),
+        pytest.param(False, "rwild-chat", None, (), id="no-team-no-team-pattern"),
+        pytest.param(True, "rwild-chat", "team-r", ("team-r-wildcard",), id="team-pattern-beats-the-proxy-wide-pattern"),
+        pytest.param(True, "rwild-chat", "team-b", ("catch-all",), id="another-team-falls-through-to-proxy-wide"),
+        pytest.param(True, "ptu-chat", "team-r", ("ptu-wildcard",), id="only-the-most-specific-proxy-wide-pattern"),
+    ],
+)
+def test_wildcard_route_deployments_is_the_one_pattern_routing_serves_from(
+    with_catch_all: bool, requested: str, team_id: str | None, expected_ids: tuple[str, ...]
+):
+    catch_all: Final = (
+        ({"model_name": "*", "litellm_params": {"model": "openai/*", "api_key": "sk-open"}, "model_info": {"id": "catch-all"}},)
+        if with_catch_all
+        else ()
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "ptu-*",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-ptu"},
+                "model_info": {"id": "ptu-wildcard"},
+            },
+            {
+                "model_name": "team-r-internal",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "sk-team-r"},
+                "model_info": {"id": "team-r-wildcard", "team_id": "team-r", "team_public_model_name": "rwild-*"},
+            },
+            *catch_all,
+        ]
+    )
+
+    served: Final = router.wildcard_route_deployments(requested, team_id)
+    early: Final = router._try_early_resolve_deployments_for_model_not_in_names(model=requested, request_team_id=team_id)
+    early_deployments: Final = early[1] if early is not None and isinstance(early[1], list) else []
+
+    assert tuple(Deployment.model_validate(d).model_info.id for d in served) == expected_ids
+    assert tuple(Deployment.model_validate(d).model_info.id for d in early_deployments) == expected_ids
+
+
+@pytest.mark.parametrize(
+    ("team_id", "expected_id"),
+    [
+        pytest.param("team-a", "team-a-byok", id="team-key-uses-its-own-byok-wildcard"),
+        pytest.param("team-b", "shared-openrouter", id="team-without-byok-uses-the-shared-wildcard"),
+        pytest.param(None, "shared-openrouter", id="key-without-team-uses-the-shared-wildcard"),
+    ],
+)
+def test_team_byok_wildcard_is_served_before_a_proxy_wide_wildcard_of_the_same_name(
+    team_id: str | None, expected_id: str
+):
+    """Regression: a proxy-wide openrouter/* shadowed a team's own openrouter/* BYOK deployment for that team's keys."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "model_name_team-a_internal",
+                "litellm_params": {"model": "openrouter/*", "api_key": "sk-team-a"},
+                "model_info": {"id": "team-a-byok", "team_id": "team-a", "team_public_model_name": "openrouter/*"},
+            },
+            {
+                "model_name": "openrouter/*",
+                "litellm_params": {"model": "openrouter/*", "api_key": "sk-shared"},
+                "model_info": {"id": "shared-openrouter"},
+            },
+        ]
+    )
+    requested: Final = "openrouter/openai/gpt-5-nano"
+
+    served: Final = router.wildcard_route_deployments(requested, team_id)
+
+    assert tuple(Deployment.model_validate(d).model_info.id for d in served) == (expected_id,)
 
 
 def test_get_deployment_credentials_with_provider_aws_bedrock_runtime_endpoint():
@@ -8080,7 +8803,6 @@ async def test_anthropic_messages_call_type_is_cached():
     from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import (
         PromptCachingDeploymentCheck,
     )
-    from litellm.router_utils.prompt_caching_cache import PromptCachingCache
     from litellm.types.utils import (
         CallTypes,
         StandardLoggingHiddenParams,
@@ -8107,6 +8829,7 @@ async def test_anthropic_messages_call_type_is_cached():
                 model_map_key="gpt-3.5-turbo", model_map_value=None
             ),
             model="gpt-3.5-turbo",
+            custom_llm_provider="anthropic",
             model_id="model-123",
             model_group="openai-gpt",
             api_base="https://api.openai.com",
@@ -8429,6 +9152,96 @@ def test_update_kwargs_with_deployment_merge_tools_request_overrides_tool_choice
 
     # Request tool_choice should be preserved (merged tools still applied)
     assert kwargs["tool_choice"] == "none"
+
+
+@pytest.mark.parametrize(
+    "deployment_params, router_defaults, request_params, expected_tools",
+    [
+        ({"drop_params": True}, {}, {}, [{"type": "web_search"}]),
+        ({}, {"drop_params": True}, {}, [{"type": "web_search"}]),
+        ({}, {}, {"additional_drop_params": ["tools"]}, [{"type": "web_search"}]),
+        ({"drop_params": True}, {}, {"drop_params": False}, 5),
+        ({}, {}, {}, 5),
+    ],
+    ids=[
+        "deployment_drop_params",
+        "router_default_drop_params",
+        "request_drops_tools",
+        "request_overrides_deployment_drop",
+        "no_drop_policy",
+    ],
+)
+def test_update_kwargs_with_deployment_keeps_deployment_tools_when_malformed_request_tools_drop(
+    deployment_params: dict[str, object],
+    router_defaults: dict[str, object],
+    request_params: dict[str, object],
+    expected_tools: object,
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "o3-deep-research",
+                "litellm_params": {
+                    "model": "openai/o3-deep-research",
+                    "api_key": "fake-key",
+                    "tools": [{"type": "web_search"}],
+                    **deployment_params,
+                },
+            },
+        ],
+        default_litellm_params={**router_defaults},
+    )
+    kwargs: Final[dict[str, object]] = {"metadata": {}, "tools": 5, **request_params}
+    router._update_kwargs_with_deployment(
+        deployment=router.get_deployment_by_model_group_name(model_group_name="o3-deep-research"), kwargs=kwargs
+    )
+
+    assert kwargs["tools"] == expected_tools
+
+
+_NAMED_REQUEST_TOOL_CHOICE: Final = {"type": "function", "function": {"name": "lookup_order"}}
+
+
+@pytest.mark.parametrize(
+    "deployment_params, expected_tool_fields",
+    [
+        (
+            {"drop_params": True, "tool_choice": "required"},
+            {"tools": [{"type": "web_search"}], "tool_choice": "required"},
+        ),
+        ({"drop_params": True}, {"tools": [{"type": "web_search"}]}),
+        ({}, {"tools": 5, "tool_choice": _NAMED_REQUEST_TOOL_CHOICE, "parallel_tool_calls": False}),
+    ],
+    ids=["deployment_tool_choice_applies", "no_deployment_tool_choice", "no_drop_policy"],
+)
+def test_update_kwargs_with_deployment_drops_request_tool_settings_with_malformed_request_tools(
+    deployment_params: dict[str, object], expected_tool_fields: dict[str, object]
+) -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "o3-deep-research",
+                "litellm_params": {
+                    "model": "openai/o3-deep-research",
+                    "api_key": "fake-key",
+                    "tools": [{"type": "web_search"}],
+                    **deployment_params,
+                },
+            },
+        ],
+    )
+    kwargs: Final[dict[str, object]] = {
+        "metadata": {},
+        "tools": 5,
+        "tool_choice": _NAMED_REQUEST_TOOL_CHOICE,
+        "parallel_tool_calls": False,
+    }
+    router._update_kwargs_with_deployment(
+        deployment=router.get_deployment_by_model_group_name(model_group_name="o3-deep-research"), kwargs=kwargs
+    )
+
+    tool_fields: Final = ("tools", "tool_choice", "parallel_tool_calls")
+    assert {name: kwargs[name] for name in tool_fields if name in kwargs} == expected_tool_fields
 
 
 def test_credential_name_injected_as_tag():
@@ -8844,6 +9657,44 @@ async def test_team_scoped_model_fallback_cross_team_blocked():
             metadata={"user_api_key_team_id": "team-a"},
             mock_testing_fallbacks=True,
         )
+
+
+@pytest.mark.asyncio
+def _shared_ptu_deployment(model_name: str, deployment_id: str, **litellm_params: str) -> dict[str, object]:
+    """A one-PTU Azure deployment whose whole reservation is team-a's share."""
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": "azure/gpt-4.1", "api_key": "fake", "api_base": "https://ptu.example", **litellm_params},
+        "model_info": {
+            "id": deployment_id,
+            "base_model": "azure/gpt-4.1",
+            "ptu_count": 1,
+            "cost_per_ptu_per_hour": 1.0,
+            "ptu_effective_from": "2026-01-01T00:00:00Z",
+            "ptu_shares": {"team-a": 1},
+        },
+    }
+
+
+async def test_a_ptu_share_holders_failed_call_is_retried_on_its_shared_deployment(monkeypatch):
+    """A shared PTU deployment is only servable to the teams holding a share, so the retry loop
+    has to look it up as the calling team; looked up with no team it finds no healthy deployment
+    and gives up after the first failure."""
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "true")
+    router = litellm.Router(
+        model_list=[_shared_ptu_deployment("gpt-4.1-ptu", "shared-ptu", mock_response="litellm.InternalServerError")],
+        num_retries=2,
+        retry_after=0,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as failed:
+        await router.acompletion(
+            model="gpt-4.1-ptu",
+            messages=[{"role": "user", "content": "Hello"}],
+            metadata={"user_api_key_team_id": "team-a"},
+        )
+
+    assert failed.value.num_retries == 2
 
 
 def test_get_all_deployments_with_team_id():
@@ -10322,7 +11173,12 @@ class TestBackgroundResponseCostPollCooldown:
                     "model_name": "gpt-4.1",
                     "litellm_params": {"model": "openai/gpt-4.1"},
                     "model_info": {"id": "dep-1"},
-                }
+                },
+                {
+                    "model_name": "gpt-4.1",
+                    "litellm_params": {"model": "openai/gpt-4.1"},
+                    "model_info": {"id": "dep-2"},
+                },
             ],
             allowed_fails=0,
         )
@@ -10357,14 +11213,16 @@ class TestBackgroundResponseCostPollCooldown:
         )
         assert "dep-1" in self._cooled_down_ids(router)
 
-    def test_cost_poll_not_found_does_not_cool_down_deployment(self):
+    @pytest.mark.parametrize("poll_origin", ["background_response_cost_poll", "background_response_status_poll"])
+    def test_background_response_poll_not_found_does_not_cool_down_deployment(self, poll_origin: str):
+        """A client can delete its background response before the poll reads it, so a 404 on either
+        poll read says nothing about the deployment's health."""
         from datetime import datetime
 
         from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
         from litellm.router_utils.router_callbacks.track_deployment_metrics import (
             get_deployment_failures_for_current_minute,
         )
-        from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
         router = self._router()
         now = datetime.now()
@@ -10374,9 +11232,7 @@ class TestBackgroundResponseCostPollCooldown:
                     "exception": self._not_found(),
                     "litellm_params": {
                         "model_info": {"id": "dep-1"},
-                        "litellm_metadata": {
-                            INTERNAL_CALL_ORIGIN_METADATA_KEY: BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
-                        },
+                        "litellm_metadata": {INTERNAL_CALL_ORIGIN_METADATA_KEY: poll_origin},
                     },
                 },
                 None,
@@ -10450,7 +11306,12 @@ class TestCallerTimeoutCooldown:
                     "model_name": "slow-model",
                     "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-fake"},
                     "model_info": {"id": "dep-1"},
-                }
+                },
+                {
+                    "model_name": "slow-model",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-fake"},
+                    "model_info": {"id": "dep-2"},
+                },
             ],
             allowed_fails=0,
             cooldown_time=120,
@@ -10563,6 +11424,9 @@ def test_stream_chunks_have_generated_content_detects_text_and_non_text():
 
     reasoning_chunk = _chunk(Delta(reasoning_content="Thinking"))
     assert _stream_chunks_have_generated_content([reasoning_chunk]) is True
+
+    signature_only_chunk = _chunk(Delta(reasoning_details=[{"type": "reasoning.text", "signature": "sig", "index": 0}]))
+    assert _stream_chunks_have_generated_content([empty_chunk, signature_only_chunk]) is True
 
     tool_call_delta = Delta(
         tool_calls=[
@@ -11079,6 +11943,80 @@ def test_get_configured_service_tiers_reads_only_the_deployments_a_request_can_r
     assert router.get_configured_service_tiers("gpt-6-astra", team_id="team-1") == (["ultrafast"],)
     assert router.get_configured_service_tiers("gpt-6-astra", team_id="team-2") == (["ultrafast"], None)
     assert router.get_configured_service_tiers("gpt-6-astra") == (["ultrafast"],)
+
+
+@pytest.mark.parametrize(
+    "litellm_params, model_info, expected",
+    [
+        ({"model": "anthropic/claude-fable-5-1"}, None, True),
+        ({"model": "bedrock/invoke/us.anthropic.claude-fable-5-1"}, None, True),
+        ({"model": "openai/gpt-6-astra"}, None, None),
+        ({"model": "gemini/gemini-3.8-flash"}, None, None),
+        ({"model": "sonar-pro", "api_base": "https://api.perplexity.ai"}, None, None),
+        ({"model": "gemini/gemini-3.8-flash"}, {"supports_search_tool": True}, True),
+        ({"model": "anthropic/claude-fable-5-1"}, {"supports_search_tool": False}, False),
+    ],
+    ids=[
+        "anthropic-defaults-on",
+        "bedrock-invoke-anthropic-defaults-on",
+        "openai-passthrough-unset",
+        "other-bridged-provider-unset",
+        "provider-inferred-from-api-base-unset",
+        "model-info-opt-in-wins",
+        "model-info-opt-out-wins",
+    ],
+)
+def test_get_search_tool_support_defaults_from_the_provider_and_lets_model_info_override(
+    litellm_params: dict[str, str], model_info: dict[str, bool] | None, expected: bool | None
+):
+    deployment: Final = {"model_name": "codex-model", "litellm_params": litellm_params}
+    router: Final = litellm.Router(model_list=[{**deployment, "model_info": model_info} if model_info else deployment])
+
+    assert router.get_search_tool_support("codex-model") == (expected,)
+
+
+def test_get_search_tool_support_reports_each_routable_deployment_of_the_group():
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "mixed", "litellm_params": {"model": "anthropic/claude-fable-5-1"}},
+            {"model_name": "mixed", "litellm_params": {"model": "openai/gpt-6-astra"}},
+            {
+                "model_name": "mixed",
+                "litellm_params": {"model": "anthropic/claude-fable-5-1", "api_base": "https://paused.example"},
+                "model_info": {"blocked": True, "supports_search_tool": False},
+            },
+        ]
+    )
+
+    assert router.get_search_tool_support("mixed") == (True, None)
+    assert router.get_search_tool_support("not-a-real-model") == ()
+
+
+@pytest.mark.asyncio
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("provider", ["chatgpt", "github_copilot"])
+@pytest.mark.parametrize("explicit_provider", [False, True])
+async def test_search_tool_catalog_lookup_needs_no_credentials(
+    provider: str, explicit_provider: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "chatgpt"))
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path / "copilot"))
+    (tmp_path / "chatgpt").mkdir()
+    (tmp_path / "chatgpt" / "auth.json").write_text(
+        json.dumps({"access_token": "expired-access", "refresh_token": "test-refresh", "expires_at": 1})
+    )
+    (tmp_path / "copilot").mkdir()
+    (tmp_path / "copilot" / "api-key.json").write_text(json.dumps({"token": "expired-key", "expires_at": 1}))
+    (tmp_path / "copilot" / "access-token").write_text("test-access")
+    respx_mock.route().respond(401, json={"error": "invalid_grant"})
+    params: Final = (
+        {"model": "catalog-model", "custom_llm_provider": provider}
+        if explicit_provider
+        else {"model": f"{provider}/catalog-model"}
+    )
+
+    assert _search_tool_support({"model_name": "catalog-model", "litellm_params": params}) is None
+    assert len(respx_mock.calls) == 0
 
 
 @pytest.mark.parametrize(
@@ -12057,7 +12995,7 @@ def test_pre_call_checks_uses_deployment_model_when_model_info_lookup_raises(mon
         model="custom-alias",
         healthy_deployments=deployments,
         messages=[{"role": "user", "content": "hi"}],
-        request_kwargs={},
+        request_kwargs={"response_format": {"type": "json_object"}},
     )
 
     assert len(result) == 1
@@ -14649,10 +15587,12 @@ class _AnthropicMessagesFakeByteStream:
     """Minimal AsyncIterator[bytes], carrying _hidden_params like
     AnthropicMessagesStreamingResponse does."""
 
-    def __init__(self, chunks: list) -> None:
+    def __init__(self, chunks: list, litellm_logging_obj: LiteLLMLogging | None = None) -> None:
         self._chunks = list(chunks)
         self._hidden_params = {"additional_headers": {"x-amzn-requestid": "req-1"}}
+        self.litellm_logging_obj = litellm_logging_obj
         self.closed = False
+        self.closed_as_superseded = False
 
     def __aiter__(self):
         return self
@@ -14663,6 +15603,7 @@ class _AnthropicMessagesFakeByteStream:
         return self._chunks.pop(0)
 
     async def aclose(self) -> None:
+        self.closed_as_superseded = self.closed_as_superseded or closing_superseded_attempt()
         self.closed = True
 
 
@@ -15279,6 +16220,7 @@ async def test_aanthropic_messages_fallback_attempt_yields_fallback_stream():
                 error,
                 {"model": "primary", "messages": [{"role": "user", "content": "hi"}]},
                 _anthropic_messages_make_wrapper(),
+                False,
             )
         ]
 
@@ -15308,7 +16250,7 @@ async def test_aanthropic_messages_fallback_attempt_raises_original_exception_on
     ):
         with pytest.raises(litellm.APIError) as exc_info:
             async for _ in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             ):
                 pass
 
@@ -15334,7 +16276,7 @@ async def test_aanthropic_messages_fallback_attempt_yields_non_streaming_fallbac
         collected = [
             item
             async for item in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             )
         ]
 
@@ -15367,7 +16309,7 @@ async def test_aanthropic_messages_fallback_attempt_reraises_plain_exception_on_
     ):
         with pytest.raises(ValueError, match="no healthy deployments") as exc_info:
             async for _ in router._aanthropic_messages_fallback_attempt(
-                error, {"model": "primary"}, _anthropic_messages_make_wrapper()
+                error, {"model": "primary"}, _anthropic_messages_make_wrapper(), False
             ):
                 pass
 
@@ -15513,14 +16455,6 @@ def test_merge_fallback_hidden_params_direct_call():
     }
 
 
-def test_anthropic_stream_forwards_ping_live_direct_call():
-    ping = _anthropic_messages_ping_chunk()
-    content = _anthropic_messages_content_chunk("hi")
-    assert _anthropic_stream_forwards_ping_live(ping, has_generated_content=False) is True
-    assert _anthropic_stream_forwards_ping_live(ping, has_generated_content=True) is False
-    assert _anthropic_stream_forwards_ping_live(content, has_generated_content=False) is False
-
-
 def test_anthropic_stream_error_is_gateway_verdict_direct_call():
     assert _anthropic_stream_error_is_gateway_verdict(SERVER_FULFILLED_TOOL_LEAK_ERROR_SSE_BYTES) is True
     assert _anthropic_stream_error_is_gateway_verdict(_anthropic_messages_overloaded_error_chunk()) is False
@@ -15565,10 +16499,10 @@ def test_anthropic_stream_should_decline_fallback_direct_call():
 def test_anthropic_stream_commits_now_direct_call():
     content = _anthropic_messages_content_chunk("hi")
     lifecycle_chunk = _anthropic_messages_message_start_chunk()
-    assert _anthropic_stream_commits_now(content, has_generated_content=False, buffered_chunk_count=0) is True
-    assert _anthropic_stream_commits_now(content, has_generated_content=True, buffered_chunk_count=0) is False
+    assert _stream_commits_now(content, has_generated_content=False, buffered_chunk_count=0) is True
+    assert _stream_commits_now(content, has_generated_content=True, buffered_chunk_count=0) is False
     assert (
-        _anthropic_stream_commits_now(
+        _stream_commits_now(
             lifecycle_chunk,
             has_generated_content=False,
             buffered_chunk_count=MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS,
@@ -15576,7 +16510,7 @@ def test_anthropic_stream_commits_now_direct_call():
         is True
     )
     assert (
-        _anthropic_stream_commits_now(
+        _stream_commits_now(
             lifecycle_chunk,
             has_generated_content=False,
             buffered_chunk_count=MAX_BUFFERED_PRE_CONTENT_ANTHROPIC_CHUNKS - 1,
@@ -15906,6 +16840,52 @@ async def test_anthropic_messages_stream_dropped_before_content_is_retried_withi
 
 
 @pytest.mark.asyncio
+async def test_anthropic_messages_superseded_stream_is_closed_before_the_retry_opens():
+    """Both attempts log through the request's one logging object, so the superseded attempt's end-of-stream
+    logging must be queued before the retry starts producing its own: the router closes the dropped stream
+    before it asks the group for another."""
+    router = _anthropic_messages_retry_router(num_retries=1)
+    superseded = _AnthropicMessagesFakeByteStream(
+        [_anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()]
+    )
+    superseded_closed_when_retry_opened: list[bool] = []
+
+    def retry_stream():
+        superseded_closed_when_retry_opened.append(superseded.closed_as_superseded)
+        return _anthropic_messages_retried_stream()
+
+    provider = _AnthropicMessagesScriptedProvider(lambda: superseded, retry_stream)
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert superseded_closed_when_retry_opened == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_ptu_share_holders_messages_stream_dropped_before_content_is_retried_on_its_shared_group(monkeypatch):
+    """The same-group retry has to look the group's health up as the calling team; looked up with no
+    team a shared PTU group looks empty, so the share holder's dropped stream is never retried."""
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "true")
+    router: Final = Router(
+        model_list=[_shared_ptu_deployment("glm", f"shared-ptu-{i}") for i in (1, 2)],
+        num_retries=2,
+    )
+    provider: Final = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_dropped_before_content, _anthropic_messages_retried_stream
+    )
+
+    stream: Final = await _anthropic_messages_stream_through_router(
+        router, provider, litellm_metadata={"user_api_key_team_id": "team-a"}
+    )
+    body: Final = [chunk async for chunk in stream]
+
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_anthropic_messages_stream_dropped_after_content_keeps_the_error_and_is_not_retried():
     """A drop once content reached the client cannot be retried without a second overlapping message
     lifecycle, so it keeps surfacing the provider's error after a single attempt."""
@@ -16011,19 +16991,18 @@ def test_anthropic_messages_wrapper_follows_the_attribution_of_a_source_that_fel
 @pytest.mark.parametrize("drops", [1, 2])
 async def test_anthropic_messages_mid_stream_retries_are_counted_in_the_response_retry_headers(drops: int):
     """A retry made after the stream opened never passes through async_function_with_retries, so the wrapper
-    stamps the retry headers that path would have and the client reads them along with the first byte."""
+    stamps the retry headers that path would have, and the client still gets one message_start."""
     router = _anthropic_messages_retry_router(num_retries=2)
     provider = _AnthropicMessagesScriptedProvider(
         *([_anthropic_messages_dropped_before_content] * drops), _anthropic_messages_retried_stream
     )
 
     stream = await _anthropic_messages_stream_through_router(router, provider)
-    first = await stream.__anext__()
+    body = [chunk async for chunk in stream]
     headers = stream._hidden_params["additional_headers"]
 
-    assert first == _anthropic_messages_message_start_chunk()
+    assert body == [_anthropic_messages_message_start_chunk(), _anthropic_messages_content_chunk("pong")]
     assert (headers["x-litellm-attempted-retries"], headers["x-litellm-max-retries"]) == (drops, 2)
-    assert [chunk async for chunk in stream] == [_anthropic_messages_content_chunk("pong")]
 
 
 def _anthropic_messages_raise_authentication_error():
@@ -16147,15 +17126,15 @@ def test_anthropic_messages_retry_budget_precedence_direct_call():
         num_retries=3, retry_policy=RetryPolicy(InternalServerErrorRetries=4)
     )
 
-    assert router._anthropic_messages_retry_budget(drop, {"model": "glm"}) == (3, False)
-    assert router._anthropic_messages_retry_budget(drop, routed) == (2, False)
-    assert router._anthropic_messages_retry_budget(drop, {**routed, "num_retries": 1}) == (1, False)
-    assert policy_router._anthropic_messages_retry_budget(reset, {"model": "glm", "num_retries": 1}) == (4, True)
-    assert policy_router._anthropic_messages_retry_budget(drop, {"model": "glm", "num_retries": 1}) == (1, False)
-    assert policy_router._anthropic_messages_retry_budget(reset, {"model": "glm", "num_retries": 0}) == (0, False)
+    assert router._stream_retry_budget(drop, {"model": "glm"}) == (3, False)
+    assert router._stream_retry_budget(drop, routed) == (2, False)
+    assert router._stream_retry_budget(drop, {**routed, "num_retries": 1}) == (1, False)
+    assert policy_router._stream_retry_budget(reset, {"model": "glm", "num_retries": 1}) == (4, True)
+    assert policy_router._stream_retry_budget(drop, {"model": "glm", "num_retries": 1}) == (1, False)
+    assert policy_router._stream_retry_budget(reset, {"model": "glm", "num_retries": 0}) == (0, False)
     committed = {**routed, "litellm_metadata": {**routed["litellm_metadata"], "attempted_retries": 1, "max_retries": 5}}
-    assert router._anthropic_messages_retry_budget(drop, committed) == (5, False)
-    assert policy_router._anthropic_messages_retry_budget(reset, committed) == (5, True)
+    assert router._stream_retry_budget(drop, committed) == (5, False)
+    assert policy_router._stream_retry_budget(reset, committed) == (5, True)
 
 
 def test_anthropic_messages_stream_can_retry_direct_call():
@@ -16462,27 +17441,835 @@ async def test_anthropic_messages_retries_keep_the_budget_the_first_drop_committ
     assert [(attempted, budget) for _, attempted, budget in provider.calls] == expected_counters
 
 
+_ANTHROPIC_MESSAGES_THINKING_START: Final = (
+    b'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, '
+    b'"content_block": {"type": "thinking", "thinking": "", "signature": ""}}\n\n'
+)
+_ANTHROPIC_MESSAGES_TEXT_START: Final = (
+    b'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, '
+    b'"content_block": {"type": "text", "text": ""}}\n\n'
+)
+_ANTHROPIC_MESSAGES_SIGNATURE_DELTA: Final = (
+    b'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, '
+    b'"delta": {"type": "signature_delta", "signature": "sig"}}\n\n'
+)
+_ANTHROPIC_MESSAGES_BLOCK_STOP: Final = (
+    b'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
+)
+_ANTHROPIC_MESSAGES_MESSAGE_STOP: Final = b'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+_ANTHROPIC_MESSAGES_SSE_COMMENT: Final = b": upstream keepalive\n\n"
+_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START: Final = (
+    b'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_2", "type": "message", '
+    b'"role": "assistant", "content": [], "usage": {"input_tokens": 1, "cache_read_input_tokens": 9}}}\n\n'
+)
+
+
+def _anthropic_messages_tool_use_start(tool_use_id: str) -> bytes:
+    block: Final = {"type": "tool_use", "id": tool_use_id, "name": "lookup", "input": {}}
+    payload: Final = {"type": "content_block_start", "index": 0, "content_block": block}
+    return f"event: content_block_start\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _anthropic_messages_input_json_delta() -> bytes:
+    payload: Final = {
+        "type": "content_block_delta",
+        "index": 0,
+        "delta": {"type": "input_json_delta", "partial_json": "{}"},
+    }
+    return f"event: content_block_delta\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def _anthropic_messages_api_error_chunk() -> bytes:
+    return b'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "retry failed"}}\n\n'
+
+
+def _anthropic_messages_recording_stream(received: list[bytes], reads: list[tuple[bytes, ...]], *frames: bytes):
+    """Answers with `frames`, noting before each read what the client had already received."""
+
+    async def stream():
+        for frame in frames:
+            reads.append(tuple(received))
+            yield frame
+
+    return stream
+
+
+def _anthropic_messages_answers(*frames: bytes):
+    return lambda: _AnthropicMessagesFakeByteStream(list(frames))
+
+
+def _anthropic_messages_request_logging() -> LiteLLMLogging:
+    return LiteLLMLogging(
+        model="glm",
+        messages=[{"role": "user", "content": "ping"}],
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=time.time(),
+        litellm_call_id="call-messages-retry",
+        function_id="f",
+    )
+
+
+def _anthropic_messages_group_router(router_arguments: Mapping[str, object]) -> Router:
+    return Router(
+        model_list=[
+            *(
+                {"model_name": "glm", "litellm_params": {"model": model, "api_key": "sk-test"}}
+                for model in _ANTHROPIC_MESSAGES_RETRY_GROUP
+            ),
+            {"model_name": "fb", "litellm_params": {"model": "anthropic/fb-model", "api_key": "sk-test"}},
+        ],
+        num_retries=2,
+        **router_arguments,
+    )
+
+
+async def _anthropic_messages_read_into(stream, received: list[bytes]) -> None:
+    async for chunk in stream:
+        received.append(chunk)
+
+
 @pytest.mark.asyncio
-async def test_anthropic_messages_lifecycle_frames_wait_for_content_while_a_retry_remains():
-    """A retry can only restart cleanly while nothing reached the client, so with retries left a
-    fallback-less group holds message_start back until the first content frame, as a fallback does."""
+async def test_anthropic_messages_message_start_goes_out_live_while_block_starts_wait_for_content_with_only_a_retry_left():
+    """With only a retry left the stream sends message_start and pings right away, since a retry drops its own
+    message_start, while a block start still waits for content so the retry can send its own blocks."""
     router = _anthropic_messages_retry_router(num_retries=2)
     content_released = asyncio.Event()
 
-    async def held_stream():
+    async def thinking_stream():
         yield _anthropic_messages_message_start_chunk()
+        yield _ANTHROPIC_MESSAGES_THINKING_START
+        yield _anthropic_messages_ping_chunk()
         await content_released.wait()
-        yield _anthropic_messages_content_chunk("hi")
+        yield _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
 
-    provider = _AnthropicMessagesScriptedProvider(held_stream)
-    stream = await _anthropic_messages_stream_through_router(router, provider)
+    stream = await _anthropic_messages_stream_through_router(
+        router, _AnthropicMessagesScriptedProvider(thinking_stream)
+    )
 
+    assert await asyncio.wait_for(stream.__anext__(), timeout=1) == _anthropic_messages_message_start_chunk()
+    assert await asyncio.wait_for(stream.__anext__(), timeout=1) == _anthropic_messages_ping_chunk()
     pending = asyncio.ensure_future(stream.__anext__())
     await asyncio.sleep(0.2)
     assert not pending.done()
     content_released.set()
-    assert await asyncio.wait_for(pending, timeout=1) == _anthropic_messages_message_start_chunk()
-    assert [chunk async for chunk in stream] == [_anthropic_messages_content_chunk("hi")]
+    assert await asyncio.wait_for(pending, timeout=1) == _ANTHROPIC_MESSAGES_THINKING_START
+    assert [chunk async for chunk in stream] == [_ANTHROPIC_MESSAGES_SIGNATURE_DELTA]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("frames", "before_content"),
+    [
+        (
+            (
+                _anthropic_messages_message_start_chunk(),
+                _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _ANTHROPIC_MESSAGES_SSE_COMMENT,
+                _anthropic_messages_message_start_chunk(),
+                _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _anthropic_messages_message_start_chunk()[:20],
+                _anthropic_messages_message_start_chunk()[20:] + _ANTHROPIC_MESSAGES_THINKING_START[:15],
+                _ANTHROPIC_MESSAGES_THINKING_START[15:],
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _anthropic_messages_message_start_chunk(),
+        ),
+        (
+            (
+                _ANTHROPIC_MESSAGES_SSE_COMMENT
+                + _anthropic_messages_message_start_chunk()
+                + _ANTHROPIC_MESSAGES_THINKING_START,
+                _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+                _ANTHROPIC_MESSAGES_BLOCK_STOP,
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ),
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _anthropic_messages_message_start_chunk(),
+        ),
+    ],
+    ids=["whole-frames", "after-an-sse-comment", "split-across-chunks", "sharing-a-chunk-with-a-block-start"],
+)
+async def test_anthropic_messages_message_start_reaches_the_client_before_content_with_only_a_retry_left(
+    frames: tuple[bytes, ...], before_content: bytes
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    router = _anthropic_messages_retry_router(num_retries=2)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)]) == before_content
+    assert b"".join(received) == b"".join(frames)
+    assert len(provider.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_arguments", "request_kwargs"),
+    [
+        ({"fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"context_window_fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"content_policy_fallbacks": [{"glm": ["fb"]}]}, {}),
+        ({"default_fallbacks": ["fb"]}, {"fallbacks": []}),
+        ({"enable_weighted_failover": True}, {}),
+    ],
+    ids=[
+        "fallbacks",
+        "context-window-fallbacks",
+        "content-policy-fallbacks",
+        "refusal-fallback-only",
+        "weighted-failover",
+    ],
+)
+async def test_anthropic_messages_lifecycle_frames_wait_for_content_while_a_fallback_remains(
+    router_arguments: Mapping[str, object], request_kwargs: Mapping[str, object]
+):
+    """A fallback answers with its own message_start, so with one left every lifecycle frame waits for content
+    even when retries remain, and only pings go out live."""
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _anthropic_messages_ping_chunk(),
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, **request_kwargs)
+    await _anthropic_messages_read_into(stream, received)
+
+    assert reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)] == (_anthropic_messages_ping_chunk(),)
+    assert received == [
+        _anthropic_messages_ping_chunk(),
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "router_arguments",
+    [{"fallbacks": [{"glm": ["fb"]}]}, {"context_window_fallbacks": [{"glm": ["fb"]}]}],
+    ids=["fallbacks", "context-window-fallbacks"],
+)
+async def test_anthropic_messages_message_start_goes_out_live_when_the_request_turns_fallbacks_off(
+    router_arguments: Mapping[str, object],
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk(),
+        _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, disable_fallbacks=True)
+    await _anthropic_messages_read_into(stream, received)
+
+    assert reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)] == (_anthropic_messages_message_start_chunk(),)
+    assert b"".join(received) == b"".join(frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_block", "retry_block", "delta"),
+    [
+        (_ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_SIGNATURE_DELTA),
+        (_ANTHROPIC_MESSAGES_THINKING_START, _ANTHROPIC_MESSAGES_TEXT_START, _anthropic_messages_content_chunk("A")),
+        (
+            _anthropic_messages_tool_use_start("toolu_1"),
+            _anthropic_messages_tool_use_start("toolu_2"),
+            _anthropic_messages_input_json_delta(),
+        ),
+    ],
+    ids=["thinking", "text-after-thinking", "tool-use-with-a-new-id"],
+)
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_and_sends_its_blocks(
+    first_block: bytes, retry_block: bytes, delta: bytes
+):
+    """The client already holds attempt 1's message_start, so the retry's own is dropped, even when it arrives
+    split across reads, and the retry's blocks replace the held ones."""
+    message_start: Final = _anthropic_messages_message_start_chunk()
+    ping: Final = _anthropic_messages_ping_chunk()
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(message_start, first_block, ping, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            ping,
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[:25],
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[25:] + retry_block,
+            delta,
+            _ANTHROPIC_MESSAGES_BLOCK_STOP,
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        message_start
+        + ping
+        + ping
+        + retry_block
+        + delta
+        + _ANTHROPIC_MESSAGES_BLOCK_STOP
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_attempt_logging", [False, True], ids=["proxy", "sdk-router"])
+@pytest.mark.parametrize("retry_records_its_own_id", [False, True], ids=["native", "bridged"])
+@pytest.mark.parametrize("cut_attempts", [1, 2], ids=["one-retry", "two-retries"])
+async def test_anthropic_messages_retry_after_a_live_message_start_logs_the_message_id_the_client_saw(
+    per_attempt_logging: bool, retry_records_its_own_id: bool, cut_attempts: int
+):
+    """The spend row and callbacks are keyed on the message id the client saw, attempt 1's, whether the
+    proxy shares one logging object across attempts or each SDK attempt logs on its own, and even when a
+    bridged retry recorded the id it minted."""
+    shared_logging: Final = _anthropic_messages_request_logging()
+    opened: list[_AnthropicMessagesFakeByteStream] = []
+
+    def attempt(minted_id: str | None, *frames: bytes):
+        def open_attempt() -> _AnthropicMessagesFakeByteStream:
+            logging_obj = _anthropic_messages_request_logging() if per_attempt_logging else shared_logging
+            if retry_records_its_own_id and minted_id is not None:
+                logging_obj.record_streamed_anthropic_message_id(minted_id)
+            stream = _AnthropicMessagesFakeByteStream(
+                list(frames), litellm_logging_obj=logging_obj if per_attempt_logging else None
+            )
+            opened.append(stream)
+            return stream
+
+        return open_attempt
+
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    cut_retries: Final = [
+        attempt(f"msg_cut_{n}", _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, _ANTHROPIC_MESSAGES_THINKING_START, error)
+        for n in range(1, cut_attempts)
+    ]
+    provider = _AnthropicMessagesScriptedProvider(
+        attempt(None, _anthropic_messages_message_start_chunk(), _ANTHROPIC_MESSAGES_THINKING_START, error),
+        *cut_retries,
+        attempt(
+            "msg_answered",
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+    router = _anthropic_messages_retry_router(num_retries=cut_attempts)
+    request: Final = {} if per_attempt_logging else {"litellm_logging_obj": shared_logging}
+
+    stream = await _anthropic_messages_stream_through_router(router, provider, **request)
+    body = [chunk async for chunk in stream]
+
+    assert body == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(opened) == cut_attempts + 1
+    answered_logging = opened[-1].litellm_logging_obj if per_attempt_logging else shared_logging
+    assert answered_logging is not None
+    assert answered_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("through_the_response_cache", [False, True], ids=["streaming-response", "response-cache"])
+async def test_anthropic_messages_retry_answered_through_the_handler_wrappers_logs_the_message_id_the_client_saw(
+    through_the_response_cache: bool,
+):
+    from litellm.caching.caching_handler import LLMCachingHandler
+    from litellm.llms.anthropic.pass_through.messages import handler as messages_handler
+    from litellm.llms.anthropic.pass_through.messages.response_cache import AnthropicMessagesStreamCacheWriter
+    from litellm.llms.anthropic.pass_through.messages.streaming_iterator import (
+        AnthropicMessagesStreamHiddenParams,
+        AnthropicMessagesStreamingResponse,
+    )
+
+    retry_logging: Final = _anthropic_messages_request_logging()
+
+    def answered():
+        response = AnthropicMessagesStreamingResponse(
+            completion_stream=_AnthropicMessagesFakeByteStream(
+                [
+                    _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+                    _anthropic_messages_content_chunk("A"),
+                    _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+                ]
+            ),
+            hidden_params=AnthropicMessagesStreamHiddenParams(additional_headers={}),
+            litellm_logging_obj=retry_logging,
+        )
+        if not through_the_response_cache:
+            return response
+        caching_handler = LLMCachingHandler(
+            original_function=messages_handler.anthropic_messages,
+            request_kwargs={"model": "anthropic/glm-a", "messages": [{"role": "user", "content": "ping"}]},
+            start_time=datetime.now(),
+        )
+        return AnthropicMessagesStreamCacheWriter(stream=response, caching_handler=caching_handler)
+
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        answered,
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert retry_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_event_drops_its_own_when_the_stream_yields_events():
+    """A bridged stream can yield parsed events instead of SSE bytes, and its message_start goes out live
+    and is kept over the retry's the same way."""
+    message_start: Final = {"type": "message_start", "message": {"id": "msg_1", "type": "message", "content": []}}
+    retry_message_start: Final = {"type": "message_start", "message": {"id": "msg_2", "type": "message", "content": []}}
+    delta: Final = {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "A"}}
+    message_stop: Final = {"type": "message_stop"}
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [message_start], litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm")
+        ),
+        lambda: _AnthropicMessagesFakeByteStream([retry_message_start, delta, message_stop]),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [message_start, delta, message_stop]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_without_an_id_still_sends_one_message_start():
+    no_id_message_start: Final = (
+        b'event: message_start\ndata: {"type": "message_start", "message": {"type": "message", "content": []}}\n\n'
+    )
+    shared_logging: Final = _anthropic_messages_request_logging()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(no_id_message_start, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=1), provider, litellm_logging_obj=shared_logging
+    )
+
+    assert [chunk async for chunk in stream] == [
+        no_id_message_start,
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert shared_logging.streamed_anthropic_message_id is None
+
+
+@pytest.mark.parametrize(
+    ("chunk", "carries_output"),
+    [
+        (_anthropic_messages_message_start_chunk(), False),
+        (_anthropic_messages_ping_chunk(), False),
+        (b": keepalive\n\n", False),
+        ({"type": "message_start", "message": {"id": "msg_1"}}, False),
+        (_anthropic_messages_message_start_chunk() + _anthropic_messages_content_chunk("A"), True),
+        (_anthropic_messages_content_chunk("A"), True),
+        ({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "A"}}, True),
+    ],
+    ids=[
+        "message-start",
+        "ping",
+        "sse-comment",
+        "message-start-mapping",
+        "message-start-sharing-a-read-with-content",
+        "content",
+        "content-mapping",
+    ],
+)
+def test_carries_provider_output_is_false_only_for_a_lone_message_start_or_a_keepalive(
+    chunk: object, carries_output: bool
+):
+    assert _carries_provider_output(chunk) is carries_output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_event_lines",
+    [b"event:message_start\n", b"id: 7\nevent: message_start\n", b": note\r\nevent: message_start\r\n"],
+    ids=["no-space-after-colon", "id-line-first", "comment-line-first-crlf"],
+)
+async def test_anthropic_messages_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(
+    retry_event_lines: bytes,
+):
+    retry_message_start: Final = retry_event_lines + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    message_start: Final = _anthropic_messages_message_start_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(message_start, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_answers(
+            retry_message_start,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        message_start,
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_keepalive_sharing_a_read_with_the_retrys_message_start_still_reaches_the_client():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_SSE_COMMENT + _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+            _anthropic_messages_content_chunk("A"),
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        _anthropic_messages_message_start_chunk()
+        + _ANTHROPIC_MESSAGES_SSE_COMMENT
+        + _anthropic_messages_content_chunk("A")
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_that_errors_before_its_message_start_ends_with_its_error_frame():
+    """Once message_start is out the status is 200, so a last retry that fails ends as its error frame, the
+    way Anthropic answers once its own message_start is out."""
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        _anthropic_messages_answers(_anthropic_messages_api_error_chunk()),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_api_error_chunk(),
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_last_retry_cut_inside_its_message_start_sends_no_second_message_start():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START[:30]],
+            litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm"),
+        ),
+    )
+    seen: list[bytes] = []
+
+    with pytest.raises(litellm.InternalServerError):
+        await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), seen)
+
+    assert seen == [_anthropic_messages_message_start_chunk()]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_answering_without_streaming_after_a_live_message_start_is_replayed_without_its_own():
+    router = _anthropic_messages_retry_router(num_retries=1)
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk(), _anthropic_messages_overloaded_error_chunk()
+        ),
+        lambda: {
+            "id": "msg_2",
+            "type": "message",
+            "role": "assistant",
+            "model": "glm",
+            "content": [{"type": "text", "text": "A"}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        },
+    )
+
+    stream = await _anthropic_messages_stream_through_router(router, provider)
+    frames = [chunk async for chunk in stream]
+
+    assert frames[0] == _anthropic_messages_message_start_chunk()
+    assert [frame.split(b"\n", 1)[0].removeprefix(b"event: ") for frame in frames] == [
+        b"message_start",
+        b"content_block_start",
+        b"content_block_delta",
+        b"content_block_stop",
+        b"message_delta",
+        b"message_stop",
+    ]
+    assert len(provider.calls) == 2
+
+
+_ANTHROPIC_MESSAGES_DATA_ONLY_PING: Final = b'data: {"type": "ping"}\n\n'
+
+
+def _anthropic_messages_retry_answers_a():
+    return _anthropic_messages_answers(
+        _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, _anthropic_messages_content_chunk("A"), _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_first_attempt_cut_inside_its_message_start_sends_the_client_only_the_retrys_message_start():
+    provider = _AnthropicMessagesScriptedProvider(
+        lambda: _AnthropicMessagesRaisingByteStream(
+            [_anthropic_messages_message_start_chunk()[:30]],
+            litellm.InternalServerError(message="cut", llm_provider="anthropic", model="glm"),
+        ),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("router_arguments", [{}, {"fallbacks": [{"glm": ["fb"]}]}], ids=["retry-only", "with-a-fallback"])
+async def test_anthropic_messages_content_delta_split_across_reads_reaches_the_client_before_the_next_read(
+    router_arguments: Mapping[str, object],
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    split_at: Final = len(b"event: content_bl")
+    frames: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START,
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA[:split_at],
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA[split_at:],
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    through_the_delta: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_BLOCK_STOP)]) == through_the_delta
+    assert b"".join(received) == through_the_delta + _ANTHROPIC_MESSAGES_BLOCK_STOP + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_attempt", "expected"),
+    [
+        (
+            (_ANTHROPIC_MESSAGES_DATA_ONLY_PING, _anthropic_messages_message_start_chunk()),
+            [
+                _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START,
+                _anthropic_messages_content_chunk("A"),
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ],
+        ),
+        (
+            (_anthropic_messages_message_start_chunk(), _ANTHROPIC_MESSAGES_DATA_ONLY_PING),
+            [
+                _anthropic_messages_message_start_chunk(),
+                _anthropic_messages_content_chunk("A"),
+                _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+            ],
+        ),
+    ],
+    ids=["before-message-start", "after-message-start"],
+)
+async def test_anthropic_messages_unrecognized_frame_before_content_is_held_and_leaves_the_retry_available(
+    first_attempt: tuple[bytes, ...], expected: list[bytes]
+):
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(*first_attempt, _anthropic_messages_overloaded_error_chunk()),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+
+    assert [chunk async for chunk in stream] == expected
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_split_error_frame_after_a_live_message_start_is_retried():
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(_anthropic_messages_message_start_chunk(), error[:30], error[30:]),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=2), provider)
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_second_retry_after_a_live_message_start_reaches_the_client_with_a_single_message_start():
+    shared_logging: Final = _anthropic_messages_request_logging()
+    error: Final = _anthropic_messages_overloaded_error_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(_anthropic_messages_message_start_chunk(), error),
+        _anthropic_messages_answers(_ANTHROPIC_MESSAGES_RETRY_MESSAGE_START, error),
+        _anthropic_messages_retry_answers_a(),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(
+        _anthropic_messages_retry_router(num_retries=2), provider, litellm_logging_obj=shared_logging
+    )
+
+    assert [chunk async for chunk in stream] == [
+        _anthropic_messages_message_start_chunk(),
+        _anthropic_messages_content_chunk("A"),
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    ]
+    assert len(provider.calls) == 3
+    assert shared_logging.streamed_anthropic_message_id == "msg_1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_arguments", "live", "held"),
+    [
+        (
+            {},
+            _anthropic_messages_message_start_chunk(),
+            _ANTHROPIC_MESSAGES_THINKING_START + _anthropic_messages_ping_chunk(),
+        ),
+        (
+            {"fallbacks": [{"glm": ["fb"]}]},
+            b"",
+            _anthropic_messages_message_start_chunk()
+            + _ANTHROPIC_MESSAGES_THINKING_START
+            + _anthropic_messages_ping_chunk(),
+        ),
+    ],
+    ids=["retry-only", "with-a-fallback"],
+)
+async def test_anthropic_messages_ping_sharing_a_read_with_message_start_goes_out_before_content_only_with_message_start(
+    router_arguments: Mapping[str, object], live: bytes, held: bytes
+):
+    received: list[bytes] = []
+    reads: list[tuple[bytes, ...]] = []
+    frames: Final = (
+        _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + _anthropic_messages_ping_chunk(),
+        _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+        _ANTHROPIC_MESSAGES_BLOCK_STOP,
+        _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+    )
+    router = _anthropic_messages_group_router(router_arguments)
+    provider = _AnthropicMessagesScriptedProvider(_anthropic_messages_recording_stream(received, reads, *frames))
+
+    await _anthropic_messages_read_into(await _anthropic_messages_stream_through_router(router, provider), received)
+
+    assert b"".join(reads[frames.index(_ANTHROPIC_MESSAGES_SIGNATURE_DELTA)]) == live
+    assert b"".join(received) == (
+        live + held + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA + _ANTHROPIC_MESSAGES_BLOCK_STOP + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_retry_after_a_live_message_start_keeps_a_ping_that_shares_a_read_with_a_held_block_start():
+    ping: Final = _anthropic_messages_ping_chunk()
+    provider = _AnthropicMessagesScriptedProvider(
+        _anthropic_messages_answers(
+            _anthropic_messages_message_start_chunk() + _ANTHROPIC_MESSAGES_THINKING_START + ping,
+            _anthropic_messages_overloaded_error_chunk(),
+        ),
+        _anthropic_messages_answers(
+            _ANTHROPIC_MESSAGES_RETRY_MESSAGE_START + _ANTHROPIC_MESSAGES_THINKING_START + ping,
+            _ANTHROPIC_MESSAGES_SIGNATURE_DELTA,
+            _ANTHROPIC_MESSAGES_BLOCK_STOP,
+            _ANTHROPIC_MESSAGES_MESSAGE_STOP,
+        ),
+    )
+
+    stream = await _anthropic_messages_stream_through_router(_anthropic_messages_retry_router(num_retries=1), provider)
+    body = b"".join([chunk async for chunk in stream])
+
+    assert body == (
+        _anthropic_messages_message_start_chunk()
+        + _ANTHROPIC_MESSAGES_THINKING_START
+        + ping
+        + _ANTHROPIC_MESSAGES_SIGNATURE_DELTA
+        + _ANTHROPIC_MESSAGES_BLOCK_STOP
+        + _ANTHROPIC_MESSAGES_MESSAGE_STOP
+    )
+    assert len(provider.calls) == 2
 
 
 @pytest.mark.asyncio
@@ -16809,11 +18596,10 @@ async def test_acompletion_disable_fallbacks_reaches_the_mid_stream_hop():
         return _MidStreamOptOutChatStream(_mid_stream_opt_out_trigger(primary_error), model=kwargs["model"])
 
     with patch("litellm.acompletion", side_effect=primary_stream) as provider_calls:
-        response = await router.acompletion(
-            model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True, disable_fallbacks=True
-        )
         with pytest.raises(litellm.InternalServerError) as raised:
-            [chunk async for chunk in response]
+            await router.acompletion(
+                model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True, disable_fallbacks=True
+            )
 
     assert raised.value is primary_error
     assert [call.kwargs["metadata"]["model_group"] for call in provider_calls.call_args_list] == ["primary"]
@@ -16828,11 +18614,10 @@ def test_completion_disable_fallbacks_reaches_the_mid_stream_hop():
         return _MidStreamOptOutChatStream(_mid_stream_opt_out_trigger(primary_error), model=kwargs["model"])
 
     with patch("litellm.completion", side_effect=primary_stream) as provider_calls:
-        response = router.completion(
-            model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True, disable_fallbacks=True
-        )
         with pytest.raises(litellm.InternalServerError) as raised:
-            list(response)
+            router.completion(
+                model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True, disable_fallbacks=True
+            )
 
     assert raised.value is primary_error
     assert [call.kwargs["metadata"]["model_group"] for call in provider_calls.call_args_list] == ["primary"]
@@ -16970,7 +18755,7 @@ async def test_anthropic_messages_raised_provider_error_after_content_propagates
     ids=["int", "digit-str", "response-only", "none"],
 )
 def test_anthropic_stream_raised_error_status_reads_every_status_shape(error, expected_status):
-    assert _anthropic_stream_raised_error_status(error) == expected_status
+    assert _stream_raised_error_status(error) == expected_status
 
 
 @pytest.mark.parametrize(
@@ -16986,7 +18771,7 @@ def test_anthropic_stream_raised_error_status_reads_every_status_shape(error, ex
 def test_anthropic_stream_fallback_error_for_raised_gates_like_a_detected_error_event(
     error, has_generated_content, converts
 ):
-    converted = _anthropic_stream_fallback_error_for_raised(error, "primary", has_generated_content)
+    converted = _stream_fallback_error_for_raised(error, "primary", has_generated_content)
     if not converts:
         assert converted is None
         return
@@ -17016,7 +18801,12 @@ async def test_aanthropic_messages_recover_stream_error_flushes_buffered_frames_
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt") as mock_attempt:
         recovery = router._aanthropic_messages_recover_stream_error(
-            declined, True, buffered, "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            declined,
+            _AnthropicStreamProgress(has_generated_content=True, message_start_sent=False, buffered=buffered),
+            "primary",
+            {"model": "primary"},
+            _anthropic_messages_make_wrapper(),
+            AsyncMock(),
         )
         with pytest.raises(BedrockError) as exc_info:
             await drain(recovery)
@@ -17031,13 +18821,18 @@ async def test_aanthropic_messages_recover_stream_error_hands_converted_raise_to
     raised = BedrockError(status_code=503, message="unavailable")
     handed_over = []
 
-    async def fake_attempt(fallback_error, initial_kwargs, wrapper):
+    async def fake_attempt(fallback_error, initial_kwargs, wrapper, message_start_sent):
         handed_over.append(fallback_error)
         yield b"fallback"
 
     with patch.object(router, "_aanthropic_messages_fallback_attempt", new=fake_attempt):
         recovery = router._aanthropic_messages_recover_stream_error(
-            raised, False, (), "primary", {"model": "primary"}, _anthropic_messages_make_wrapper()
+            raised,
+            _AnthropicStreamProgress(has_generated_content=False, message_start_sent=False, buffered=()),
+            "primary",
+            {"model": "primary"},
+            _anthropic_messages_make_wrapper(),
+            AsyncMock(),
         )
         collected = [chunk async for chunk in recovery]
     assert collected == [b"fallback"]
@@ -17093,6 +18888,25 @@ async def test_anthropic_messages_post_first_chunk_error_skips_fallback():
 
     assert collected == [content, error_chunk]
     mock_fallback.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_stream_the_client_closes_at_a_forwarded_error_is_not_closed_as_superseded():
+    """An error frame forwarded to the client ends that request, and the SDK hangs up on it. No retry took the
+    request over, so the source must not be closed as a superseded attempt, which would log it as a failure and
+    drop the usage the provider billed for it."""
+    router = _anthropic_messages_make_router()
+    error_chunk = _anthropic_messages_overloaded_error_chunk()
+    source = _AnthropicMessagesFakeByteStream([_anthropic_messages_content_chunk("partial answer"), error_chunk])
+
+    wrapped = await router._aanthropic_messages_streaming_iterator(response=source, initial_kwargs={"model": "primary"})
+    async for chunk in wrapped:
+        if chunk == error_chunk:
+            break
+    await wrapped.aclose()
+
+    assert source.closed is True
+    assert source.closed_as_superseded is False
 
 
 @pytest.mark.asyncio
@@ -17775,6 +19589,48 @@ def _router_with_failing_primary(fallback_access_check) -> Router:
     )
 
 
+class _DenyFallbackBudgetCheck:
+    async def __call__(
+        self, *, model: str, request_kwargs: Mapping[str, object], llm_router: Router
+    ) -> bool:
+        return False
+
+
+def _router_with_failing_fallback_chain(
+    fallback_targets: tuple[str, ...],
+    *,
+    fallback_access_check: _AllowlistFallbackAccessCheck | None = None,
+    fallback_budget_check: _DenyFallbackBudgetCheck | None = None,
+) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/primary",
+                    "api_key": "k",
+                    "mock_response": Exception("primary is down"),
+                },
+            },
+            *(
+                {
+                    "model_name": target,
+                    "litellm_params": {
+                        "model": f"openai/{target}",
+                        "api_key": "k",
+                        "mock_response": Exception(f"{target} is down"),
+                    },
+                }
+                for target in fallback_targets
+            ),
+        ],
+        fallbacks=[{"primary": list(fallback_targets)}],
+        num_retries=0,
+        fallback_access_check=fallback_access_check,
+        fallback_budget_check=fallback_budget_check,
+    )
+
+
 @pytest.mark.asyncio
 async def test_fallback_access_check_blocks_config_fallback_the_caller_cannot_use():
     access_check = _AllowlistFallbackAccessCheck(allowed_models=frozenset())
@@ -17784,6 +19640,59 @@ async def test_fallback_access_check_blocks_config_fallback_the_caller_cannot_us
         await router.acompletion(model="primary", messages=[{"role": "user", "content": "hi"}])
 
     assert access_check.checked_models == ["secret-fallback"]
+
+
+@pytest.mark.asyncio
+async def test_fallback_access_check_reports_denied_fallback_as_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "expose_router_debug_in_errors", True)
+    access_check: Final = _AllowlistFallbackAccessCheck(allowed_models=frozenset())
+    router: Final = _router_with_failing_primary(access_check)
+    primary_only_router: Final = Router(model_list=router.model_list, fallbacks=[], num_retries=0)
+
+    with pytest.raises(litellm.InternalServerError) as primary_exception:
+        await primary_only_router.acompletion(model="primary", messages=[{"role": "user", "content": "hi"}])
+    with pytest.raises(litellm.InternalServerError) as fallback_exception:
+        await router.acompletion(model="primary", messages=[{"role": "user", "content": "hi"}])
+
+    message: Final = str(fallback_exception.value)
+    assert type(fallback_exception.value) is type(primary_exception.value)
+    assert fallback_exception.value.status_code == primary_exception.value.status_code
+    assert message.count("primary is down") == 1
+    assert "Fallback to secret-fallback was skipped because the caller is not authorized to call it." in message
+    assert "also failed" not in message
+
+
+@pytest.mark.asyncio
+async def test_fallback_access_check_separates_denied_and_failed_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "expose_router_debug_in_errors", True)
+    access_check: Final = _AllowlistFallbackAccessCheck(allowed_models=frozenset({"allowed-fallback"}))
+    router: Final = _router_with_failing_fallback_chain(
+        ("secret-fallback", "allowed-fallback"),
+        fallback_access_check=access_check,
+    )
+
+    with pytest.raises(litellm.InternalServerError) as exception:
+        await router.acompletion(model="primary", messages=[{"role": "user", "content": "hi"}])
+
+    message: Final = str(exception.value)
+    assert "Fallback to allowed-fallback also failed:" in message
+    assert "Fallback to secret-fallback was skipped because the caller is not authorized" in message
+
+
+@pytest.mark.asyncio
+async def test_fallback_budget_check_reports_skipped_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "expose_router_debug_in_errors", True)
+    router: Final = _router_with_failing_fallback_chain(
+        ("paid-fallback",),
+        fallback_budget_check=_DenyFallbackBudgetCheck(),
+    )
+
+    with pytest.raises(litellm.InternalServerError) as exception:
+        await router.acompletion(model="primary", messages=[{"role": "user", "content": "hi"}])
+
+    message: Final = str(exception.value)
+    assert "Fallback to paid-fallback was skipped because the caller is over budget for it." in message
+    assert "also failed" not in message
 
 
 @pytest.mark.asyncio
@@ -17942,14 +19851,23 @@ class TestTierParamsTheTargetAccepts:
 
         assert accepted == {"allowed_openai_params": ["seed"]}
 
-    def test_declared_param_allowlist_ignores_malformed_declarations(self):
-        """A str is iterable, so without the type guard a YAML scalar mistake like
-        allowed_openai_params: reasoning_effort would allowlist single characters."""
-        assert litellm.Router._declared_param_allowlist({"allowed_openai_params": ["reasoning_effort", 3]}) == frozenset(
-            {"reasoning_effort"}
-        )
-        assert litellm.Router._declared_param_allowlist({"allowed_openai_params": "reasoning_effort"}) == frozenset()
-        assert litellm.Router._declared_param_allowlist({}) == frozenset()
+    @pytest.mark.parametrize(
+        "allowlist, expected",
+        [
+            (["reasoning_effort", 3], {"reasoning_effort"}),
+            ("reasoning_effort", {"reasoning_effort"}),
+            ("seed, reasoning_effort", {"seed", "reasoning_effort"}),
+            ("seed reasoning_effort", {"seed", "reasoning_effort"}),
+            ('["reasoning_effort"]', {"reasoning_effort"}),
+            ({"reasoning_effort": True}, {"reasoning_effort"}),
+            (None, set()),
+        ],
+        ids=["list", "bare-string", "comma-separated", "space-separated", "json-list-string", "dict", "unset"],
+    )
+    def test_declared_param_allowlist_reads_names_from_any_allowlist_shape(
+        self, allowlist: object, expected: set[str]
+    ) -> None:
+        assert litellm.Router._declared_param_allowlist({"allowed_openai_params": allowlist}) == frozenset(expected)
 
     def test_deployment_accepts_param_honors_deployment_allowlist(self):
         deployment = {
@@ -17957,7 +19875,7 @@ class TestTierParamsTheTargetAccepts:
             "litellm_params": {"model": "novita/moonshotai/kimi-k3", "allowed_openai_params": ["reasoning_effort"]},
         }
 
-        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort") is True
+        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort", "medium") is True
 
     def test_keeps_a_token_ceiling_the_provider_spells_differently(self):
         """petals lists max_tokens but not max_completion_tokens. A tier ceiling in the unsupported
@@ -18011,19 +19929,19 @@ class TestTierParamsTheTargetAccepts:
         }
         without_hint = {"model_name": "x", "litellm_params": {"model": "azure/my-gpt5-deploy"}}
 
-        assert litellm.Router._deployment_accepts_param(by_model_info, "x", "reasoning_effort") is True
-        assert litellm.Router._deployment_accepts_param(by_litellm_params, "x", "reasoning_effort") is True
-        assert litellm.Router._deployment_accepts_param(without_hint, "x", "reasoning_effort") is False
+        assert litellm.Router._deployment_accepts_param(by_model_info, "x", "reasoning_effort", "medium") is True
+        assert litellm.Router._deployment_accepts_param(by_litellm_params, "x", "reasoning_effort", "medium") is True
+        assert litellm.Router._deployment_accepts_param(without_hint, "x", "reasoning_effort", "medium") is False
 
     def test_deployment_accepts_param_reads_the_provider(self):
         deployment = {"model_name": "x", "litellm_params": {"model": "fireworks_ai/kimi-k3"}}
 
-        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort") is True
+        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort", "medium") is True
 
     def test_deployment_accepts_param_is_false_when_the_provider_omits_it(self):
         deployment = {"model_name": "x", "litellm_params": {"model": "novita/moonshotai/kimi-k3"}}
 
-        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort") is False
+        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort", "medium") is False
 
     @pytest.mark.parametrize(
         "deployment",
@@ -18031,7 +19949,7 @@ class TestTierParamsTheTargetAccepts:
     )
     def test_deployment_accepts_param_fails_open(self, deployment):
         """An unresolvable deployment must not be the reason a param is dropped."""
-        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort") is True
+        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort", "medium") is True
 
     @pytest.mark.parametrize(
         "litellm_params",
@@ -18058,7 +19976,7 @@ class TestTierParamsTheTargetAccepts:
         monkeypatch.setattr(litellm, "get_llm_provider", _record)
         deployment = {"model_name": "x", "litellm_params": litellm_params}
 
-        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort") is True
+        assert litellm.Router._deployment_accepts_param(deployment, "x", "reasoning_effort", "medium") is True
         assert lookups == []
 
     def test_keeps_everything_for_an_unknown_group(self):
@@ -18144,6 +20062,19 @@ async def test_router_aspeech_request_voice_overrides_deployment_default(respx_m
 
     request_body = json.loads(respx_mock.calls.last.request.content)
     assert request_body["voice_id"] == "gb_oliver_neutral"
+
+
+_CLASSIFIER_METADATA: Final[Mapping[str, str]] = {"internal_call_origin": "autorouter_classifier"}
+_CHAT_LATEST_DEPLOYMENTS: Final = (
+    ("openai/chat-latest", "chat-latest", {}),
+    ("azure_ai/gpt-chat-latest", "azure_ai/gpt-chat-latest", {"api_base": "https://qa.services.ai.azure.com"}),
+    (
+        "azure_ai/qa-prod-chat",
+        "azure_ai/gpt-chat-latest",
+        {"api_base": "https://qa.services.ai.azure.com", "base_model": "azure_ai/gpt-chat-latest"},
+    ),
+    ("azure/gpt-chat-latest", "azure/gpt-chat-latest", {"api_base": "https://qa.openai.azure.com"}),
+)
 
 
 class TestRequestReasoningEffortOverride:
@@ -18258,6 +20189,42 @@ class TestRequestReasoningEffortOverride:
 
         assert ("reasoning_effort" not in kwargs) is should_drop
         assert ("reasoning_effort" not in body) is should_drop
+
+    @pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
+    @pytest.mark.parametrize(
+        ("model", "row", "params"), _CHAT_LATEST_DEPLOYMENTS, ids=[d[0] for d in _CHAT_LATEST_DEPLOYMENTS]
+    )
+    def test_classifier_call_keeps_only_the_efforts_the_chat_latest_row_lists(
+        self, local_model_cost_map: None, model: str, row: str, params: Mapping[str, str], level: str
+    ):
+        declared: Final = declared_reasoning_efforts_for_map_key(row)
+        assert declared
+        kwargs: Final[dict[str, object]] = {"reasoning_effort": level, "metadata": dict(_CLASSIFIER_METADATA)}
+        deployment: Final[DeploymentTypedDict] = {"model_name": "g", "litellm_params": {"model": model, **params}}
+
+        litellm.Router(model_list=[])._drop_unsupported_classifier_reasoning_effort(deployment, "g", kwargs)
+
+        assert kwargs.get("reasoning_effort") == (level if level in declared else None)
+
+    @pytest.mark.parametrize("level", REASONING_EFFORT_ADVERTISEMENT_ORDER)
+    def test_classifier_call_keeps_only_what_the_chat_gate_accepts_when_the_deployment_lists_every_level(
+        self, local_model_cost_map: None, level: str
+    ):
+        kwargs: Final[dict[str, object]] = {"reasoning_effort": level, "metadata": dict(_CLASSIFIER_METADATA)}
+        deployment: Final[DeploymentTypedDict] = {
+            "model_name": "g",
+            "litellm_params": {"model": "openai/chat-latest"},
+            "model_info": {"reasoning_effort_levels": list(REASONING_EFFORT_ADVERTISEMENT_ORDER)},
+        }
+
+        litellm.Router(model_list=[])._drop_unsupported_classifier_reasoning_effort(deployment, "g", kwargs)
+
+        try:
+            litellm.get_optional_params(model="chat-latest", custom_llm_provider="openai", reasoning_effort=level)
+        except litellm.UnsupportedParamsError:
+            assert "reasoning_effort" not in kwargs
+        else:
+            assert kwargs["reasoning_effort"] == level
 
 
 class TestPreRoutingTierDrivesFallbacks:
@@ -20371,6 +22338,27 @@ async def test_prioritized_request_leaves_queue_when_it_stops_waiting(stop_waiti
 
 
 @pytest.mark.asyncio
+async def test_a_ptu_share_holders_prioritized_request_is_admitted_while_its_shared_deployment_is_healthy(monkeypatch):
+    """The scheduler has to look the group's health up as the calling team; looked up with no team a
+    shared PTU deployment looks unhealthy, so the share holder waits behind the queue until it times out."""
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "true")
+    router: Final = Router(
+        model_list=[_shared_ptu_deployment("sched-ptu", "shared-ptu", mock_response="hi")],
+        timeout=0.5,
+    )
+    await router.scheduler.add_request(FlowItem(priority=0, request_id="head-of-queue", model_name="sched-ptu"))
+
+    response: Final = await router.acompletion(
+        model="sched-ptu",
+        messages=[{"role": "user", "content": "hi"}],
+        priority=5,
+        metadata={"user_api_key_team_id": "team-a"},
+    )
+
+    assert response.choices[0].message.content == "hi"
+
+
+@pytest.mark.asyncio
 async def test_bare_model_group_served_by_wildcard_deployment_uses_provider_prefixed_fallback_key() -> None:
     """Claude Code sends the bare "claude-sonnet-4-6" to /v1/messages; routing serves it through the
     "anthropic/*" wildcard, so a fallback keyed the way that wildcard is written ("anthropic/claude-sonnet-4-6",
@@ -20460,6 +22448,128 @@ def test_bare_model_group_served_by_wildcard_deployment_has_provider_prefixed_co
 
     assert router._has_content_policy_fallback("claude-sonnet-4-6", {}) is True
     assert router._has_content_policy_fallback("claude-haiku-4-5", {}) is False
+
+
+def _shared_ptu_model_list() -> list:
+    return [
+        {
+            "model_name": "gpt-4.1-ptu",
+            "litellm_params": {"model": "gpt-4.1", "mock_response": "shared"},
+            "model_info": {
+                "id": "shared-deployment",
+                "base_model": "azure/gpt-4.1",
+                "ptu_count": 50,
+                "cost_per_ptu_per_hour": 1.0,
+                "ptu_effective_from": "2026-01-01T00:00:00Z",
+                "ptu_shares": {"team-a": 30, "team-b": 20},
+            },
+        },
+        {
+            "model_name": "gpt-4.1-ptu",
+            "litellm_params": {"model": "gpt-4.1", "mock_response": "open"},
+            "model_info": {"id": "open-deployment"},
+        },
+    ]
+
+
+def test_ptu_shares_hide_the_shared_deployment_from_teams_holding_no_share(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    router = Router(model_list=_shared_ptu_model_list())
+    for request_kwargs in ({"metadata": {"user_api_key_team_id": "team-c"}}, {"metadata": {}}, {}):
+        _, deployments = router._common_checks_available_deployment(model="gpt-4.1-ptu", request_kwargs=request_kwargs)
+        assert [d["model_info"]["id"] for d in deployments] == ["open-deployment"]
+    for team_id in ("team-a", "team-b"):
+        _, deployments = router._common_checks_available_deployment(
+            model="gpt-4.1-ptu",
+            request_kwargs={"metadata": {"user_api_key_team_id": team_id}},
+        )
+        assert [d["model_info"]["id"] for d in deployments] == ["shared-deployment"]
+
+
+def test_ptu_shares_raise_when_only_shared_deployments_remain(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    router = Router(model_list=_shared_ptu_model_list()[:1])
+    with pytest.raises(litellm.BadRequestError, match="reserved for the teams holding a PTU share"):
+        router._common_checks_available_deployment(
+            model="gpt-4.1-ptu",
+            request_kwargs={"metadata": {"user_api_key_team_id": "team-c"}},
+        )
+    _, deployments = router._common_checks_available_deployment(
+        model="gpt-4.1-ptu",
+        request_kwargs={"metadata": {"user_api_key_team_id": "team-b"}},
+    )
+    assert [d["model_info"]["id"] for d in deployments] == ["shared-deployment"]
+
+
+def test_team_ptu_ceiling_follows_shares_moved_on_the_live_model_list():
+    router: Final = Router(model_list=_shared_ptu_model_list()[:1])
+    team_a_before: Final = router.team_ptu_ceiling("team-a", "gpt-4.1-ptu")
+    assert router.team_ptu_ceiling("team-c", "gpt-4.1-ptu") is None
+
+    moved: Final = _shared_ptu_model_list()[0]
+    moved["model_info"]["ptu_shares"] = {"team-a": 10, "team-c": 40}
+    router.upsert_deployment(Deployment(**moved))
+
+    team_a_after: Final = router.team_ptu_ceiling("team-a", "gpt-4.1-ptu")
+    team_c_after: Final = router.team_ptu_ceiling("team-c", "gpt-4.1-ptu")
+    assert team_a_before is not None and team_a_after is not None and team_c_after is not None
+    assert team_a_before.tpm_limit == 3 * team_a_after.tpm_limit
+    assert team_c_after.tpm_limit == 4 * team_a_after.tpm_limit
+
+    router.delete_deployment(id="shared-deployment")
+    assert router.team_ptu_ceiling("team-a", "gpt-4.1-ptu") is None
+
+
+def test_ptu_shares_hide_the_shared_deployment_even_while_the_feature_is_off(monkeypatch):
+    """The flag switches cost attribution on; a declared split is an access rule and holds
+    without it, so a team never reaches a deployment reserved for others while the flag is
+    off."""
+    monkeypatch.delenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", raising=False)
+    router = Router(model_list=_shared_ptu_model_list())
+    _, deployments = router._common_checks_available_deployment(
+        model="gpt-4.1-ptu",
+        request_kwargs={"metadata": {"user_api_key_team_id": "team-c"}},
+    )
+    assert [d["model_info"]["id"] for d in deployments] == ["open-deployment"]
+
+
+def test_a_shared_ptu_deployment_whose_shares_do_not_add_up_is_refused_at_registration(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    model_list = _shared_ptu_model_list()[:1]
+    model_list[0]["model_info"]["ptu_shares"] = {"team-a": 30}
+    with pytest.raises(ValueError, match=r"gpt-4\.1-ptu.*30 of 50 allocated"):
+        Router(model_list=model_list)
+
+
+def test_a_shared_ptu_deployment_with_a_fractional_count_is_refused_at_registration(monkeypatch):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", "True")
+    model_list = _shared_ptu_model_list()[:1]
+    model_list[0]["model_info"]["ptu_count"] = 50.5
+    with pytest.raises(ValueError, match="ptu_count"):
+        Router(model_list=model_list)
+
+
+@pytest.mark.parametrize(("flag", "warned"), [("True", True), ("", False)])
+def test_an_unsized_shared_ptu_deployment_is_warned_about_at_registration_only_with_the_feature_on(
+    monkeypatch, caplog, flag, warned
+):
+    monkeypatch.setenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", flag)
+    model_list = _shared_ptu_model_list()[:1]
+    model_list[0]["litellm_params"]["model"] = "azure/my-ptu-deployment"
+    del model_list[0]["model_info"]["base_model"]
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Router"):
+        Router(model_list=model_list)
+    assert ("'gpt-4.1-ptu'" in caplog.text and "base_model" in caplog.text) is warned
+
+
+def test_a_config_entry_declaring_shares_without_terms_is_refused_even_while_the_feature_is_off(monkeypatch):
+    """The split is enforced with the flag off, so its shape is checked with the flag off too: a
+    malformed one is refused at boot instead of being honoured or ignored without a word."""
+    monkeypatch.delenv("LITELLM_ENABLE_PTU_COST_ATTRIBUTION", raising=False)
+    model_list = _shared_ptu_model_list()[:1]
+    model_list[0]["model_info"] = {"id": "shared-deployment", "ptu_shares": {"team-a": 30, "team-b": 20}}
+    with pytest.raises(ValueError, match=r"ptu_count and cost_per_ptu_per_hour are required when ptu_shares is set"):
+        Router(model_list=model_list)
 
 
 @pytest.mark.asyncio
@@ -25042,6 +27152,1807 @@ async def test_acompletion_keeps_include_fallback_errors_off_the_wire_and_return
     _assert_fallback_errors_reached_the_caller_and_not_the_wire(response, primary, backup)
 
 
+def _create_custom_routing_router():
+    return Router(
+        model_list=[
+            {
+                "model_name": "azure-model",
+                "litellm_params": {
+                    "model": "openai/very-special-endpoint",
+                    "api_base": FAKE_OPENAI_API_BASE,
+                    "api_key": "fake-key",
+                },
+                "model_info": {"id": "very-special-endpoint"},
+            },
+            {
+                "model_name": "azure-model",
+                "litellm_params": {
+                    "model": "openai/fast-endpoint",
+                    "api_base": FAKE_OPENAI_API_BASE,
+                    "api_key": "fake-key",
+                },
+                "model_info": {"id": "fast-endpoint"},
+            },
+        ],
+        set_verbose=True,
+        debug_level="DEBUG",
+    )
+
+
+class SpecialEndpointRoutingStrategy(CustomRoutingStrategyBase):
+    def __init__(self, router_instance: Router):
+        self._router = router_instance
+
+    async def async_get_available_deployment(
+        self,
+        model: str,
+        messages: list[dict[str, str]] | None = None,
+        input: str | list | None = None,
+        specific_deployment: bool | None = False,
+        request_kwargs: dict | None = None,
+    ):
+        print("In CUSTOM async get available deployment")
+        model_list = self._router.model_list
+        print("router model list=", model_list)
+        for model in model_list:
+            if isinstance(model, dict):
+                if model["litellm_params"]["model"] == "openai/very-special-endpoint":
+                    return model
+        pass
+
+    def get_available_deployment(
+        self,
+        model: str,
+        messages: list[dict[str, str]] | None = None,
+        input: str | list | None = None,
+        specific_deployment: bool | None = False,
+        request_kwargs: dict | None = None,
+    ):
+        pass
+
+
+def test_reset_custom_routing_strategy():
+    """
+    Setting a custom routing strategy installs instance-level overrides for
+    get_available_deployment / async_get_available_deployment. Re-initializing the
+    routing strategy must clear them so the class implementations are used again.
+    """
+    router = _create_custom_routing_router()
+    router.set_custom_routing_strategy(SpecialEndpointRoutingStrategy(router))
+
+    assert "get_available_deployment" in router.__dict__
+    assert "async_get_available_deployment" in router.__dict__
+
+    router._reset_custom_routing_strategy()
+
+    assert "get_available_deployment" not in router.__dict__
+    assert "async_get_available_deployment" not in router.__dict__
+    assert router.async_get_available_deployment.__func__ is Router.async_get_available_deployment
+
+    router._reset_custom_routing_strategy()
+
+
+@pytest.mark.asyncio
+async def test_azure_router_acompletion_passes_deployment_credentials_for_plain_and_stream(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.delenv("AZURE_API_KEY", raising=False)
+    monkeypatch.delenv("AZURE_OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("AZURE_AI_API_KEY", raising=False)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    api_key: Final = "deployment-api-key"
+    api_base: Final = "https://router-azure.example.com"
+    api_version: Final = "2025-04-01-preview"
+    messages: Final = [{"role": "user", "content": "hello this request will pass"}]
+    stream_chunk: Final = {
+        "id": "chatcmpl-router-test",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "gpt-4.1-mini",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+    }
+    route: Final = respx_mock.post(url__regex=r"https://router-azure\.example\.com/.*").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-router-test",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "gpt-4.1-mini",
+                    "choices": [
+                        {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 6, "completion_tokens": 1, "total_tokens": 7},
+                },
+            ),
+            httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"data: {json.dumps(stream_chunk)}\n\ndata: [DONE]\n\n",
+            ),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "azure-routed",
+                "litellm_params": {
+                    "model": "azure/gpt-4.1-mini",
+                    "api_key": api_key,
+                    "api_base": api_base,
+                    "api_version": api_version,
+                },
+            }
+        ]
+    )
+
+    response: Final = await router.acompletion(model="azure-routed", messages=messages)
+    stream: Final = await router.acompletion(model="azure-routed", messages=messages, stream=True)
+    streamed_text: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in stream])
+
+    assert response.choices[0].message.content == "ok"
+    assert streamed_text == "ok"
+    assert [str(call.request.url) for call in route.calls] == [
+        f"{api_base}/openai/deployments/gpt-4.1-mini/chat/completions?api-version={api_version}"
+    ] * 2
+    assert [call.request.headers["api-key"] for call in route.calls] == [api_key, api_key]
+    assert [json.loads(call.request.content) for call in route.calls] == [
+        {"model": "gpt-4.1-mini", "messages": messages, "stream": False},
+        {"model": "gpt-4.1-mini", "messages": messages, "stream": True},
+    ]
+
+
+def test_multiple_deployments_route_to_a_configured_model(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+
+    def _deployment_response(request: httpx.Request) -> httpx.Response:
+        request_body: Final = json.loads(request.content)
+        requested_model: Final = str(request_body["model"])
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-deployment",
+                "object": "chat.completion",
+                "created": 1,
+                "model": requested_model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": f"deployment response for {requested_model}"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+
+    route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=_deployment_response
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "test-group",
+                "litellm_params": {"model": "openai/first", "api_key": "test-key"},
+                "model_info": {"id": "first"},
+            },
+            {
+                "model_name": "test-group",
+                "litellm_params": {"model": "openai/second", "api_key": "test-key"},
+                "model_info": {"id": "second"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="test-group",
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    model_id: Final = str(response._hidden_params["model_id"])
+    assert model_id in ("first", "second")
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content)["model"] == model_id
+    assert response.choices[0].message.content == f"deployment response for {model_id}"
+
+
+@pytest.mark.asyncio
+async def test_custom_routing_uses_the_strategy_selected_deployment(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(f"{FAKE_OPENAI_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-custom-routing",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "very-special-endpoint",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "custom deployment response"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    router: Final = _create_custom_routing_router()
+    router.set_custom_routing_strategy(SpecialEndpointRoutingStrategy(router))
+
+    response: Final = await router.acompletion(
+        model="azure-model",
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    assert response.choices[0].message.content == "custom deployment response"
+    assert response._hidden_params["model_id"] == "very-special-endpoint"
+    assert route.call_count == 1
+    assert json.loads(route.calls[0].request.content)["model"] == "very-special-endpoint"
+
+
+def _openai_chat_response(content: str = "scripted reply") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-router",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "gpt-4o-mini",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+        },
+    )
+
+
+def _openai_chat_stream_response(content: str = "streamed reply") -> httpx.Response:
+    return httpx.Response(
+        200,
+        text=(
+            "data: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-router-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {"role": "assistant", "content": content},
+                            "finish_reason": None,
+                        }
+                    ],
+                }
+            )
+            + "\n\ndata: "
+            + json.dumps(
+                {
+                    "id": "chatcmpl-router-stream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gpt-4o-mini",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+            )
+            + "\n\ndata: [DONE]\n\n"
+        ),
+        headers={"content-type": "text/event-stream"},
+    )
+
+
+def test_router_deployment_typing_routes_typed_deployment() -> None:
+    deployment: Final = DeploymentTypedDict(
+        model_name="typed-model",
+        litellm_params={
+            "model": "openai/gpt-4o-mini",
+            "mock_response": "typed deployment response",
+        },
+        model_info={"id": "typed-id"},
+    )
+    router: Final = Router(model_list=[deployment], num_retries=0)
+
+    response: Final = router.completion(
+        model="typed-model",
+        messages=[{"role": "user", "content": "typed deployment"}],
+    )
+
+    assert response.choices[0].message.content == "typed deployment response"
+    assert response._hidden_params["model_id"] == "typed-id"
+
+
+def test_router_retries_transient_server_error(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(
+        side_effect=[
+            httpx.Response(500, json={"error": {"message": "temporary failure"}}),
+            _openai_chat_response("recovered"),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "retry-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=1,
+    )
+
+    response: Final = router.completion(
+        model="retry-model",
+        messages=[{"role": "user", "content": "retry once"}],
+    )
+
+    assert response.choices[0].message.content == "recovered"
+    assert route.call_count == 2
+
+
+def test_router_authentication_error_is_not_swallowed(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(
+        side_effect=[
+            httpx.Response(
+                401,
+                json={
+                    "error": {
+                        "message": "first invalid key",
+                        "type": "authentication_error",
+                    }
+                },
+            ),
+            httpx.Response(
+                401,
+                json={
+                    "error": {
+                        "message": "last invalid key",
+                        "type": "authentication_error",
+                    }
+                },
+            ),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "auth-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "first-test-key",
+                },
+            },
+            {
+                "model_name": "auth-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "second-test-key",
+                },
+            },
+        ],
+        num_retries=1,
+    )
+
+    with pytest.raises(openai.AuthenticationError, match="last invalid key"):
+        router.completion(
+            model="auth-model",
+            messages=[{"role": "user", "content": "auth failure"}],
+        )
+
+    assert route.call_count == 2
+    assert frozenset(call.request.headers["authorization"] for call in route.calls) == (
+        frozenset({"Bearer first-test-key", "Bearer second-test-key"})
+    )
+
+
+def test_router_does_not_log_model_list_api_key_after_auth_failure(
+    respx_mock: respx.MockRouter,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    for logger in (verbose_logger, verbose_router_logger):
+        caplog.set_level("DEBUG", logger=logger.name)
+        logger.addHandler(caplog.handler)
+    api_key: Final = "sensitive-router-test-key"
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            401,
+            json={"error": {"message": "invalid api key", "type": "authentication_error"}},
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "auth-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": api_key,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(openai.AuthenticationError):
+        router.completion(
+            model="auth-model",
+            messages=[{"role": "user", "content": "auth failure"}],
+        )
+
+    assert "invalid api key" in caplog.text
+    assert api_key not in caplog.text
+
+
+def test_router_reads_api_key_from_model_list(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(side_effect=[_openai_chat_response(), _openai_chat_stream_response()])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "keyed-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "model-list-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="keyed-model",
+        messages=[{"role": "user", "content": "key from model list"}],
+    )
+    stream: Final = router.completion(
+        model="keyed-model",
+        messages=[{"role": "user", "content": "stream key from model list"}],
+        stream=True,
+    )
+    streamed_content: Final = "".join(
+        chunk.choices[0].delta.content or "" for chunk in stream
+    )
+
+    assert response.choices[0].message.content == "scripted reply"
+    assert streamed_content == "streamed reply"
+    assert route.call_count == 2
+    assert tuple(call.request.headers["authorization"] for call in route.calls) == (
+        "Bearer model-list-key",
+        "Bearer model-list-key",
+    )
+
+
+def test_router_calls_requested_specific_deployment(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(return_value=_openai_chat_response())
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai/gpt-4o-mini",
+                "litellm_params": {
+                    "model": "openai/gpt-4.1-mini",
+                    "api_key": "group-key",
+                },
+                "model_info": {"id": "group-id"},
+            },
+            {
+                "model_name": "specific-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "specific-key",
+                },
+                "model_info": {"id": "specific-id"},
+            },
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="openai/gpt-4o-mini",
+        messages=[{"role": "user", "content": "specific deployment"}],
+        specific_deployment=True,
+    )
+
+    assert response.choices[0].message.content == "scripted reply"
+    assert response._hidden_params["model_id"] == "specific-id"
+    assert route.call_count == 1
+    assert route.calls[0].request.headers["authorization"] == "Bearer specific-key"
+    assert json.loads(route.calls[0].request.content)["model"] == "gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_router_context_window_error_uses_configured_fallback(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(
+        side_effect=[
+            httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "message": "This model's maximum context length is 16385 tokens",
+                        "type": "invalid_request_error",
+                        "code": "context_length_exceeded",
+                    }
+                },
+            ),
+            _openai_chat_response("fallback response"),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                },
+            },
+            {
+                "model_name": "fallback",
+                "litellm_params": {
+                    "model": "openai/gpt-4.1-mini",
+                    "api_key": "test-key",
+                },
+            },
+        ],
+        context_window_fallbacks=[{"primary": ["fallback"]}],
+        num_retries=0,
+    )
+
+    response: Final = await router.acompletion(
+        model="primary",
+        messages=[{"role": "user", "content": "context fallback"}],
+    )
+
+    assert response.choices[0].message.content == "fallback response"
+    assert route.call_count == 2
+    assert tuple(
+        json.loads(call.request.content)["model"] for call in route.calls
+    ) == ("gpt-4o-mini", "gpt-4.1-mini")
+
+
+def test_router_function_calling_sends_tools_and_returns_tool_call(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-tools",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call-weather",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": '{"city":"Boston"}',
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 3,
+                    "total_tokens": 8,
+                },
+            },
+        )
+    )
+    tools: Final = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"],
+                },
+            },
+        }
+    ]
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "tools-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="tools-model",
+        messages=[{"role": "user", "content": "weather in Boston"}],
+        tools=tools,
+    )
+
+    assert response.choices[0].message.tool_calls[0].function.name == "get_weather"
+    assert json.loads(route.calls[0].request.content)["tools"] == tools
+
+
+@pytest.mark.asyncio
+async def test_router_openai_completion_supports_sync_async_and_streaming(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post(
+        "https://api.openai.com/v1/chat/completions"
+    ).mock(
+        side_effect=[
+            _openai_chat_response("async reply"),
+            _openai_chat_response("sync reply"),
+            _openai_chat_stream_response("async stream"),
+            _openai_chat_stream_response("sync stream"),
+        ]
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "openai-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    async_response: Final = await router.acompletion(
+        model="openai-model",
+        messages=[{"role": "user", "content": "async"}],
+    )
+    sync_response: Final = router.completion(
+        model="openai-model",
+        messages=[{"role": "user", "content": "sync"}],
+    )
+    async_stream: Final = await router.acompletion(
+        model="openai-model",
+        messages=[{"role": "user", "content": "async stream"}],
+        stream=True,
+    )
+    async_stream_chunks: Final = tuple([chunk async for chunk in async_stream])
+    async_stream_content: Final = "".join(
+        chunk.choices[0].delta.content or "" for chunk in async_stream_chunks
+    )
+    sync_stream: Final = router.completion(
+        model="openai-model",
+        messages=[{"role": "user", "content": "sync stream"}],
+        stream=True,
+    )
+    sync_stream_content: Final = "".join(
+        chunk.choices[0].delta.content or "" for chunk in sync_stream
+    )
+
+    assert async_response.choices[0].message.content == "async reply"
+    assert sync_response.choices[0].message.content == "sync reply"
+    assert async_stream_content == "async stream"
+    assert sync_stream_content == "sync stream"
+    assert route.call_count == 4
+
+
+@pytest.mark.asyncio
+async def test_router_moderation_returns_provider_result(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.openai.com/v1/moderations").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "modr-router",
+                "model": "omni-moderation-latest",
+                "results": [
+                    {
+                        "flagged": False,
+                        "categories": {"sexual": False, "violence": False},
+                        "category_scores": {"sexual": 0.0, "violence": 0.0},
+                    }
+                ],
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "moderation-model",
+                "litellm_params": {
+                    "model": "omni-moderation-latest",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = await router.amoderation(
+        model="moderation-model", input="safe scripted text"
+    )
+
+    assert response.results[0].flagged is False
+    assert json.loads(route.calls[0].request.content)["input"] == "safe scripted text"
+
+
+def test_router_anthropic_key_comes_from_model_list(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://api.anthropic.com/v1/messages").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "msg-router",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "content": [{"type": "text", "text": "anthropic reply"}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {"input_tokens": 2, "output_tokens": 2},
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "anthropic-model",
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5-20251001",
+                    "api_key": "model-list-anthropic-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="anthropic-model",
+        messages=[{"role": "user", "content": "key check"}],
+    )
+
+    assert response.choices[0].message.content == "anthropic reply"
+    assert route.calls[0].request.headers["x-api-key"] == "model-list-anthropic-key"
+
+
+def test_router_does_not_cool_down_api_connection_errors() -> None:
+    router: Final = Router()
+
+    assert (
+        _is_cooldown_required(
+            litellm_router_instance=router,
+            model_id="connection-deployment",
+            exception_status=500,
+            exception_str="litellm.APIConnectionError: connection refused",
+        )
+        is False
+    )
+
+
+def test_router_preserves_provider_rate_limit_error(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "scripted rate limit",
+                    "type": "rate_limit_error",
+                    "code": "rate_limit_exceeded",
+                }
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "rate-limit-model",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": "test-key",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+
+    with pytest.raises(litellm.RateLimitError) as raised:
+        router.completion(
+            model="rate-limit-model",
+            messages=[{"role": "user", "content": "preserve provider error"}],
+        )
+
+    assert raised.value.status_code == 429
+
+
+def test_router_completion_with_model_id_routes_to_deployment() -> None:
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o-mini",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "mock_response": "deployment response",
+                },
+                "model_info": {"id": "deployment-123"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="deployment-123",
+        messages=[{"role": "user", "content": "route by deployment id"}],
+    )
+
+    assert response.choices[0].message.content == "deployment response"
+    assert response._hidden_params["model_id"] == "deployment-123"
+
+
+def _batch_router() -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_key": "test-key",
+                    "api_base": "https://batch-router.test/v1",
+                },
+            }
+            for name in ("first", "second")
+        ],
+        num_retries=0,
+    )
+
+
+def _batch_response(request: httpx.Request) -> httpx.Response:
+    request_body: Final = json.loads(request.content)
+    model: Final = request_body["model"]
+    prompt: Final = request_body["messages"][0]["content"]
+    return httpx.Response(
+        200,
+        json={
+            "id": "chatcmpl-batch-router",
+            "object": "chat.completion",
+            "created": 1,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": f"{model}:{prompt}"},
+                    "finish_reason": "stop",
+                }
+            ],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_batch_completion_multiple_models_returns_each_model_response(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://batch-router.test/v1/chat/completions").mock(
+        side_effect=_batch_response
+    )
+    router: Final = _batch_router()
+
+    responses: Final = cast(
+        list[litellm.ModelResponse],
+        await router.abatch_completion(
+            models=["first", "second"],
+            messages=[{"role": "user", "content": "same prompt"}],
+        ),
+    )
+
+    assert route.call_count == 2
+    assert frozenset(response.choices[0].message.content for response in responses) == {
+        "first:same prompt",
+        "second:same prompt",
+    }
+
+
+@pytest.mark.asyncio
+async def test_batch_completion_multiple_models_and_messages_preserves_each_pair(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    route: Final = respx_mock.post("https://batch-router.test/v1/chat/completions").mock(
+        side_effect=_batch_response
+    )
+    router: Final = _batch_router()
+
+    responses: Final = cast(
+        list[list[litellm.ModelResponse]],
+        await router.abatch_completion(
+            models=["first", "second"],
+            messages=[
+                [{"role": "user", "content": "first prompt"}],
+                [{"role": "user", "content": "second prompt"}],
+            ],
+        ),
+    )
+
+    assert route.call_count == 4
+    assert [frozenset(response.choices[0].message.content for response in group) for group in responses] == [
+        {"first:first prompt", "second:first prompt"},
+        {"first:second prompt", "second:second prompt"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_batch_completion_fastest_response_prefers_the_mocked_deployment(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    release_provider: Final = asyncio.Event()
+
+    async def response(request: httpx.Request) -> httpx.Response:
+        await release_provider.wait()
+        return _batch_response(request)
+
+    respx_mock.post("https://batch-router.test/v1/chat/completions").mock(side_effect=response)
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "first",
+                "litellm_params": {
+                    "model": "openai/first",
+                    "api_key": "test-key",
+                    "api_base": "https://batch-router.test/v1",
+                },
+                "model_info": {"id": "first-deployment"},
+            },
+            {
+                "model_name": "second",
+                "litellm_params": {
+                    "model": "openai/second",
+                    "api_key": "test-key",
+                    "api_base": "https://batch-router.test/v1",
+                    "mock_response": "mocked deployment response",
+                },
+                "model_info": {"id": "second-deployment"},
+            },
+        ],
+        num_retries=0,
+    )
+    try:
+        result: Final = await router.abatch_completion_fastest_response(
+            model="first,second",
+            messages=[{"role": "user", "content": "fastest prompt"}],
+        )
+    finally:
+        release_provider.set()
+
+    assert result._hidden_params["model_id"] == "second-deployment"
+    assert result.choices[0].message.content == "mocked deployment response"
+
+
+@pytest.mark.asyncio
+async def test_batch_completion_fastest_response_streams_mocked_chunks() -> None:
+    router: Final = _batch_router()
+
+    response: Final = await router.abatch_completion_fastest_response(
+        model="first,second",
+        messages=[{"role": "user", "content": "stream prompt"}],
+        stream=True,
+        mock_response="stream answer",
+    )
+    chunks: Final = tuple([chunk async for chunk in response])
+    text: Final = "".join(
+        chunk.choices[0].delta.content or ""
+        for chunk in chunks
+        if chunk.choices and chunk.choices[0].delta is not None
+    )
+
+    assert text == "stream answer"
+    assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.asyncio
+async def test_prompt_caching_pins_do_not_evict_router_state():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-a"},
+            },
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-b"},
+            },
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+    router.cache.set_cache("deployment:dep-a:cooldown", True, ttl=5)
+    pins: Final = PromptCachingCache(cache=router.prompt_caching_pin_cache)
+    for index in range(DEFAULT_MAX_SIZE_IN_MEMORY):
+        await pins.async_add_model_id(
+            model_id="dep-a",
+            messages=[
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": f"policy {index}", "cache_control": {"type": "ephemeral", "ttl": "1h"}}
+                    ],
+                },
+                {"role": "user", "content": "ok"},
+            ],
+            tools=None,
+        )
+
+    assert router.cache.get_cache("deployment:dep-a:cooldown") is True
+
+
+@pytest.mark.asyncio
+async def test_one_hour_pins_past_the_routers_default_cache_size_keep_fresh_five_minute_pins():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-a"},
+            },
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-b"},
+            },
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+    pins: Final = PromptCachingCache(cache=router.prompt_caching_pin_cache)
+
+    def policy(index: int, ttl: str) -> list[AllMessageValues]:
+        return [
+            {
+                "role": "system",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"policy {ttl} {index}",
+                        "cache_control": {"type": "ephemeral", "ttl": ttl},
+                    }
+                ],
+            },
+            {"role": "user", "content": "ok"},
+        ]
+
+    for index in range(DEFAULT_MAX_SIZE_IN_MEMORY):
+        await pins.async_add_model_id(
+            model_id="dep-a", messages=policy(index, "1h"), tools=None, honors_one_hour_ttl=True
+        )
+    for index in range(3):
+        await pins.async_add_model_id(
+            model_id="dep-b", messages=policy(index, "5m"), tools=None, honors_one_hour_ttl=True
+        )
+
+    assert [await pins.async_get_model_id(messages=policy(index, "5m"), tools=None) for index in range(3)] == [
+        {"model_id": "dep-b"}
+    ] * 3
+
+
+@pytest.mark.asyncio
+async def test_flush_cache_drops_prompt_caching_pins():
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-a"},
+            },
+            {
+                "model_name": "claude",
+                "litellm_params": {"model": "anthropic/claude-sonnet-4-5", "api_key": "sk-test"},
+                "model_info": {"id": "dep-b"},
+            },
+        ],
+        optional_pre_call_checks=["prompt_caching"],
+    )
+    messages: Final = [
+        {
+            "role": "system",
+            "content": [{"type": "text", "text": "policy", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+        },
+        {"role": "user", "content": "ok"},
+    ]
+    pins: Final = PromptCachingCache(cache=router.prompt_caching_pin_cache)
+    await pins.async_add_model_id(model_id="dep-a", messages=messages, tools=None)
+    assert await pins.async_get_model_id(messages=messages, tools=None) == {"model_id": "dep-a"}
+
+    router.flush_cache()
+
+    assert await pins.async_get_model_id(messages=messages, tools=None) is None
+
+
+class _FirstPullStream:
+    """A stream whose first pull yields `first`, raises it, or ends (first=None)."""
+
+    def __init__(self, first: object) -> None:
+        self._first = first
+
+    def _pull(self, stop: type[Exception]) -> object:
+        if self._first is None:
+            raise stop
+        if isinstance(self._first, Exception):
+            raise self._first
+        return self._first
+
+    def __iter__(self) -> "_FirstPullStream":
+        return self
+
+    def __next__(self) -> object:
+        return self._pull(StopIteration)
+
+    def __aiter__(self) -> "_FirstPullStream":
+        return self
+
+    async def __anext__(self) -> object:
+        return self._pull(StopAsyncIteration)
+
+
+def _first_chunk_cases():
+    from litellm.exceptions import MidStreamFallbackError
+    from litellm.types.utils import Delta, ModelResponseStream, StreamingChoices
+
+    chunk = ModelResponseStream(choices=[StreamingChoices(delta=Delta(content="hi"))])
+    provider_error = litellm.InternalServerError(message="primary died at stream start", llm_provider="openai", model="m")
+    wrapped = MidStreamFallbackError(
+        message=str(provider_error),
+        model="m",
+        llm_provider="openai",
+        original_exception=provider_error,
+        is_pre_first_chunk=True,
+    )
+    return [
+        pytest.param(chunk, chunk, None, id="first-chunk"),
+        pytest.param(None, None, None, id="empty-stream"),
+        pytest.param(wrapped, None, provider_error, id="pre-content-failure"),
+    ]
+
+
+@pytest.mark.parametrize("first, expected, raised", _first_chunk_cases())
+def test_read_first_chunk_direct_call(first, expected, raised):
+    from litellm.router import _read_first_chunk
+
+    stream = _FirstPullStream(first)
+    if raised is None:
+        taken = _read_first_chunk(stream)
+        assert (taken.chunk, taken.rest) == (expected, stream)
+        return
+    with pytest.raises(type(raised)) as caught:
+        _read_first_chunk(stream)
+    assert caught.value is raised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, expected, raised", _first_chunk_cases())
+async def test_aread_first_chunk_direct_call(first, expected, raised):
+    from litellm.router import _aread_first_chunk
+
+    stream = _FirstPullStream(first)
+    if raised is None:
+        taken = await _aread_first_chunk(stream)
+        assert (taken.chunk, taken.rest) == (expected, stream)
+        return
+    with pytest.raises(type(raised)) as caught:
+        await _aread_first_chunk(stream)
+    assert caught.value is raised
+
+
+def _chunks_with_first_cases():
+    return [
+        pytest.param(None, ["a", "b"], ["a", "b"], id="nothing-read-stream-as-is"),
+        pytest.param((None, ["a", "b"]), ["a", "b"], [], id="empty-stream-not-touched"),
+        pytest.param(("first", ["a", "b"]), ["never-iterated"], ["first", "a", "b"], id="first-chunk-put-back"),
+    ]
+
+
+@pytest.mark.parametrize("taken, stream, expected", _chunks_with_first_cases())
+def test_chunks_with_first_direct_call(taken, stream, expected):
+    from litellm.router import _chunks_with_first, _FirstChunk
+
+    first = None if taken is None else _FirstChunk(chunk=taken[0], rest=iter(taken[1]))
+    assert list(_chunks_with_first(iter(stream), first)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("taken, stream, expected", _chunks_with_first_cases())
+async def test_achunks_with_first_direct_call(taken, stream, expected):
+    from litellm.router import _achunks_with_first, _FirstChunk
+
+    first = None if taken is None else _FirstChunk(chunk=taken[0], rest=_AsyncList(taken[1]))
+    assert [item async for item in _achunks_with_first(_AsyncList(stream), first)] == expected
+
+
+class _IterationHandedOffStream(CustomStreamWrapper):
+    """A CustomStreamWrapper that, like the MCP gateway's MCPStreamWrapper, has no completion_stream of its
+    own and hands iteration to another object from __aiter__ / __iter__, a fresh one per call so a second
+    __aiter__ would replay the first chunk."""
+
+    def __init__(self, chunks: list[litellm.ModelResponseStream]) -> None:
+        super().__init__(completion_stream=None, model="gpt-5.4", custom_llm_provider="openai", logging_obj=MagicMock())
+        self._chunks: Final = chunks
+
+    def __aiter__(self):
+        return _AsyncList(self._chunks)
+
+    def __iter__(self):
+        return iter(self._chunks)
+
+
+def _handed_off_chunks() -> list[litellm.ModelResponseStream]:
+    return [
+        litellm.ModelResponseStream(choices=[{"index": 0, "delta": {"content": text}}]) for text in ("tool ", "answer")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_acompletion_streams_a_wrapper_that_hands_iteration_to_another_iterator():
+    """The eager first-chunk read goes through __aiter__ like `async for` does, so a wrapper with
+    completion_stream=None (MCPStreamWrapper) streams instead of failing with a NoneType iterator."""
+    router = _mid_stream_opt_out_router()
+    chunks = _handed_off_chunks()
+
+    with patch("litellm.acompletion", new=AsyncMock(return_value=_IterationHandedOffStream(chunks))):
+        response = await router.acompletion(model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True)
+        streamed = [chunk async for chunk in response]
+
+    assert streamed == chunks
+
+
+def test_completion_streams_a_wrapper_that_hands_iteration_to_another_iterator():
+    """Sync twin: Router._completion's first-chunk read goes through __iter__ like a for loop does."""
+    router = _mid_stream_opt_out_router()
+    chunks = _handed_off_chunks()
+
+    with patch("litellm.completion", return_value=_IterationHandedOffStream(chunks)):
+        response = router.completion(model="primary", messages=[{"role": "user", "content": "Hi"}], stream=True)
+        streamed = list(response)
+
+    assert streamed == chunks
+
+
+_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES: Final = [
+    {
+        "role": "user",
+        "content": [
+            {"type": "image_url", "image_url": {"detail": "not-a-real-detail-value"}},
+        ],
+    }
+]
+
+
+def test_pre_call_checks_filters_deployment_when_token_count_exceeds_limit():
+    model_list: Final = [
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": "openai/my-fake-model", "api_key": "my-fake-key"},
+            "model_info": {"id": "small", "max_input_tokens": 5},
+        },
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": "openai/my-other-fake-model", "api_key": "my-fake-key"},
+            "model_info": {"id": "large", "max_input_tokens": 10000},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="fake-openai-endpoint",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": " ".join(["word"] * 100)}],
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["large"]
+
+
+def test_pre_call_checks_rpm_check_still_enforced_when_token_counting_fails():
+    from litellm.types.router import RouterRateLimitErrorBasic
+
+    model_list: Final = [
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": "openai/my-fake-model", "api_key": "my-fake-key", "rpm": 0},
+            "model_info": {"max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    with pytest.raises(RouterRateLimitErrorBasic):
+        router._pre_call_checks(
+            model="fake-openai-endpoint",
+            healthy_deployments=model_list,
+            messages=_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES,
+        )
+
+
+def test_pre_call_checks_context_window_check_is_skipped_but_not_fatal_when_token_counting_fails():
+    model_list: Final = [
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": "openai/my-fake-model", "api_key": "my-fake-key"},
+            "model_info": {"max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="fake-openai-endpoint",
+        healthy_deployments=model_list,
+        messages=_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES,
+    )
+
+    assert len(filtered) == 1
+
+
+def test_pre_call_checks_keeps_unsupported_param_filter_when_token_counting_fails(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    no_json_mode_model: Final = "gpt-3.5-turbo-16k"
+    assert "response_format" not in (
+        litellm.get_supported_openai_params(model=no_json_mode_model, custom_llm_provider="openai") or []
+    )
+    model_list: Final = [
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": f"openai/{deployment_model}", "api_key": "my-fake-key"},
+            "model_info": {"id": deployment_model, "max_input_tokens": 100},
+        }
+        for deployment_model in (no_json_mode_model, "gpt-4o")
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="fake-openai-endpoint",
+        healthy_deployments=model_list,
+        messages=_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES,
+        request_kwargs={"response_format": {"type": "json_object"}},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["gpt-4o"]
+
+
+async def test_async_get_healthy_deployments_keeps_region_check_when_token_counting_fails():
+    model_list: Final = [
+        {
+            "model_name": "fake-openai-endpoint",
+            "litellm_params": {"model": "openai/my-fake-model", "api_key": "my-fake-key", "region_name": region},
+            "model_info": {"id": f"{region}-deployment", "max_input_tokens": 100},
+        }
+        for region in ("eu", "us")
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    healthy: Final = await router.async_get_healthy_deployments(
+        model="fake-openai-endpoint",
+        request_kwargs={"allowed_model_region": "eu"},
+        messages=_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES,
+        input=None,
+        specific_deployment=False,
+        parent_otel_span=None,
+    )
+
+    assert [deployment["model_info"]["id"] for deployment in healthy] == ["eu-deployment"]
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [_PRE_CALL_CHECK_UNPARSEABLE_MESSAGES, [{"role": "user", "content": "hi"}]],
+    ids=["uncountable", "countable"],
+)
+def test_completion_answers_400_when_no_deployment_supports_the_requested_param(
+    monkeypatch: pytest.MonkeyPatch, messages: list[dict[str, object]]
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "no-json-mode",
+                "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key"},
+                "model_info": {"max_input_tokens": 100},
+            }
+        ],
+        enable_pre_call_checks=True,
+        num_retries=2,
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError) as error:
+        router.completion(
+            model="no-json-mode",
+            messages=messages,
+            response_format={"type": "json_object"},
+            mock_response="should not be served",
+        )
+
+    assert error.value.status_code == 400
+    assert "allowed_openai_params" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "request_kwargs"),
+    [
+        ({}, {"allowed_openai_params": ["response_format"]}),
+        ({}, {"drop_params": True}),
+        ({}, {"additional_drop_params": ["response_format"]}),
+        ({"allowed_openai_params": ["response_format"]}, {}),
+        ({"drop_params": True}, {}),
+    ],
+    ids=["request-allowlist", "request-drop", "request-additional-drop", "deployment-allowlist", "deployment-drop"],
+)
+def test_pre_call_checks_keeps_deployment_whose_unsupported_param_is_allowed_or_dropped(
+    monkeypatch: pytest.MonkeyPatch, deployment_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "no-json-mode",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key", **deployment_params},
+            "model_info": {"id": "only", "max_input_tokens": 100},
+        }
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="no-json-mode",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}, **request_kwargs},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["only"]
+
+
+def test_pre_call_checks_keeps_retryable_429_when_a_cooling_down_deployment_supports_the_param(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "mixed-json-mode",
+            "litellm_params": {"model": f"openai/{deployment_model}", "api_key": "my-fake-key"},
+            "model_info": {"id": deployment_model, "max_input_tokens": 100},
+        }
+        for deployment_model in ("gpt-3.5-turbo-16k", "gpt-4o")
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+    without_json_mode: Final = [d for d in router.model_list if d["model_info"]["id"] == "gpt-3.5-turbo-16k"]
+
+    filtered: Final = router._pre_call_checks(
+        model="mixed-json-mode",
+        healthy_deployments=without_json_mode,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}},
+    )
+
+    assert filtered == []
+
+
+def test_completion_uses_context_window_fallback_when_the_small_deployment_also_lacks_the_param(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "small",
+                "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key"},
+                "model_info": {"id": "small-id", "max_input_tokens": 5},
+            },
+            {
+                "model_name": "big",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "my-fake-key"},
+                "model_info": {"id": "big-id"},
+            },
+        ],
+        enable_pre_call_checks=True,
+        context_window_fallbacks=[{"small": ["big"]}],
+        num_retries=0,
+    )
+
+    response: Final = router.completion(
+        model="small",
+        messages=[{"role": "user", "content": "hi " * 50}],
+        response_format={"type": "json_object"},
+        mock_response="served by the fallback",
+    )
+
+    assert response._hidden_params["model_id"] == "big-id"
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "request_kwargs"),
+    [
+        ({}, {"allowed_openai_params": ["response_format"]}),
+        ({}, {"drop_params": True}),
+        ({}, {"additional_drop_params": ["response_format"]}),
+        ({"drop_params": True}, {}),
+        ({"allowed_openai_params": ["response_format"]}, {}),
+    ],
+    ids=["request-allowlist", "request-drop", "request-additional-drop", "deployment-drop", "deployment-allowlist"],
+)
+def test_pre_call_checks_prefers_a_deployment_that_takes_the_param_over_dropping_it(
+    monkeypatch: pytest.MonkeyPatch, deployment_params: Mapping[str, object], request_kwargs: Mapping[str, object]
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "mixed-json-mode",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key", **deployment_params},
+            "model_info": {"id": "gpt-3.5-turbo-16k", "max_input_tokens": 100},
+        },
+        {
+            "model_name": "mixed-json-mode",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "my-fake-key"},
+            "model_info": {"id": "gpt-4o", "max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="mixed-json-mode",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}, **request_kwargs},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["gpt-4o"]
+
+
+def test_pre_call_checks_drops_the_param_when_the_capable_deployment_is_outside_the_region(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "regional-json-mode",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key", "region_name": "eu"},
+            "model_info": {"id": "eu-without-json-mode", "max_input_tokens": 100},
+        },
+        {
+            "model_name": "regional-json-mode",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "my-fake-key", "region_name": "us"},
+            "model_info": {"id": "us-with-json-mode", "max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="regional-json-mode",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}, "drop_params": True, "allowed_model_region": "eu"},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["eu-without-json-mode"]
+
+
+def test_pre_call_checks_filters_an_authenticating_provider_deployment_that_lacks_the_param(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setenv("GITHUB_COPILOT_TOKEN_DIR", str(tmp_path))
+    (tmp_path / "access-token").write_text("gho_test")
+    model_list: Final = [
+        {
+            "model_name": "mixed-json-mode",
+            "litellm_params": {"model": "github_copilot/gpt-4"},
+            "model_info": {"id": "copilot-gpt-4", "max_input_tokens": 100},
+        },
+        {
+            "model_name": "mixed-json-mode",
+            "litellm_params": {"model": "openai/gpt-4o", "api_key": "my-fake-key"},
+            "model_info": {"id": "gpt-4o", "max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="mixed-json-mode",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["gpt-4o"]
+
+
+def test_pre_call_checks_answers_400_when_the_group_name_lists_no_deployments(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "no-json-mode",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key"},
+            "model_info": {"id": "only", "max_input_tokens": 100},
+        }
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        router._pre_call_checks(
+            model="team-public-name",
+            healthy_deployments=model_list,
+            messages=[{"role": "user", "content": "hi"}],
+            request_kwargs={"response_format": {"type": "json_object"}},
+        )
+
+
+def test_pre_call_checks_lets_a_request_setting_replace_the_deployment_setting(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "no-json-mode",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key", "drop_params": True},
+            "model_info": {"id": "drops-it", "max_input_tokens": 100},
+        },
+        {
+            "model_name": "no-json-mode",
+            "litellm_params": {
+                "model": "openai/gpt-4",
+                "api_key": "my-fake-key",
+                "allowed_openai_params": ["response_format"],
+            },
+            "model_info": {"id": "allows-it", "max_input_tokens": 100},
+        },
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="no-json-mode",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "hi"}],
+        request_kwargs={"response_format": {"type": "json_object"}, "drop_params": False},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["allows-it"]
+
+
+async def _select_team_json_deployment(router: Router, entrypoint: str, selection: Mapping[str, object]) -> object:
+    if entrypoint == "async":
+        return await router.async_get_available_deployment(**selection)
+    if entrypoint == "sync":
+        return router.get_available_deployment(**selection)
+    return router.get_available_deployment_for_pass_through(**selection)
+
+
+@pytest.mark.parametrize("entrypoint", ["sync", "async", "pass-through"])
+@pytest.mark.parametrize(
+    ("deployment_models", "cooled_down", "expected_error"),
+    [
+        pytest.param(("gpt-3.5-turbo-16k", "gpt-4"), (), litellm.UnsupportedParamsError, id="none-takes-it"),
+        pytest.param(("gpt-3.5-turbo-16k", "gpt-4o"), ("gpt-4o",), RouterRateLimitError, id="capable-cooling-down"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_team_public_model_name_answers_400_only_when_no_team_deployment_takes_the_param(
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    deployment_models: tuple[str, str],
+    cooled_down: tuple[str, ...],
+    expected_error: type[Exception],
+):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": f"team-json-{deployment_model}",
+                "litellm_params": {
+                    "model": f"openai/{deployment_model}",
+                    "api_key": "my-fake-key",
+                    "use_in_pass_through": True,
+                },
+                "model_info": {
+                    "id": deployment_model,
+                    "max_input_tokens": 100,
+                    "team_id": "json-team",
+                    "team_public_model_name": "team-json",
+                },
+            }
+            for deployment_model in deployment_models
+        ],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+    _cool_down(router, *cooled_down)
+    selection: Final = {
+        "model": "team-json",
+        "messages": [{"role": "user", "content": "hi"}],
+        "request_kwargs": {
+            "metadata": {"user_api_key_team_id": "json-team"},
+            "response_format": {"type": "json_object"},
+        },
+    }
+
+    with pytest.raises(expected_error):
+        await _select_team_json_deployment(router, entrypoint, selection)
+
+
+def test_pre_call_checks_ignores_an_image_response_format_string(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(litellm, "drop_params", False)
+    model_list: Final = [
+        {
+            "model_name": "image-model",
+            "litellm_params": {"model": "openai/gpt-3.5-turbo-16k", "api_key": "my-fake-key"},
+            "model_info": {"id": "only", "max_input_tokens": 100},
+        }
+    ]
+    router: Final = Router(model_list=model_list, enable_pre_call_checks=True, num_retries=0)
+
+    filtered: Final = router._pre_call_checks(
+        model="image-model",
+        healthy_deployments=model_list,
+        messages=[{"role": "user", "content": "prompt"}],
+        request_kwargs={"response_format": "b64_json"},
+    )
+
+    assert [d["model_info"]["id"] for d in filtered] == ["only"]
+
+
 @pytest.mark.asyncio
 async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_streams_tokens():
     """After a mid-stream hop, a disconnect bills the primary's relayed text plus the fallback's, not the fallback alone."""
@@ -25054,6 +28965,7 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
         logging_obj: Final = MagicMock(spec=LiteLLMLogging)
         logging_obj.model_call_details = {"litellm_params": {}}
         logging_obj.completion_start_time = None
+        logging_obj.cost_breakdown = None
         iterator: Final = ResponsesAPIStreamingIterator(
             response=httpx.Response(200),
             model="gpt-5.4",
@@ -25105,3 +29017,336 @@ async def test_responses_fallback_wrapper_disconnect_billing_keeps_the_primary_s
     wrapped.adopt_fallback_headers(fallback)
 
     assert wrapped.partial_response_on_disconnect().response.usage.output_tokens == primary_tokens + fallback_tokens
+
+
+def _cut_responses_stream(
+    response_id: str, usage: Mapping[str, object] | None, response_cost: float | None, price_in_usage: bool = False
+) -> MagicMock:
+    response: Final = ResponsesAPIResponse.model_validate(
+        MappingProxyType(
+            {
+                "id": response_id,
+                "object": "response",
+                "created_at": 1,
+                "status": "incomplete",
+                "model": "claude-haiku-5-5",
+                "output": (),
+                "usage": MappingProxyType({**usage, "cost": response_cost})
+                if price_in_usage and usage is not None
+                else usage,
+            }
+        )
+    )
+    if not price_in_usage:
+        response.hidden_params["response_cost"] = response_cost
+    stream: Final = MagicMock(spec=BaseResponsesAPIStreamingIterator)
+    stream.partial_response_on_disconnect = MagicMock(
+        return_value=ResponseIncompleteEvent(type=ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE, response=response)
+    )
+    return stream
+
+
+def _cut_usage(input_tokens: int, cached_tokens: int) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            "input_tokens": input_tokens,
+            "input_tokens_details": MappingProxyType({"cached_tokens": cached_tokens}),
+            "output_tokens": 0,
+            "total_tokens": input_tokens,
+        }
+    )
+
+
+async def _billed_after_a_fallback(primary: MagicMock, fallback: MagicMock) -> ResponsesAPIResponse:
+    router: Final = Router(
+        model_list=[{"model_name": "primary", "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k"}}]
+    )
+    wrapped: Final = await router._aresponses_streaming_iterator(
+        response=primary,
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": AsyncMock()},
+    )
+    wrapped.adopt_fallback_headers(fallback)
+    billed: Final = wrapped.partial_response_on_disconnect()
+    assert billed is not None
+    return billed.response
+
+
+@pytest.mark.asyncio
+async def test_a_client_cut_after_a_fallback_bills_the_tokens_cache_reads_and_cost_of_both_deployments():
+    billed: Final = await _billed_after_a_fallback(
+        _cut_responses_stream("resp_primary", _cut_usage(25, 10), 0.0000025),
+        _cut_responses_stream("resp_fallback", _cut_usage(30, 20), 0.000004),
+    )
+
+    assert billed.id == "resp_fallback"
+    assert billed.usage is not None
+    assert billed.usage.input_tokens == 55
+    assert billed.usage.input_tokens_details is not None
+    assert billed.usage.input_tokens_details.cached_tokens == 30
+    assert (get_hidden_params(billed) or {}).get("response_cost") == pytest.approx(0.0000065)
+
+
+_FIXED_MARGIN: Final = 0.001
+
+
+def _priced_cut_responses_stream(
+    response_id: str,
+    response_cost: float,
+    logging_obj: LiteLLMLogging,
+    price_in_usage: bool,
+    fixed_margin: float = _FIXED_MARGIN,
+) -> MagicMock:
+    stream: Final = _cut_responses_stream(response_id, _cut_usage(25, 0), response_cost, price_in_usage)
+    event: Final = stream.partial_response_on_disconnect.return_value
+
+    def priced_partial() -> ResponseIncompleteEvent:
+        logging_obj.set_cost_breakdown(
+            input_cost=response_cost - fixed_margin,
+            output_cost=0.0,
+            total_cost=response_cost,
+            cost_for_built_in_tools_cost_usd_dollar=0.0,
+            margin_fixed_amount=fixed_margin,
+            margin_total_amount=fixed_margin,
+        )
+        return event
+
+    stream.partial_response_on_disconnect = MagicMock(side_effect=priced_partial)
+    stream.logging_obj = logging_obj
+    return stream
+
+
+def _cut_stream_logging(call_id: str) -> LiteLLMLogging:
+    return LiteLLMLogging(
+        model="claude-haiku-5-5",
+        messages=[],
+        stream=True,
+        call_type="aresponses",
+        start_time=datetime.now(),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deployments_share_one_logging_object", [True, False])
+@pytest.mark.parametrize(
+    ("primary_price_in_usage", "fallback_price_in_usage"),
+    [(False, False), (False, True), (True, True)],
+    ids=["both-bridged", "native-fallback", "both-native"],
+)
+async def test_a_client_cut_after_a_fallback_charges_the_fixed_margin_once(
+    deployments_share_one_logging_object: bool, primary_price_in_usage: bool, fallback_price_in_usage: bool
+):
+    primary_logging: Final = _cut_stream_logging("primary")
+    fallback_logging: Final = (
+        primary_logging if deployments_share_one_logging_object else _cut_stream_logging("fallback")
+    )
+    billed: Final = await _billed_after_a_fallback(
+        _priced_cut_responses_stream("resp_primary", 0.00105, primary_logging, primary_price_in_usage),
+        _priced_cut_responses_stream("resp_fallback", 0.0010325, fallback_logging, fallback_price_in_usage),
+    )
+
+    billed_cost: Final = (get_hidden_params(billed) or {}).get("response_cost")
+    assert billed_cost == pytest.approx(0.00105 + 0.0010325 - _FIXED_MARGIN)
+    assert billed.usage is not None
+    assert billed.usage.cost == pytest.approx(billed_cost)
+    assert primary_logging.cost_breakdown is not None
+    assert primary_logging.cost_breakdown.get("total_cost") == pytest.approx(billed_cost)
+    assert primary_logging.cost_breakdown.get("margin_total_amount") == pytest.approx(_FIXED_MARGIN)
+
+
+@pytest.mark.asyncio
+async def test_a_client_cut_after_a_fallback_with_a_different_fixed_fee_charges_the_fallbacks_fee_once():
+    primary_logging: Final = _cut_stream_logging("primary")
+    billed: Final = await _billed_after_a_fallback(
+        _priced_cut_responses_stream("resp_primary", 0.0035, primary_logging, False, fixed_margin=0.003),
+        _priced_cut_responses_stream("resp_fallback", 0.0014, _cut_stream_logging("fallback"), False, fixed_margin=0.001),
+    )
+
+    billed_cost: Final = (get_hidden_params(billed) or {}).get("response_cost")
+    assert billed_cost == pytest.approx(0.0005 + 0.0004 + 0.001)
+    assert primary_logging.cost_breakdown is not None
+    assert primary_logging.cost_breakdown.get("total_cost") == pytest.approx(billed_cost)
+    assert primary_logging.cost_breakdown.get("margin_fixed_amount") == pytest.approx(0.001)
+    assert primary_logging.cost_breakdown.get("margin_total_amount") == pytest.approx(0.001)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unpriced_side", ["primary", "fallback"])
+async def test_a_client_cut_after_a_fallback_bills_an_unpriced_deployment_nothing_and_keeps_the_priced_breakdown(
+    unpriced_side: str,
+):
+    primary_logging: Final = _cut_stream_logging("primary")
+    fallback_logging: Final = _cut_stream_logging("fallback")
+    unpriced_logging: Final = primary_logging if unpriced_side == "primary" else fallback_logging
+    unpriced_logging.set_cost_breakdown(
+        input_cost=0.5, output_cost=0.0, total_cost=0.5, cost_for_built_in_tools_cost_usd_dollar=0.0
+    )
+    unpriced: Final = _cut_responses_stream(f"resp_{unpriced_side}", _cut_usage(25, 0), None)
+    unpriced.logging_obj = unpriced_logging
+    priced_logging: Final = fallback_logging if unpriced_side == "primary" else primary_logging
+    priced: Final = _priced_cut_responses_stream("resp_priced", 0.00105, priced_logging, price_in_usage=False)
+
+    billed: Final = await _billed_after_a_fallback(
+        unpriced if unpriced_side == "primary" else priced, priced if unpriced_side == "primary" else unpriced
+    )
+
+    assert billed.usage is not None
+    assert billed.usage.input_tokens == 50
+    assert (get_hidden_params(billed) or {}).get("response_cost") == pytest.approx(0.00105)
+    assert primary_logging.cost_breakdown is not None
+    assert primary_logging.cost_breakdown.get("total_cost") == pytest.approx(0.00105)
+
+
+_PRICE_PER_INPUT_TOKEN: Final = MappingProxyType({"primary-deployment": 1e-5, "fallback-deployment": 3e-6})
+
+
+class _PricedOnTheSharedLogging(BaseResponsesAPIStreamingIterator):
+    def __init__(  # pyright: ignore[reportMissingSuperCall]  # the base needs an httpx response
+        self,
+        deltas: tuple[str, ...],
+        error: BaseException | None,
+        logging_obj: LiteLLMLogging,
+        response_id: str,
+        input_tokens: int | None,
+    ) -> None:
+        self._events: Final = iter(SimpleNamespace(type="response.output_text.delta", delta=delta) for delta in deltas)
+        self._error: Final = error
+        self.logging_obj = logging_obj
+        self._response_id: Final = response_id
+        self._input_tokens: Final = input_tokens
+        self.completed_response = None
+
+    def __aiter__(self) -> "_PricedOnTheSharedLogging":
+        return self
+
+    async def __anext__(self) -> object:
+        event: Final = next(self._events, None)
+        if event is not None:
+            return event
+        if self._error is not None:
+            raise self._error
+        raise StopAsyncIteration
+
+    async def aclose(self) -> None:
+        return None
+
+    def partial_response_on_disconnect(self) -> ResponseIncompleteEvent | None:
+        if self._input_tokens is None:
+            return None
+        cost: Final = self._input_tokens * _PRICE_PER_INPUT_TOKEN[self.logging_obj.model]
+        self.logging_obj.set_cost_breakdown(
+            input_cost=cost, output_cost=0.0, total_cost=cost, cost_for_built_in_tools_cost_usd_dollar=0.0
+        )
+        return _cut_responses_stream(
+            self._response_id, _cut_usage(self._input_tokens, 0), cost, price_in_usage=True
+        ).partial_response_on_disconnect()
+
+
+def _shared_cut_logging() -> LiteLLMLogging:
+    logging_obj: Final = _cut_stream_logging("shared")
+    logging_obj.model = "primary-deployment"
+    return logging_obj
+
+
+async def _streamed_after_a_cut(shared_logging: LiteLLMLogging, fallback: object) -> object:
+    router: Final = Router(
+        model_list=[{"model_name": "primary", "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k"}}]
+    )
+
+    async def fallback_attempt(**_kwargs: object) -> object:  # kwargs-ok: the fallback chain's arguments
+        shared_logging.model = "fallback-deployment"
+        if isinstance(fallback, BaseException):
+            raise fallback
+        if isinstance(fallback, asyncio.Event):
+            fallback.set()
+            return await asyncio.Event().wait()
+        return fallback
+
+    router.async_function_with_fallbacks_common_utils = fallback_attempt
+    cut: Final = MidStreamFallbackError(
+        message="stream cut",
+        model="claude-haiku-5-5",
+        llm_provider="anthropic",
+        original_exception=litellm.RateLimitError(message="stream cut", llm_provider="anthropic", model="x"),
+        generated_content="hel",
+        is_pre_first_chunk=False,
+    )
+    return await router._aresponses_streaming_iterator(
+        response=_PricedOnTheSharedLogging(("hel",), cut, shared_logging, "resp_primary", 25),
+        initial_kwargs={"model": "primary", "stream": True, "input": "Hi", "original_generic_function": AsyncMock()},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback_input_tokens", [30, None])
+async def test_a_client_cut_after_a_fallback_bills_the_first_deployment_at_its_own_price(
+    fallback_input_tokens: int | None,
+):
+    shared_logging: Final = _shared_cut_logging()
+    wrapped: Final = await _streamed_after_a_cut(
+        shared_logging,
+        _PricedOnTheSharedLogging(("lo", " there"), None, shared_logging, "resp_fallback", fallback_input_tokens),
+    )
+    relayed: Final = aiter(wrapped)
+    _ = await anext(relayed)
+    _ = await anext(relayed)
+
+    billed: Final = wrapped.partial_response_on_disconnect()
+
+    expected: Final = 25 * _PRICE_PER_INPUT_TOKEN["primary-deployment"] + (
+        0.0 if fallback_input_tokens is None else fallback_input_tokens * _PRICE_PER_INPUT_TOKEN["fallback-deployment"]
+    )
+    assert billed is not None
+    assert (get_hidden_params(billed.response) or {}).get("response_cost") == pytest.approx(expected)
+    assert shared_logging.cost_breakdown is not None
+    assert shared_logging.cost_breakdown.get("total_cost") == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_client_cut_while_the_fallback_connects_bills_the_first_deployment_at_its_own_price():
+    shared_logging: Final = _shared_cut_logging()
+    fallback_connecting: Final = asyncio.Event()
+    wrapped: Final = await _streamed_after_a_cut(shared_logging, fallback_connecting)
+    relayed: Final = aiter(wrapped)
+    _ = await anext(relayed)
+    connecting: Final = asyncio.ensure_future(anext(relayed))
+    await fallback_connecting.wait()
+
+    billed: Final = wrapped.partial_response_on_disconnect()
+
+    connecting.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await connecting
+    expected: Final = 25 * _PRICE_PER_INPUT_TOKEN["primary-deployment"]
+    assert billed is not None
+    assert (get_hidden_params(billed.response) or {}).get("response_cost") == pytest.approx(expected)
+    assert shared_logging.cost_breakdown is not None
+    assert shared_logging.cost_breakdown.get("total_cost") == pytest.approx(expected)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_fails_after_a_cut_leaves_no_breakdown_from_the_first_deployments_partial():
+    shared_logging: Final = _shared_cut_logging()
+    wrapped: Final = await _streamed_after_a_cut(
+        shared_logging, litellm.RateLimitError(message="fallback down", llm_provider="openai", model="x")
+    )
+
+    with pytest.raises(litellm.RateLimitError, match="fallback down"):
+        async for _ in wrapped:
+            pass
+
+    assert shared_logging.cost_breakdown is None
+
+
+@pytest.mark.asyncio
+async def test_a_client_cut_after_a_fallback_from_a_deployment_that_reported_no_usage_bills_the_fallbacks_usage():
+    billed: Final = await _billed_after_a_fallback(
+        _cut_responses_stream("resp_primary", None, None),
+        _cut_responses_stream("resp_fallback", _cut_usage(30, 20), 0.000004),
+    )
+
+    assert billed.usage is not None
+    assert billed.usage.input_tokens == 30
+    assert billed.usage.input_tokens_details is not None
+    assert billed.usage.input_tokens_details.cached_tokens == 20

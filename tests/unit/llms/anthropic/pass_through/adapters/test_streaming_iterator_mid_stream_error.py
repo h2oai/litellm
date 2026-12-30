@@ -20,11 +20,13 @@ import os
 import sys
 import threading
 from datetime import datetime
-from collections.abc import Callable
-from typing import List, Optional
+from collections.abc import Callable, Sequence
+from typing import Final, List, Optional
 from unittest.mock import MagicMock
 
 import pytest
+
+import litellm
 
 sys.path.insert(0, os.path.abspath("../../../../.."))
 
@@ -146,6 +148,34 @@ def test_error_event_preserves_midstream_fallback_error():
     assert name == "error"
     assert payload["error"]["type"] == "api_error"
     assert "internalServerException" in payload["error"]["message"]
+
+
+def test_error_event_keeps_status_of_mapped_litellm_exception():
+    exc = litellm.ContextWindowExceededError(
+        message="prompt is too long: your prompt exceeds the model's context window",
+        model="openai.gpt-5.6-luna",
+        llm_provider="bedrock_mantle",
+    )
+    name, payload = _parse_sse(_mid_stream_error_sse_event(exc))
+    assert name == "error"
+    assert payload["error"]["type"] == "invalid_request_error"
+    assert "prompt is too long" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        litellm.BadRequestError(
+            message="temperature must be in the range [0.0, 2.0]", model="m", llm_provider="gemini"
+        ),
+        litellm.AuthenticationError(message="API key not valid", llm_provider="gemini", model="m"),
+        litellm.NotFoundError(message="model is not found", model="m", llm_provider="gemini"),
+    ],
+)
+def test_error_event_reports_other_provider_4xx_as_retriable_500(exc):
+    name, payload = _parse_sse(_mid_stream_error_sse_event(exc))
+    assert name == "error"
+    assert payload["error"]["type"] == "api_error"
 
 
 class _AsyncFailureRecorder(CustomLogger):
@@ -288,3 +318,41 @@ async def test_mid_stream_error_emits_error_event_without_logging_obj():
     events = await _drain_sse(_failing_wrapper(None))
 
     assert _parse_sse(events[-1])[0] == "error"
+
+
+class _StreamThenRaise:
+    def __init__(self, items: Sequence[object], exc: BaseException) -> None:
+        self._it: Final = iter(items)
+        self._exc: Final = exc
+
+    def __iter__(self) -> "_StreamThenRaise":
+        return self
+
+    def __next__(self) -> object:
+        try:
+            return next(self._it)
+        except StopIteration:
+            raise self._exc
+
+
+def test_sync_mid_stream_error_ends_with_an_anthropic_error_event() -> None:
+    wrapper: Final = AnthropicStreamWrapper(
+        completion_stream=_StreamThenRaise(
+            [_make_chunk(Delta(content="Partial answer"))],
+            litellm.InternalServerError(
+                message="Upstream generation aborted (finish_reason=abort)",
+                model="test-model",
+                llm_provider="azure_ai",
+            ),
+        ),
+        model="azure_ai/test-model",
+    )
+
+    parsed: Final = [_parse_sse(event) for event in wrapper.anthropic_sse_wrapper()]
+
+    event_types: Final = [name for name, _ in parsed]
+    assert "content_block_delta" in event_types
+    assert "message_stop" not in event_types
+    assert event_types[-1] == "error"
+    assert parsed[-1][1]["error"]["type"] == "api_error"
+    assert "Upstream generation aborted" in parsed[-1][1]["error"]["message"]

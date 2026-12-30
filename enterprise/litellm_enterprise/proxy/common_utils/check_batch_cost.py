@@ -2,29 +2,40 @@
 Polls LiteLLM_ManagedObjectTable to check if the batch job is complete, and if the cost has been tracked.
 """
 
+import asyncio
+import base64
 import json
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Protocol, Tuple, cast
+from pydantic import TypeAdapter, ValidationError
 
+from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
+    ManagedObjectCreatorAttribution,
+    ManagedObjectRow,
+)
+
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.constants import (
-    CLI_SESSION_KEY_PREFIX,
+    BATCH_LINE_ITEMS_MAX_PART_BYTES,
     MANAGED_OBJECT_STALENESS_CUTOFF_DAYS,
     MAX_OBJECTS_PER_POLL_CYCLE,
 )
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
+from litellm.types.utils import SpecialEnums
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
+    from litellm.batches.batch_line_items import BatchFileProvider
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.repositories.prisma_protocols import TableActions
@@ -39,6 +50,11 @@ def _error_names_resource(error: Exception, resource_id: str) -> bool:
 
 CHECK_BATCH_COST_USER_AGENT = "LiteLLM Proxy/CheckBatchCost"
 RECENT_BATCH_POLL_WINDOW: Final = timedelta(hours=48)
+_FILE_OBJECT_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
+_MANAGED_ID_PREFIX_BYTES: Final = SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX.value.encode()
+MANAGED_UNIFIED_ID_B64_PREFIX: Final = base64.urlsafe_b64encode(
+    _MANAGED_ID_PREFIX_BYTES[: len(_MANAGED_ID_PREFIX_BYTES) - len(_MANAGED_ID_PREFIX_BYTES) % 3]
+).decode()
 
 PROVIDER_TERMINAL_BATCH_STATUSES: Final[Tuple[str, ...]] = (
     "completed",
@@ -53,37 +69,19 @@ TERMINAL_MANAGED_OBJECT_STATUSES: Final[Tuple[str, ...]] = (
     "stale_expired",
 )
 
+UNPOLLED_BATCH_STATUSES: Final[Tuple[str, ...]] = ("failed", "expired", "cancelled", "stale_expired")
 
-class _ManagedObjectRow(Protocol):
-    @property
-    def id(self) -> str: ...
 
-    @property
-    def unified_object_id(self) -> str: ...
+def _stale_cutoff() -> datetime:
+    return datetime.now(timezone.utc) - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
 
-    @property
-    def created_by(self) -> str | None: ...
 
-    @property
-    def created_at(self) -> datetime: ...
-
-    @property
-    def updated_at(self) -> datetime: ...
-
-    @property
-    def status(self) -> str | None: ...
-
-    @property
-    def file_object(self) -> object: ...
-
-    @property
-    def org_id(self) -> str | None: ...
-
-    @property
-    def api_key(self) -> str | None: ...
-
-    @property
-    def team_id(self) -> str | None: ...
+def _the_stale_cleanup_expires(job: ManagedObjectRow) -> bool:
+    return (
+        job.status is not None
+        and job.status not in TERMINAL_MANAGED_OBJECT_STATUSES
+        and job.created_at < _stale_cutoff()
+    )
 
 
 class _ReadableFileContent(Protocol):
@@ -103,12 +101,8 @@ async def _file_content_bytes(file_content: object) -> bytes:
     return cast(bytes, file_content)
 
 
-def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[_ManagedObjectRow]":
+def _managed_object_table(prisma_client: "PrismaClient") -> "TableActions[ManagedObjectRow]":
     return ManagedObjectRepository(prisma_client).table
-
-
-def _user_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_UserTable]":
-    return UserRepository(prisma_client).table
 
 
 def _token_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
@@ -117,6 +111,18 @@ def _token_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.L
 
 def _team_table(prisma_client: "PrismaClient") -> "TableActions[prisma_models.LiteLLM_TeamTable]":
     return TeamRepository(prisma_client).table
+
+
+def _row_metadata(row: object) -> dict[str, object]:
+    metadata: Final = getattr(row, "metadata", None)
+    return cast(dict[str, object], metadata) if isinstance(metadata, dict) else {}  # cast-ok: prisma Json object column
+
+
+@dataclass(frozen=True, slots=True)
+class _UnmanagedBatchModel:
+    llm_provider: str
+    bare_model_name: str
+    input_file_id: str
 
 
 class CheckBatchCost:
@@ -133,7 +139,8 @@ class CheckBatchCost:
         self.proxy_logging_obj: ProxyLogging = proxy_logging_obj
         self.prisma_client: PrismaClient = prisma_client
         self.llm_router: Router = llm_router
-        self._track_unmanaged_batch_cost = track_unmanaged_batch_cost
+        self.tracks_unmanaged_batch_cost: Final = track_unmanaged_batch_cost
+        self._creator_attribution: Final = ManagedObjectCreatorAttribution(prisma_client, "CheckBatchCost")
         # Cached after the first poll cycle. Once we know the column is absent we skip
         # the guaranteed-failing primary query on every subsequent cycle.
         self._has_batch_processed_column: bool = True
@@ -143,6 +150,10 @@ class CheckBatchCost:
         self._arrival_cursor: tuple[datetime, str] | None = None
         self._arrival_before: datetime = self._poll_before
         self._poll_arrivals: bool = False
+        self._line_item_stores: Final[set[asyncio.Task[None]]] = set()
+        self._line_item_store_turn: Final = asyncio.Lock()
+        self._poll_idle: Final = asyncio.Event()
+        self._poll_idle.set()
 
     @staticmethod
     def _is_missing_batch_processed_column_error(err: Exception) -> bool:
@@ -170,145 +181,18 @@ class CheckBatchCost:
             return
         self.batch_processed_support_confirmed = True
 
-    async def _get_user_info(self, batch_id: str, user_id: Optional[str]) -> dict[str, str | None]:
-        """
-        Look up user email and key alias by user_id for enriching the S3 callback metadata.
-        Returns a dict with user_api_key_user_email and user_api_key_alias (both may be None).
-        Returns an empty dict when user_id is None: batches created by a team or service
-        account key carry no user id, and find_unique(where={"user_id": None}) raises.
-        """
-        if not user_id:
-            return {}
-        try:
-            user_row: prisma_models.LiteLLM_UserTable | None = await _user_table(self.prisma_client).find_unique(
-                where={"user_id": user_id}
-            )
-            if user_row is None:
-                return {}
-            return {
-                "user_api_key_user_email": getattr(user_row, "user_email", None),
-                "user_api_key_alias": getattr(user_row, "user_alias", None),
-            }
-        except Exception as e:
-            verbose_proxy_logger.error(f"CheckBatchCost: could not look up user {user_id} for batch {batch_id}: {e}")
-            return {}
-
-    async def _get_key_alias(self, batch_id: str, api_key: str | None, created_by: str | None) -> str | None:
-        """Resolve the creating virtual key's alias from its hashed token."""
-        if not api_key:
-            return None
-        if created_by and api_key == f"{CLI_SESSION_KEY_PREFIX}-{created_by}":
-            return api_key
-        try:
-            key_row: prisma_models.LiteLLM_VerificationToken | None = await _token_table(
-                self.prisma_client
-            ).find_unique(where={"token": api_key})
-            return getattr(key_row, "key_alias", None) if key_row is not None else None
-        except Exception as e:
-            verbose_proxy_logger.error(f"CheckBatchCost: could not look up key alias for batch {batch_id}: {e}")
-            return None
-
-    async def _get_team_alias(self, team_id: str | None) -> str | None:
-        """Resolve a team's alias from its id."""
-        if not team_id:
-            return None
-        try:
-            team_row: prisma_models.LiteLLM_TeamTable | None = await _team_table(self.prisma_client).find_unique(
-                where={"team_id": team_id}
-            )
-            return getattr(team_row, "team_alias", None) if team_row is not None else None
-        except Exception as e:
-            verbose_proxy_logger.error(f"CheckBatchCost: could not look up team alias for team {team_id}: {e}")
-            return None
-
-    async def _get_org_id(self, job: "_ManagedObjectRow", batch_id: str) -> str | None:
-        org_id: Final = getattr(job, "org_id", None)
-        if org_id:
-            return org_id
-        api_key: Final = getattr(job, "api_key", None)
-        team_id: Final = getattr(job, "team_id", None)
-        if api_key:
-            try:
-                key_row: prisma_models.LiteLLM_VerificationToken | None = await _token_table(
-                    self.prisma_client
-                ).find_unique(where={"token": api_key})
-                key_org_id: Final = (
-                    cast(str | None, getattr(key_row, "organization_id", None))
-                    if key_row is not None
-                    else None
-                )
-                if key_org_id:
-                    return key_org_id
-            except Exception as e:
-                verbose_proxy_logger.error(
-                    f"CheckBatchCost: could not resolve the key's org for batch {batch_id}, "
-                    f"still trying the team's: {e}"
-                )
-        if not team_id:
-            return None
-        try:
-            team_row: prisma_models.LiteLLM_TeamTable | None = await _team_table(self.prisma_client).find_unique(
-                where={"team_id": team_id}
-            )
-            return cast(str | None, getattr(team_row, "organization_id", None)) if team_row is not None else None
-        except Exception as e:
-            verbose_proxy_logger.error(f"CheckBatchCost: could not resolve the team's org for batch {batch_id}: {e}")
-            return None
-
-    async def _build_creator_attribution_metadata(
-        self, job: "_ManagedObjectRow", batch_id: str
-    ) -> dict[str, object]:
-        """
-        Rebuild the spend-tracking metadata for the key, team, and tags that created the
-        batch so the batch-cost spend log is attributed the same way a non-batch request
-        is. Rows created before api_key and request_tags were persisted carry only
-        created_by and team_id, and fall back to those. A named creating key owns
-        user_api_key_alias; when it has no alias, or the key has since been rotated or
-        deleted, the field keeps the creating user's alias that _get_user_info filled in,
-        because a resolvable name is more useful on the spend row than a null.
-
-        user_api_key_org_id must be resolved here too: the spend update writer reads it
-        off this metadata to increment organization spend, so leaving it out silently
-        drops batch cost from org accounting for keys and teams that belong to one.
-        """
-        api_key = getattr(job, "api_key", None)
-        team_id = getattr(job, "team_id", None)
-        request_tags = getattr(job, "request_tags", None)
-
-        metadata: dict[str, object] = {
-            "user_api_key_user_id": job.created_by,
-            "user_api_key": api_key,
-            "user_api_key_hash": api_key,
-            "user_api_key_team_id": team_id,
-            **(await self._get_user_info(batch_id, job.created_by)),
-        }
-
-        key_alias = await self._get_key_alias(batch_id, api_key, job.created_by)
-        if key_alias is not None:
-            metadata["user_api_key_alias"] = key_alias
-        team_alias = await self._get_team_alias(team_id)
-        if team_alias is not None:
-            metadata["user_api_key_team_alias"] = team_alias
-        org_id: Final = await self._get_org_id(job, batch_id)
-        if org_id is not None:
-            metadata["user_api_key_org_id"] = org_id
-        if isinstance(request_tags, list) and request_tags:
-            metadata["tags"] = [tag for tag in request_tags if isinstance(tag, str)]
-
-        return metadata
-
     async def _cleanup_stale_managed_objects(self) -> None:
         """
         Mark managed objects older than MANAGED_OBJECT_STALENESS_CUTOFF_DAYS days
         in non-terminal states as 'stale_expired'. These will never complete and
         should not be polled.
         """
-        cutoff: Final = datetime.now(timezone.utc) - timedelta(days=MANAGED_OBJECT_STALENESS_CUTOFF_DAYS)
         result: Final = await _managed_object_table(self.prisma_client).update_many(
             where={
+                **self._polled_unified_ids(),
                 "file_purpose": "batch",
                 "status": {"not_in": list(TERMINAL_MANAGED_OBJECT_STATUSES)},
-                "created_at": {"lt": cutoff},
+                "created_at": {"lt": _stale_cutoff()},
             },
             data={"status": "stale_expired"},
         )
@@ -318,10 +202,16 @@ class CheckBatchCost:
                 f"(older than {MANAGED_OBJECT_STALENESS_CUTOFF_DAYS} days) as stale_expired"
             )
 
-    async def _fallback_find_jobs(self) -> "Sequence[_ManagedObjectRow]":
+    def _polled_unified_ids(self) -> Mapping[str, object]:
+        if self.tracks_unmanaged_batch_cost:
+            return {}
+        return {"unified_object_id": {"startswith": MANAGED_UNIFIED_ID_B64_PREFIX}}
+
+    async def _fallback_find_jobs(self) -> "Sequence[ManagedObjectRow]":
         """Query batch jobs without the batch_processed filter (for older schemas)."""
         return await self._find_jobs(
             where={
+                **self._polled_unified_ids(),
                 "file_purpose": "batch",
                 "status": {
                     "not_in": [
@@ -336,7 +226,7 @@ class CheckBatchCost:
             },
         )
 
-    async def _find_jobs(self, where: Mapping[str, object]) -> Sequence[_ManagedObjectRow]:
+    async def _find_jobs(self, where: Mapping[str, object]) -> Sequence[ManagedObjectRow]:
         arrivals: Final = self._poll_arrivals
         page: Final = await self._find_job_page(where, arrivals=arrivals)
         self._poll_arrivals = not arrivals if page else arrivals
@@ -344,7 +234,7 @@ class CheckBatchCost:
             return page
         return await self._find_job_page(where, arrivals=not arrivals)
 
-    async def _find_job_page(self, where: Mapping[str, object], *, arrivals: bool) -> Sequence[_ManagedObjectRow]:
+    async def _find_job_page(self, where: Mapping[str, object], *, arrivals: bool) -> Sequence[ManagedObjectRow]:
         cursor: Final = self._arrival_cursor if arrivals else self._poll_cursor
         if cursor is None:
             if arrivals:
@@ -380,43 +270,45 @@ class CheckBatchCost:
             self._poll_cursor = next_cursor
         return page
 
-    def _unprocessed_snapshot(self, job: _ManagedObjectRow) -> Mapping[str, object]:
+    def _unprocessed_snapshot(self, job: ManagedObjectRow) -> Mapping[str, object]:
         return {
             "id": job.id,
             "updated_at": job.updated_at,
             **({"batch_processed": False} if self._has_batch_processed_column else {}),
         }
 
-    async def _retire_job(self, job: "_ManagedObjectRow", reason: str) -> None:
+    async def _set_aside_unroutable_job(self, job: "ManagedObjectRow") -> None:
+        if self._has_unified_id_without_model(job):
+            await self._retire_job(job, "unified object id has no model id")
+            return
+        if not self._has_batch_processed_column or not self.tracks_unmanaged_batch_cost:
+            return
+        if self._unmanaged_batch_model(job) is None:
+            await self._retire_job(job, "it is an unmanaged batch whose input file names no model")
+
+    async def _retire_job(self, job: "ManagedObjectRow", reason: str) -> None:
         """
         Take a row that can never be costed out of the poll page. Leaving it selectable
         would burn one of the MAX_OBJECTS_PER_POLL_CYCLE slots on every future cycle, and
         once enough such rows accumulate no newer batch is ever reached. Older schemas
         without batch_processed can only be excluded through the status filter.
         """
-        data: Final = (
-            {"batch_processed": True}
-            if self._has_batch_processed_column
-            else {"status": "stale_expired"}
-        )
+        data: Final = {"batch_processed": True} if self._has_batch_processed_column else {"status": "stale_expired"}
         try:
             retired: Final = await _managed_object_table(self.prisma_client).update_many(
                 where=self._unprocessed_snapshot(job),
                 data=data,
             )
         except Exception as db_err:
-            verbose_proxy_logger.error(
-                f"CheckBatchCost: failed to retire uncostable job {job.id} ({reason}): {db_err}"
-            )
+            verbose_proxy_logger.error(f"CheckBatchCost: failed to retire uncostable job {job.id} ({reason}): {db_err}")
             return
         if retired == 0:
             return
         verbose_proxy_logger.warning(
-            f"CheckBatchCost: job {job.id} can never be costed ({reason}), "
-            "so it will no longer be polled"
+            f"CheckBatchCost: job {job.id} can never be costed ({reason}), so it will no longer be polled"
         )
 
-    async def _claim_job_for_costing(self, job: "_ManagedObjectRow", response: "LiteLLMBatch") -> bool:
+    async def _claim_job_for_costing(self, job: "ManagedObjectRow", response: "LiteLLMBatch") -> bool:
         """
         Atomically flip batch_processed from false to true, returning whether this pod won
         the row. Every pod and uvicorn worker schedules its own poller against the shared
@@ -449,13 +341,13 @@ class CheckBatchCost:
         return claimed > 0
 
     async def _release_job_claim(
-        self, job: "_ManagedObjectRow", original_status: str | None, original_file_object: object
+        self, job: "ManagedObjectRow", original_status: str | None, original_file_object: object
     ) -> None:
         """Give a claimed row back once billing it failed, so a later poll cycle retries it.
 
-        Safe to match on batch_processed=True: while this poller is active the retrieve
-        path leaves the column alone (batch_cost_poller_is_active), so a true value here
-        is always this pod's own claim.
+        Safe to match on batch_processed=True: the retrieve path never clears the column
+        and leaves alone every row this poller owns, so a true value here is always this
+        pod's own claim.
         """
         if not self._has_batch_processed_column:
             return
@@ -475,7 +367,7 @@ class CheckBatchCost:
             )
 
     @staticmethod
-    def _has_unified_id_without_model(job: "_ManagedObjectRow") -> bool:
+    def _has_unified_id_without_model(job: "ManagedObjectRow") -> bool:
         """A unified id that decodes but carries no model_id can never be routed."""
         from litellm.proxy.openai_files_endpoints.common_utils import (
             convert_b64_uid_to_unified_uid,
@@ -524,10 +416,10 @@ class CheckBatchCost:
         return isinstance(error, (NotFoundError, openai.NotFoundError)) and _error_names_resource(error, output_file_id)
 
     async def _finalize_unbilled_terminal_job(
-        self, job: "_ManagedObjectRow", response: "LiteLLMBatch"
-    ) -> None:
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch"
+    ) -> bool:
         """Persist a terminal batch that has nothing billable, converting any raw
-        provider file ids to managed ids, and take it out of the poll page."""
+        provider file ids to managed ids, and take it out of the poll page. Returns whether it was persisted."""
         try:
             from litellm.proxy.openai_files_endpoints.common_utils import (
                 _is_base64_encoded_unified_file_id,
@@ -543,7 +435,7 @@ class CheckBatchCost:
                 db_batch_object=job,
                 unified_batch_id=_is_base64_encoded_unified_file_id(job.unified_object_id),
             )
-            update_data: Final[dict] = {
+            update_data: Final[dict[str, object]] = {
                 "status": response.status,
                 "file_object": response.model_dump_json(),
                 **({"batch_processed": True} if self._has_batch_processed_column else {}),
@@ -553,14 +445,14 @@ class CheckBatchCost:
                 data=update_data,
             )
             if finalized == 0:
-                return
-            verbose_proxy_logger.info(
-                f"CheckBatchCost: marked job {job.id} as {response.status} in DB"
-            )
+                return False
+            verbose_proxy_logger.info(f"CheckBatchCost: marked job {job.id} as {response.status} in DB")
+            return True
         except Exception as db_err:
             verbose_proxy_logger.error(
                 f"CheckBatchCost: failed to mark job {job.id} as {response.status} in DB: {db_err}"
             )
+            return False
 
     @staticmethod
     def _record_error(
@@ -571,7 +463,7 @@ class CheckBatchCost:
 
     def _resolve_job_routing(
         self,
-        job: "_ManagedObjectRow",
+        job: "ManagedObjectRow",
         prom_logger: Optional["PrometheusLogger"],
     ) -> Optional[Tuple[str, str]]:
         """
@@ -602,37 +494,15 @@ class CheckBatchCost:
                 return None
             return model_id, get_batch_id_from_unified_batch_id(decoded)
 
-        if self._track_unmanaged_batch_cost:
-            from litellm.llms.bedrock.batches.transformation import (
-                BedrockBatchesConfig,
+        if not self.tracks_unmanaged_batch_cost:
+            verbose_proxy_logger.info(
+                f"Skipping job {unified_object_id} because it is not a valid unified object id"
             )
-            from litellm.llms.vertex_ai.batches.transformation import (
-                VertexAIBatchTransformation,
-            )
+            self._record_error(prom_logger, "invalid_unified_id")
+            return None
 
-            input_file_id = self._get_input_file_id(job)
-            if VertexAIBatchTransformation.is_unmanaged_gcs_batch_input_file_id(
-                input_file_id
-            ):
-                assert input_file_id is not None  # narrowed by is_unmanaged_gcs_batch_input_file_id
-                return self._resolve_unmanaged_provider_routing(
-                    job=job,
-                    prom_logger=prom_logger,
-                    llm_provider="vertex_ai",
-                    bare_model_name=VertexAIBatchTransformation.get_bare_model_name_from_gcs_file(
-                        input_file_id
-                    ),
-                )
-            if BedrockBatchesConfig.is_unmanaged_s3_batch_input_file_id(input_file_id):
-                assert input_file_id is not None  # narrowed by is_unmanaged_s3_batch_input_file_id
-                return self._resolve_unmanaged_provider_routing(
-                    job=job,
-                    prom_logger=prom_logger,
-                    llm_provider="bedrock",
-                    bare_model_name=BedrockBatchesConfig.get_bare_model_name_from_s3_file(
-                        input_file_id
-                    ),
-                )
+        unmanaged_model: Final = self._unmanaged_batch_model(job)
+        if unmanaged_model is None:
             verbose_proxy_logger.info(
                 f"Skipping job {unified_object_id}: not a recognized unmanaged batch "
                 "(no gs:// or s3:// input_file_id with an embedded model)"
@@ -640,29 +510,98 @@ class CheckBatchCost:
             self._record_error(prom_logger, "invalid_unified_id")
             return None
 
-        verbose_proxy_logger.info(
-            f"Skipping job {unified_object_id} because it is not a valid unified object id"
-        )
-        self._record_error(prom_logger, "invalid_unified_id")
-        return None
-
-    def _resolve_unmanaged_provider_routing(
-        self,
-        job: "_ManagedObjectRow",
-        prom_logger: Optional["PrometheusLogger"],
-        llm_provider: str,
-        bare_model_name: str,
-    ) -> Optional[Tuple[str, str]]:
-        deployment_id = self._get_deployment_id_for_bare_model(bare_model_name, llm_provider)
+        deployment_id: Final = self._unmanaged_batch_deployment_id(job, unmanaged_model)
         if deployment_id is None:
             verbose_proxy_logger.info(
-                f"Skipping unmanaged {llm_provider} batch {job.unified_object_id}: no {llm_provider} "
-                f"deployment configured for model {bare_model_name}"
+                f"Skipping unmanaged {unmanaged_model.llm_provider} batch {unified_object_id}: "
+                f"no {unmanaged_model.llm_provider} deployment configured for model {unmanaged_model.bare_model_name}"
             )
             self._record_error(prom_logger, "unmanaged_no_matching_deployment")
             return None
 
-        return deployment_id, job.unified_object_id
+        return deployment_id, unified_object_id
+
+    def owns_unmanaged_batch_cost(self, job: "ManagedObjectRow") -> bool:
+        if not self.tracks_unmanaged_batch_cost or job.batch_processed or job.status in UNPOLLED_BATCH_STATUSES:
+            return False
+        if _the_stale_cleanup_expires(job):
+            return False
+        unmanaged_model: Final = self._unmanaged_batch_model(job)
+        if unmanaged_model is None:
+            return False
+        deployment_id: Final = self._owning_deployment_id(job, unmanaged_model)
+        return deployment_id is not None and self._can_read_batch_output(job, unmanaged_model, deployment_id)
+
+    def _owning_deployment_id(self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel) -> str | None:
+        stored_model_id: Final = self._get_stored_model_id(job)
+        if stored_model_id is None:
+            return self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
+        return stored_model_id if self._batch_deployment_exists(stored_model_id) else None
+
+    def _deployment_file_access(self, model_id: str) -> Mapping[str, object]:
+        credentials: Final = self.llm_router.get_deployment_credentials_with_provider(model_id) or {}
+        return {**credentials, "_litellm_internal_model_credentials": MappingProxyType(dict(credentials))}
+
+    def _can_read_batch_output(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel, deployment_id: str
+    ) -> bool:
+        from litellm.llms.bedrock.common_utils import BedrockError
+
+        try:
+            self._resolve_batch_output_read(job, unmanaged_model, deployment_id)
+        except (ValueError, BedrockError):
+            return False
+        return True
+
+    def _resolve_batch_output_read(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel, deployment_id: str
+    ) -> tuple[str, str]:
+        from litellm.llms.base_llm.batches.transformation import BATCH_OUTPUT_URI_HIDDEN_PARAM
+        from litellm.llms.bedrock.batches.transformation import bedrock_batch_output_s3_prefix
+        from litellm.llms.bedrock.files.transformation import resolve_managed_s3_object
+        from litellm.llms.vertex_ai.files.transformation import VertexAIFilesConfig
+
+        file_access: Final = self._deployment_file_access(deployment_id)
+        if unmanaged_model.llm_provider == "vertex_ai":
+            return VertexAIFilesConfig().parse_gcs_uri(unmanaged_model.input_file_id, file_access)
+        stored_output_uri: Final = self._stored_text_field(job, BATCH_OUTPUT_URI_HIDDEN_PARAM)
+        if stored_output_uri is not None:
+            return resolve_managed_s3_object(stored_output_uri, file_access)
+        create_params: Final[Mapping[str, object]] = (
+            file_access if self._get_stored_model_id(job) == deployment_id else MappingProxyType({})
+        )
+        input_bucket: Final = unmanaged_model.input_file_id.removeprefix("s3://").partition("/")[0]
+        return resolve_managed_s3_object(bedrock_batch_output_s3_prefix(input_bucket, create_params), file_access)
+
+    @classmethod
+    def _unmanaged_batch_model(cls, job: "ManagedObjectRow") -> _UnmanagedBatchModel | None:
+        from litellm.llms.bedrock.batches.transformation import BedrockBatchesConfig
+        from litellm.llms.vertex_ai.batches.transformation import VertexAIBatchTransformation
+
+        input_file_id: Final = cls._get_input_file_id(job)
+        if input_file_id is None:
+            return None
+        if VertexAIBatchTransformation.is_unmanaged_gcs_batch_input_file_id(input_file_id):
+            return _UnmanagedBatchModel(
+                llm_provider="vertex_ai",
+                bare_model_name=VertexAIBatchTransformation.get_bare_model_name_from_gcs_file(input_file_id),
+                input_file_id=input_file_id,
+            )
+        if BedrockBatchesConfig.is_unmanaged_s3_batch_input_file_id(input_file_id):
+            return _UnmanagedBatchModel(
+                llm_provider="bedrock",
+                bare_model_name=BedrockBatchesConfig.get_bare_model_name_from_s3_file(input_file_id),
+                input_file_id=input_file_id,
+            )
+        return None
+
+    def _unmanaged_batch_deployment_id(
+        self, job: "ManagedObjectRow", unmanaged_model: _UnmanagedBatchModel
+    ) -> str | None:
+        stored_model_id: Final = self._get_stored_model_id(job)
+        if stored_model_id is not None and self._batch_deployment_exists(stored_model_id):
+            return stored_model_id
+        return self._get_deployment_id_for_bare_model(unmanaged_model.bare_model_name, unmanaged_model.llm_provider)
 
     def _get_deployment_id_for_bare_model(
         self, bare_model_name: str, llm_provider: str
@@ -744,7 +683,7 @@ class CheckBatchCost:
     @classmethod
     def _get_managed_file_model_name(
         cls,
-        job: "_ManagedObjectRow",
+        job: "ManagedObjectRow",
         deployment_info: "Deployment",
     ) -> Optional[str]:
         """
@@ -764,26 +703,48 @@ class CheckBatchCost:
         )
 
     @staticmethod
-    def _get_input_file_id(job: "_ManagedObjectRow") -> Optional[str]:
-        from litellm.types.utils import LiteLLMBatch
-
+    def _parse_file_object(job: "ManagedObjectRow") -> Optional[dict[str, object]]:
         file_object: Final = job.file_object
         try:
-            parsed_file_object: Final[object] = (
+            return _FILE_OBJECT_ADAPTER.validate_python(
                 json.loads(file_object) if isinstance(file_object, str) else file_object
             )
-        except (json.JSONDecodeError, ValueError):
+        except (json.JSONDecodeError, ValueError, ValidationError):
             return None
-        if not isinstance(parsed_file_object, dict):
+
+    @classmethod
+    def _stored_batch(cls, job: "ManagedObjectRow") -> Optional["LiteLLMBatch"]:
+        from litellm.types.utils import LiteLLMBatch
+
+        parsed_file_object: Final = cls._parse_file_object(job)
+        if parsed_file_object is None:
             return None
         try:
-            return LiteLLMBatch.model_validate(parsed_file_object).input_file_id
+            return LiteLLMBatch.model_validate(parsed_file_object)
         except Exception:
             return None
 
+    @classmethod
+    def _get_input_file_id(cls, job: "ManagedObjectRow") -> Optional[str]:
+        stored_batch: Final = cls._stored_batch(job)
+        return stored_batch.input_file_id if stored_batch is not None else None
+
+    @classmethod
+    def _get_stored_model_id(cls, job: "ManagedObjectRow") -> Optional[str]:
+        """The deployment that created the batch, written into file_object by the managed
+        files hook at create time. Older rows have no such key and fall back to matching
+        the bare model name against the router."""
+        return cls._stored_text_field(job, "model_id")
+
+    @classmethod
+    def _stored_text_field(cls, job: "ManagedObjectRow", field: str) -> Optional[str]:
+        parsed_file_object: Final = cls._parse_file_object(job)
+        value: Final = parsed_file_object.get(field) if parsed_file_object else None
+        return value if isinstance(value, str) and value else None
+
     async def _track_completed_batch_cost(
         self,
-        job: "_ManagedObjectRow",
+        job: "ManagedObjectRow",
         response: "LiteLLMBatch",
         model_id: str,
         batch_id: str,
@@ -799,9 +760,9 @@ class CheckBatchCost:
 
         """
         from litellm.batches.batch_utils import (
+            calculate_batch_cost_and_usage,
             count_error_file_failed_requests,
             get_file_content_as_dictionary,
-            calculate_batch_cost_and_usage,
         )
         from litellm.files.main import afile_content
         from litellm.files.types import FileContentCallOptions
@@ -921,8 +882,7 @@ class CheckBatchCost:
                         )
                     except Exception as _e:
                         verbose_proxy_logger.warning(
-                            f"CheckBatchCost: failed to create managed file ID for "
-                            f"{_file_attr}={_raw_file_id!r}: {_e}"
+                            f"CheckBatchCost: failed to create managed file ID for {_file_attr}={_raw_file_id!r}: {_e}"
                         )
 
         # Pass the deployment's router-registered pricing (litellm_params custom
@@ -951,10 +911,7 @@ class CheckBatchCost:
         error_file_failed_requests: Final = await count_error_file_failed_requests(
             response,
             custom_llm_provider=batch_file_provider,
-            litellm_params={
-                **credentials,
-                "_litellm_internal_model_credentials": MappingProxyType(dict(credentials)),
-            },
+            litellm_params=self._deployment_file_access(model_id),
         )
         batch_result: Final = (
             output_file_result
@@ -986,7 +943,7 @@ class CheckBatchCost:
                 },
                 **({"api_base": mask_api_base_credentials(deployment_api_base)} if deployment_api_base else {}),
                 "metadata": {
-                    **(await self._build_creator_attribution_metadata(job, batch_id)),
+                    **(await self._creator_attribution.batch_metadata(job, batch_id)),
                     # spend logs read the deployment identity off these metadata keys, so
                     # without them the batch cost row carries no model_id or model_group
                     "model_info": {"id": model_id},
@@ -1039,7 +996,196 @@ class CheckBatchCost:
 
         return model_name, str(llm_provider) if llm_provider else None
 
-    async def check_batch_cost(self):
+    async def _retire_unbilled_terminal_job(
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str
+    ) -> None:
+        """Persist a terminal batch that has nothing billable, then store its lines, reading its input file by the id
+        the provider reported rather than the managed id that was persisted."""
+        provider_input_file_id: Final = response.input_file_id
+        if await self._finalize_unbilled_terminal_job(job, response):
+            response.input_file_id = provider_input_file_id
+            self._store_batch_line_items_in_background(job, response, model_id, batch_id, billed=False)
+
+    def _store_batch_line_items_in_background(
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str, *, billed: bool
+    ) -> None:
+        """Store a retired batch's lines off the poll loop, one batch at a time and only between polls, so neither
+        pricing the lines nor a slow or hung bucket holds up billing or retiring the other batches. While a poll
+        cycle's worth of batches is still waiting, the lines of the next one are dropped with an error."""
+        if not litellm.batch_line_item_callbacks:
+            return
+        if len(self._line_item_stores) >= MAX_OBJECTS_PER_POLL_CYCLE:
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: {len(self._line_item_stores)} batches are still waiting to store their line items, "
+                f"so the line items of batch {batch_id} (job {job.id}) were not stored"
+            )
+            return
+        store: Final = asyncio.create_task(
+            self._store_batch_line_items_in_turn(job, response, model_id, batch_id, billed=billed)
+        )
+        self._line_item_stores.add(store)
+        store.add_done_callback(self._line_item_stores.discard)
+
+    async def _store_batch_line_items_in_turn(
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str, *, billed: bool
+    ) -> None:
+        async with self._line_item_store_turn:
+            await self._poll_idle.wait()
+            await self._store_batch_line_items(job, response, model_id, batch_id, billed=billed)
+
+    async def _store_batch_line_items(
+        self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str, *, billed: bool
+    ) -> None:
+        """Send every line of a finished batch to batch_line_item_callbacks, one part at a time. A billed batch's
+        output file is read again here, so nothing waiting for its turn holds a batch's files. Failures, including an
+        output file that can no longer be read, are logged and never raised, so the batch stays billed and retired
+        whether or not its lines were stored."""
+        if not litellm.batch_line_item_callbacks:
+            return
+        from litellm.batches.batch_line_items import (
+            BatchFileProvider,
+            BatchLineItemSource,
+            batch_line_item_parts,
+            dispatch_batch_line_items,
+            line_item_metadata,
+        )
+        from litellm.batches.batch_utils import fetch_batch_managed_file_content
+        from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
+        from litellm.litellm_core_utils.litellm_logging import (
+            deployment_pricing_model_info,
+            resolve_vertex_location_for_cost,
+        )
+
+        try:
+            deployment_info: Final = self.llm_router.get_deployment(model_id=model_id)
+            if deployment_info is None:
+                verbose_proxy_logger.error(
+                    f"CheckBatchCost: deployment {model_id} is no longer in the router, so the line items of batch "
+                    f"{batch_id} (job {job.id}) were not stored"
+                )
+                return
+            litellm_model_name: Final = deployment_info.litellm_params.model
+            model_name, llm_provider, _, _ = get_llm_provider(
+                model=litellm_model_name,
+                custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
+            )
+            cost_provider: Final = cast(BatchFileProvider, llm_provider)
+            file_access: Final = self._deployment_file_access(model_id)
+            output_content: Final = (
+                await fetch_batch_managed_file_content(
+                    response.output_file_id, custom_llm_provider=cost_provider, litellm_params=file_access
+                )
+                if billed and response.output_file_id
+                else b""
+            )
+            error_content: Final = await self._batch_file_content(response.error_file_id, cost_provider, file_access)
+            if not output_content and not error_content:
+                return
+            redact_bodies: Final = await self._creator_turned_off_message_logging(job)
+            source: Final = BatchLineItemSource(
+                batch_id=job.unified_object_id,
+                finished_at=response.completed_at
+                or response.failed_at
+                or response.expired_at
+                or response.cancelled_at
+                or response.created_at,
+                model=model_name,
+                custom_llm_provider=llm_provider,
+                cost_provider=cost_provider,
+                model_info=deployment_pricing_model_info(model_id=model_id, deployment_model=litellm_model_name),
+                metadata=line_item_metadata(await self._creator_attribution.batch_metadata(job, batch_id)),
+                vertex_location=resolve_vertex_location_for_cost(
+                    custom_llm_provider=llm_provider,
+                    litellm_params=deployment_info.litellm_params.model_dump(exclude_none=True),
+                    optional_params=None,
+                    model=model_name,
+                ),
+            )
+            input_content: Final = (
+                b""
+                if redact_bodies
+                else await self._batch_file_content(response.input_file_id, cost_provider, file_access)
+            )
+            parts: Final = batch_line_item_parts(
+                source, input_content, (output_content, error_content), BATCH_LINE_ITEMS_MAX_PART_BYTES
+            )
+            handed = 0
+            # pricing a part's lines is CPU-bound, so each part is built off the event loop
+            while (payload := await asyncio.to_thread(next, parts, None)) is not None:
+                await dispatch_batch_line_items(payload, redact_bodies=redact_bodies)
+                handed += len(payload["lines"])
+            if handed:
+                verbose_proxy_logger.info(
+                    f"CheckBatchCost: handed the {handed} line items of batch {batch_id} to batch_line_item_callbacks"
+                )
+        except Exception as error:  # noqa: BLE001  # storing the lines is best effort, the batch is already billed
+            verbose_proxy_logger.exception(
+                f"CheckBatchCost: the line items of batch {batch_id} (job {job.id}) were not stored: {error}"
+            )
+
+    @staticmethod
+    async def _batch_file_content(
+        file_id: str | None, custom_llm_provider: "BatchFileProvider", file_access: Mapping[str, object]
+    ) -> bytes:
+        """A batch file's raw JSONL, or nothing when the batch has no such file or the provider will not serve it."""
+        from litellm.batches.batch_utils import fetch_batch_managed_file_content
+
+        if not file_id:
+            return b""
+        try:
+            return await fetch_batch_managed_file_content(
+                file_id, custom_llm_provider=custom_llm_provider, litellm_params=file_access
+            )
+        except Exception as error:  # noqa: BLE001  # a missing input or error file leaves those lines out, not the rest
+            verbose_proxy_logger.warning(f"CheckBatchCost: could not read batch file {file_id}: {error}")
+            return b""
+
+    async def _creator_turned_off_message_logging(self, job: "ManagedObjectRow") -> bool:
+        """Whether the creating key's or team's logging settings turn off message logging, falling back to the
+        proxy-wide setting. A batch whose saved credential is not a virtual key's hash, such as one created under JWT
+        or OAuth2 auth or with the master key, has only its team's and the proxy's settings. A key or team that can no
+        longer be read counts as turned off."""
+        from litellm.litellm_core_utils.litellm_logging import is_valid_sha256_hash
+        from litellm.proxy._types import UserAPIKeyAuth
+        from litellm.proxy.litellm_pre_call_utils import get_dynamic_logging_metadata
+        from litellm.proxy.proxy_server import proxy_config
+        from litellm.secret_managers.main import str_to_bool
+
+        api_key: Final = getattr(job, "api_key", None)
+        team_id: Final = getattr(job, "team_id", None)
+        has_key_row: Final = api_key is not None and is_valid_sha256_hash(api_key)
+        try:
+            key_row: Final = (
+                await _token_table(self.prisma_client).find_unique(where={"token": api_key}) if has_key_row else None
+            )
+            team_row: Final = (
+                await _team_table(self.prisma_client).find_unique(where={"team_id": team_id}) if team_id else None
+            )
+        except Exception as error:
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: could not read the logging settings of batch job {job.id}'s creator, "
+                f"so its line items are stored without request and response: {error}"
+            )
+            return True
+        if (has_key_row and key_row is None) or (team_id and team_row is None):
+            return True
+        settings: Final = get_dynamic_logging_metadata(
+            UserAPIKeyAuth(metadata=_row_metadata(key_row), team_metadata=_row_metadata(team_row), team_id=team_id),
+            proxy_config,
+        )
+        callback_vars: Final = (settings.callback_vars if settings is not None else None) or {}
+        creator_setting: Final = str_to_bool(callback_vars.get("turn_off_message_logging"))
+        return creator_setting if creator_setting is not None else litellm.turn_off_message_logging is True
+
+    async def check_batch_cost(self) -> None:
+        """Run one poll cycle. Batch line items wait until it has billed and retired every batch it found."""
+        self._poll_idle.clear()
+        try:
+            await self._poll_batches()
+        finally:
+            self._poll_idle.set()
+
+    async def _poll_batches(self):
         """
         Check if the batch JOB has been tracked.
         - get all status="validating" and file_purpose="batch" jobs
@@ -1047,8 +1193,11 @@ class CheckBatchCost:
         - if not, return False
         - if so, return True
         """
+        from litellm.proxy.openai_files_endpoints.common_utils import created_batch_endpoint
+
         try:
             from litellm.integrations.prometheus import PrometheusLogger
+
             prom_logger = PrometheusLogger.get_instance()
         except Exception as e:
             verbose_proxy_logger.error(f"CheckBatchCost: could not get Prometheus logger: {e}")
@@ -1075,16 +1224,10 @@ class CheckBatchCost:
                 # already prevents reprocessing finished batches.
                 jobs = await self._find_jobs(
                     where={
+                        **self._polled_unified_ids(),
                         "file_purpose": "batch",
                         "batch_processed": False,
-                        "status": {
-                            "not_in": [
-                                "failed",
-                                "expired",
-                                "cancelled",
-                                "stale_expired",
-                            ]
-                        },
+                        "status": {"not_in": list(UNPOLLED_BATCH_STATUSES)},
                     },
                 )
                 self.batch_processed_support_confirmed = True
@@ -1102,8 +1245,7 @@ class CheckBatchCost:
         for job in jobs:
             routing = self._resolve_job_routing(job, prom_logger)
             if routing is None:
-                if self._has_unified_id_without_model(job):
-                    await self._retire_job(job, "unified object id has no model id")
+                await self._set_aside_unroutable_job(job)
                 continue
             model_id, batch_id = routing
 
@@ -1130,11 +1272,10 @@ class CheckBatchCost:
                     await self._retire_job(job, f"batch {batch_id} no longer exists at the provider")
                 continue
 
+            response.endpoint = created_batch_endpoint(response, self._stored_batch(job))
+
             ## RETRIEVE THE BATCH JOB OUTPUT FILE
-            if (
-                response.status in PROVIDER_TERMINAL_BATCH_STATUSES
-                and response.output_file_id is not None
-            ):
+            if response.status in PROVIDER_TERMINAL_BATCH_STATUSES and response.output_file_id is not None:
                 try:
                     tracked = await self._track_completed_batch_cost(
                         job=job,
@@ -1151,7 +1292,7 @@ class CheckBatchCost:
                             f"CheckBatchCost: output file {response.output_file_id} of batch {batch_id} "
                             f"does not exist at the provider; retiring job {job.id} unbilled"
                         )
-                        await self._finalize_unbilled_terminal_job(job, response)
+                        await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
                         continue
                     verbose_proxy_logger.error(
                         f"CheckBatchCost: failed to track cost for batch {batch_id} "
@@ -1178,6 +1319,8 @@ class CheckBatchCost:
                         verbose_proxy_logger.error(
                             f"CheckBatchCost: failed to mark job {job.id} complete in DB: {db_err}"
                         )
+                        continue
+                self._store_batch_line_items_in_background(job, response, model_id, batch_id, billed=True)
 
             elif response.status in PROVIDER_TERMINAL_BATCH_STATUSES:
                 from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -1190,7 +1333,7 @@ class CheckBatchCost:
                         f"has not appeared yet; leaving job {job.id} for the next poll cycle"
                     )
                     continue
-                await self._finalize_unbilled_terminal_job(job, response)
+                await self._retire_unbilled_terminal_job(job, response, model_id, batch_id)
 
         # Record polling run metrics (always, even if nothing was processed)
         if prom_logger:

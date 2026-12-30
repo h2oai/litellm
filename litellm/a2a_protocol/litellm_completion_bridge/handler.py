@@ -10,20 +10,26 @@ A2A Streaming Events (in order):
 4. Status update (kind: "status-update") - Final status "completed" with final=true
 """
 
+import datetime
+import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
+from types import MappingProxyType
 from typing import Any, Final
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.a2a_protocol.card_resolver import AGENT_CARD_PATH_PARAM
+from litellm.a2a_protocol.card_resolver import A2A_PROTOCOL_VERSION_PARAM, AGENT_CARD_PATH_PARAM
 from litellm.a2a_protocol.litellm_completion_bridge.transformation import (
     A2ACompletionBridgeTransformation,
     A2AStreamingContext,
 )
 from litellm.a2a_protocol.providers.config_manager import A2AProviderConfigManager
+from litellm.constants import A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS
 from litellm.interactions.agents.utils import merge_agent_headers
+from litellm.litellm_core_utils.per_call_pricing import per_call_model_info
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import CustomPricingLiteLLMParams, ModelInfo, ModelResponse
+from litellm.utils import Rules, function_setup
 
 # litellm_params key carrying the authenticated principal (hashed virtual key) so
 # A2A provider configs can scope provider-side state (e.g. LangFlow session memory)
@@ -38,9 +44,42 @@ _AGENT_ONLY_PARAMS: Final = frozenset(
         "agent_id",
         "agent_card_params",
         AGENT_CARD_PATH_PARAM,
+        A2A_PROTOCOL_VERSION_PARAM,
         A2A_USER_API_KEY_HASH_PARAM,
     }
 )
+_CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+
+
+def bridge_model_name(litellm_params: Mapping[str, object]) -> str:
+    """The litellm model string a bridge agent completes with: ``<custom_llm_provider>/<model>``.
+
+    A provider bridged on chat names a real upstream endpoint with ``model``, so a missing one stays empty for that
+    provider to reject or ignore instead of becoming a made-up ``agent`` endpoint.
+    """
+    custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
+    default_model: Final = "" if custom_llm_provider in A2A_CHAT_COMPLETION_BRIDGE_PROVIDERS else "agent"
+    configured_model: Final = litellm_params.get("model")
+    model: Final = configured_model if isinstance(configured_model, str) else default_model
+    if not custom_llm_provider or model.startswith(f"{custom_llm_provider}/"):
+        return model
+    return f"{custom_llm_provider}/{model}"
+
+
+def agent_completion_kwargs(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """The agent's litellm_params that are valid litellm.acompletion kwargs (api_key, api_base, ...)."""
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in litellm_params.items()
+            if key not in ("model", "custom_llm_provider") and key not in _AGENT_ONLY_PARAMS
+        }
+    )
+
+
+def _agent_price_entry(litellm_params: Mapping[str, object]) -> ModelInfo | None:
+    custom_llm_provider, _, model = bridge_model_name(litellm_params).partition("/")
+    return per_call_model_info(model, custom_llm_provider, agent_completion_kwargs(litellm_params), "chat")
 
 
 class A2ACompletionBridgeHandler:
@@ -63,16 +102,7 @@ class A2ACompletionBridgeHandler:
         # Transform A2A message to OpenAI format
         openai_messages: Final = A2ACompletionBridgeTransformation.a2a_message_to_openai_messages(message)
 
-        # Get completion params
-        custom_llm_provider: Final = litellm_params.get("custom_llm_provider")
-        model: Final[str] = litellm_params.get("model", "agent")
-
-        # Build full model string if provider specified
-        # Skip prepending if model already starts with the provider prefix
-        if custom_llm_provider and not model.startswith(f"{custom_llm_provider}/"):
-            full_model = f"{custom_llm_provider}/{model}"
-        else:
-            full_model = model
+        full_model: Final = bridge_model_name(litellm_params)
 
         if stream:
             verbose_logger.info("A2A completion bridge streaming: model=%s, api_base=%s", full_model, api_base)
@@ -86,13 +116,13 @@ class A2ACompletionBridgeHandler:
             "api_base": api_base,
             "stream": stream,
         }
-        # Add litellm_params (contains api_key, client_id, client_secret, tenant_id, etc.)
-        litellm_params_to_add: Final = {
-            k: v
-            for k, v in litellm_params.items()
-            if k not in ("model", "custom_llm_provider") and k not in _AGENT_ONLY_PARAMS
-        }
-        completion_params.update(litellm_params_to_add)
+        completion_params.update(
+            {
+                key: value
+                for key, value in agent_completion_kwargs(litellm_params).items()
+                if key not in _CUSTOM_PRICING_PARAMS
+            }
+        )
         # Apply forward metadata AFTER the litellm_params merge so the helper
         # sees any agent-owner-configured ``extra_body.metadata`` and can keep
         # those keys authoritative over the client-supplied A2A metadata.
@@ -111,11 +141,25 @@ class A2ACompletionBridgeHandler:
         return completion_params
 
     @staticmethod
-    async def _acompletion(completion_params: Mapping[str, object]) -> ModelResponse | CustomStreamWrapper:
+    async def _acompletion(
+        completion_params: Mapping[str, object], litellm_params: Mapping[str, object]
+    ) -> ModelResponse | CustomStreamWrapper:
         acompletion_fn: Final[Callable[..., Coroutine[object, object, ModelResponse | CustomStreamWrapper]]] = vars(
             litellm
         )["acompletion"]
-        return await acompletion_fn(**completion_params)
+        price_entry: Final = _agent_price_entry(litellm_params)
+        if price_entry is None:
+            return await acompletion_fn(**completion_params)
+        setup_params: Final[Mapping[str, object]] = {"litellm_call_id": str(uuid.uuid4()), **completion_params}
+        logging_obj, call_params = function_setup(
+            "acompletion",
+            Rules(),
+            datetime.datetime.now(),  # noqa: DTZ005  # naive to match the logging pipeline's end_time
+            is_async_call=True,
+            **setup_params,
+        )
+        logging_obj.bill_as_a2a_agent(agent_id=None, cost_per_query=None, price_entry=price_entry)
+        return await acompletion_fn(**{**call_params, "litellm_logging_obj": logging_obj})
 
     @staticmethod
     async def handle_non_streaming(
@@ -168,7 +212,7 @@ class A2ACompletionBridgeHandler:
         )
 
         # Call litellm.acompletion
-        response: Final = await A2ACompletionBridgeHandler._acompletion(completion_params)
+        response: Final = await A2ACompletionBridgeHandler._acompletion(completion_params, litellm_params)
 
         # Transform response to A2A format
         a2a_response: Final = A2ACompletionBridgeTransformation.openai_response_to_a2a_response(
@@ -259,7 +303,7 @@ class A2ACompletionBridgeHandler:
         yield working_event
 
         # Call litellm.acompletion with streaming
-        response: Final = await A2ACompletionBridgeHandler._acompletion(completion_params)
+        response: Final = await A2ACompletionBridgeHandler._acompletion(completion_params, litellm_params)
 
         # 3. Accumulate content and emit artifact update
         accumulated_text = ""

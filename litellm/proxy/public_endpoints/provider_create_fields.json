@@ -1,5 +1,23 @@
 [
   {
+    "provider": "SCALEDOWN",
+    "provider_display_name": "ScaleDown",
+    "litellm_provider": "scaledown",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "scaledown/summarize"
+  },
+  {
     "provider": "AIML",
     "provider_display_name": "AI/ML API",
     "litellm_provider": "aiml",
@@ -749,6 +767,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "Bespoke",
+    "provider_display_name": "Bespoke Nimble",
+    "litellm_provider": "bespoke",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": "On Ollama, pick bespoke/nimble as the model",
+        "required": true,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "bespoke/nimble"
+  },
+  {
     "provider": "BYTEZ",
     "provider_display_name": "Bytez",
     "litellm_provider": "bytez",
@@ -1014,6 +1060,34 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "CORALBRICKS",
+    "provider_display_name": "CoralBricks",
+    "litellm_provider": "coralbricks",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://inference.coralbricks.ai/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "coralbricks/glm-5.3-fast"
   },
   {
     "provider": "CORTECS",
@@ -1657,9 +1731,47 @@
         "field_type": "password",
         "options": null,
         "default_value": null
+      },
+      {
+        "key": "github_copilot_host",
+        "label": "GitHub host",
+        "placeholder": "github.com",
+        "tooltip": "Leave empty for github.com. For GHE.com data residency enter your SUBDOMAIN.ghe.com host",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "Gnani",
+    "provider_display_name": "Gnani",
+    "litellm_provider": "gnani",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.vachana.ai",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Gnani API Key",
+        "placeholder": null,
+        "tooltip": "Supports Prisma v3 and v2.5 Speech-to-Text on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "gnani/prisma-v3.0"
   },
   {
     "provider": "Google_AI_Studio",
@@ -1716,6 +1828,38 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "Gradium",
+    "provider_display_name": "Gradium",
+    "litellm_provider": "gradium",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": "Gradium endpoint. Use api.gradium.ai to route to the closest region.",
+        "required": true,
+        "field_type": "select",
+        "options": [
+          "https://api.gradium.ai",
+          "https://eu.api.gradium.ai",
+          "https://us.api.gradium.ai"
+        ],
+        "default_value": "https://api.gradium.ai"
+      }
+    ],
+    "default_model_placeholder": "gradium/default"
   },
   {
     "provider": "Groq",
@@ -1882,6 +2026,34 @@
       }
     ],
     "default_model_placeholder": "jina_ai/"
+  },
+  {
+    "provider": "Laya",
+    "provider_display_name": "Laya",
+    "litellm_provider": "laya",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "laya/english"
   },
   {
     "provider": "LAMBDA_AI",
@@ -2134,6 +2306,84 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "MICROSOFT_365_COPILOT",
+    "provider_display_name": "Microsoft 365 Copilot",
+    "litellm_provider": "microsoft_365_copilot",
+    "credential_fields": [
+      {
+        "key": "token_exchange_endpoint",
+        "label": "Token Endpoint URL",
+        "placeholder": "https://login.microsoftonline.com/<tenant-id>/oauth2/v2.0/token",
+        "tooltip": "Your IdP's OAuth 2.0 token endpoint. For Microsoft 365 Copilot this must be Microsoft Entra.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "token_exchange_profile",
+        "label": "Exchange Grant",
+        "placeholder": null,
+        "tooltip": "jwt_bearer_obo: on-behalf-of with the JWT bearer grant (Microsoft Entra). rfc8693: standard OAuth 2.0 token exchange.",
+        "required": false,
+        "field_type": "select",
+        "options": ["jwt_bearer_obo", "rfc8693"],
+        "default_value": "jwt_bearer_obo"
+      },
+      {
+        "key": "client_id",
+        "label": "Client ID",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "client_secret",
+        "label": "Client Secret",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "token_exchange_scope",
+        "label": "Scope",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": "https://graph.microsoft.com/.default"
+      },
+      {
+        "key": "token_exchange_audience",
+        "label": "Audience",
+        "placeholder": null,
+        "tooltip": "Optional. Sent only with the rfc8693 grant.",
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "Delegated Access Token",
+        "placeholder": null,
+        "tooltip": null,
+        "required": false,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "microsoft_365_copilot/chat"
   },
   {
     "provider": "MistralAI",
@@ -2800,6 +3050,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "PERPLEXITY_ORCHESTRATOR",
+    "provider_display_name": "Perplexity Orchestrator",
+    "litellm_provider": "perplexity_orchestrator",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.perplexity.ai/orchestrator/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "perplexity_orchestrator/anthropic/claude-sonnet-5-5"
+  },
+  {
     "provider": "PETALS",
     "provider_display_name": "Petals",
     "litellm_provider": "petals",
@@ -2966,6 +3244,34 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "RESETDATA",
+    "provider_display_name": "ResetData",
+    "litellm_provider": "resetdata",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.resetdata.ai/api/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "resetdata/zai/glm-5.3"
   },
   {
     "provider": "RUNWAYML",
@@ -3142,6 +3448,34 @@
       }
     ],
     "default_model_placeholder": "scx-ai/GLM-5.2"
+  },
+  {
+    "provider": "INFERENCEAPIS",
+    "provider_display_name": "Inference APIs",
+    "litellm_provider": "inferenceapis",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://api.inferenceapis.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "inferenceapis/deepseek-ai/DeepSeek-V4-Flash"
   },
   {
     "provider": "Snowflake",
@@ -3768,6 +4102,24 @@
       }
     ],
     "default_model_placeholder": "gpt-3.5-turbo"
+  },
+  {
+    "provider": "ZOOM_AI",
+    "provider_display_name": "Zoom AI Services",
+    "litellm_provider": "zoom_ai",
+    "credential_fields": [
+      {
+        "key": "api_key",
+        "label": "Zoom AI Services API Key",
+        "placeholder": null,
+        "tooltip": "Get your credentials at https://www.zoom.ai/. Supports Zoom Scribe Fast on /v1/audio/transcriptions.",
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "zoom_ai/zoom-scribe-en"
   },
   {
     "provider": "CURSOR",

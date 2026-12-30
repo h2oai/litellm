@@ -109,7 +109,11 @@ async function pickAuthMethod(
   dialog: Locator,
   label: string,
 ): Promise<void> {
-  await pickOption(page, dialog.locator("#anthropic_auth_method"), label);
+  await pickOption(
+    page,
+    dialog.getByRole("combobox", { name: "Authentication:", exact: true }),
+    label,
+  );
 }
 
 async function pickIdentitySource(
@@ -142,9 +146,7 @@ async function openAddCredentialDialog(
     .click();
   const dialog = page.getByRole("dialog", { name: "Add New Credential" });
   await expect(dialog).toBeVisible();
-  await dialog
-    .getByPlaceholder("Enter a friendly name for these credentials")
-    .fill(name);
+  await dialog.getByLabel("Credential Name:", { exact: true }).fill(name);
   await pickProvider(page, dialog, ANTHROPIC_LABEL);
   await pickAuthMethod(page, dialog, FEDERATION_BADGE);
   return dialog;
@@ -157,10 +159,20 @@ async function openEditDialog(
   await expect(page.getByText(UPDATED_TOAST)).toHaveCount(0);
   const row = page.locator("tr", { hasText: name });
   await expect(row).toBeVisible({ timeout: 15_000 });
-  await row.getByTestId(`credential-actions-${name}`).click();
-  await page.getByTestId("credential-action-edit").click();
+  const actions = row.getByTestId(`credential-actions-${name}`);
+  const edit = page.getByTestId("credential-action-edit");
   const dialog = page.getByRole("dialog", { name: "Edit Credential" });
-  await expect(dialog).toBeVisible();
+  await expect(async () => {
+    if (await dialog.isVisible()) return;
+    if (!(await edit.isVisible())) await actions.click({ timeout: 1_000 });
+    await edit.click({ timeout: 1_000 });
+    await expect(dialog).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 15_000 });
+  const credentialNameField = dialog.getByLabel("Credential Name:", {
+    exact: true,
+  });
+  await expect(credentialNameField).toHaveValue(name);
+  await expect(credentialNameField).toBeDisabled();
   return dialog;
 }
 
@@ -637,11 +649,14 @@ test("a proxy admin saves a federation credential from the Add Model tab and the
     const provider = dialog.getByPlaceholder("Select a provider");
     await expect(provider).toHaveValue(ANTHROPIC_LABEL);
     await expect(provider).toBeDisabled();
-    await expect(dialog.locator("#anthropic_auth_method")).toContainText(
-      FEDERATION_BADGE,
-    );
+    await expect(
+      dialog.getByRole("combobox", {
+        name: "Authentication:",
+        exact: true,
+      }),
+    ).toContainText(FEDERATION_BADGE);
     await dialog
-      .getByPlaceholder("Enter a friendly name for these credentials")
+      .getByLabel("Credential Name:", { exact: true })
       .fill(credentialName);
     await fillFields(dialog, {
       ...ids,

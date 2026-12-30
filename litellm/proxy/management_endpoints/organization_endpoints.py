@@ -32,6 +32,7 @@ from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
+from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
     can_user_call_model,
@@ -47,7 +48,7 @@ from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
 )
-from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity
+from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _set_object_metadata_field,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -60,6 +61,7 @@ from litellm.proxy.management_helpers.object_permission_utils import (
     prepare_object_permission_upsert,
     reject_ambiguous_mcp_tool_permission_keys,
 )
+from litellm.proxy.management_helpers.ptu_share_guard import raise_if_teams_hold_ptu_shares
 from litellm.proxy.management_helpers.utils import (
     get_new_internal_user_defaults,
     management_endpoint_wrapper,
@@ -654,10 +656,12 @@ async def resolve_organization_daily_activity_scope(
     )
 
     organization_table: Final = _table(OrganizationRepository(prisma_client))
-    organization_rows: Final = (
-        await find_many_in(organization_table, "organization_id", resolved_organization_ids)
+    organization_rows: Final = await unless_database_fails(
+        find_many_in(organization_table, "organization_id", resolved_organization_ids)
         if resolved_organization_ids is not None
-        else await organization_table.find_many(where={})
+        else organization_table.find_many(where={}),
+        (),
+        "its organization aliases",
     )
     metadata: Final = MappingProxyType(
         {
@@ -687,8 +691,11 @@ async def _set_object_permission(
             existing_mcp_tool_permissions=None,
             prisma_client=prisma_client,
         )
+        permission_fields: Final = data.object_permission.model_dump(exclude_none=True)
+        if data.object_permission.mcp_tool_permissions is not None:
+            permission_fields["mcp_tool_permissions"] = safe_dumps(data.object_permission.mcp_tool_permissions)
         created_object_permission: Final = await _table(ObjectPermissionRepository(prisma_client)).create(
-            data=data.object_permission.model_dump(exclude_none=True),
+            data=permission_fields,
         )
         del data.object_permission
         return created_object_permission.object_permission_id
@@ -1025,7 +1032,7 @@ async def delete_organization(
 
     - organization_ids: List[str] - The organization ids to delete.
     """
-    from litellm.proxy.proxy_server import prisma_client, proxy_logging_obj, user_api_key_cache
+    from litellm.proxy.proxy_server import llm_router, prisma_client, proxy_logging_obj, user_api_key_cache
 
     if prisma_client is None:
         raise HTTPException(
@@ -1038,6 +1045,11 @@ async def delete_organization(
             status_code=401,
             detail={"error": "Only proxy admins can delete organizations"},
         )
+
+    teams_in_deleted_orgs: Final = await find_many_in(
+        _table(TeamRepository(prisma_client)), "organization_id", data.organization_ids
+    )
+    raise_if_teams_hold_ptu_shares(tuple(team.team_id for team in teams_in_deleted_orgs), llm_router)
 
     deleted_orgs: Final = []
     for organization_id in data.organization_ids:

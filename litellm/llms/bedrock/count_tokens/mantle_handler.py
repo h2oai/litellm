@@ -52,7 +52,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
     ) -> dict[str, JsonValue]:
         try:
             request: Final = _COUNT_REQUEST.validate_python(request_data)
-            aws_region_name: Final = self._get_aws_region_name(
+            aws_region_name: Final = self.get_aws_region_name(
                 optional_params=litellm_params, model=resolved_model, model_id=None
             )
             endpoint_url: Final = self.get_mantle_count_tokens_endpoint(aws_region_name)
@@ -61,6 +61,7 @@ class BedrockMantleCountTokensHandler(BaseAWSLLM):
                 messages=request["messages"],
                 tools=request.get("tools"),
                 system=request.get("system"),
+                custom_llm_provider="bedrock_mantle",
             )
             verbose_logger.debug("Making bedrock-mantle count_tokens request to: %s", endpoint_url)
             api_key: Final = litellm_params.get("api_key")

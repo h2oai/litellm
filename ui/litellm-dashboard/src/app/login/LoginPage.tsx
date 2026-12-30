@@ -3,7 +3,13 @@
 import { useLogin } from "@/app/(dashboard)/hooks/login/useLogin";
 import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
 import LoadingScreen from "@/components/common_components/LoadingScreen";
-import { exchangeLoginCode, getProxyBaseUrl, switchToWorkerUrl } from "@/components/networking";
+import {
+  exchangeLoginCode,
+  getProxyBaseUrl,
+  getRuntimeBackendBaseUrl,
+  getUiPageUrl,
+  switchToWorkerUrl,
+} from "@/components/networking";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { PasswordInput } from "@/components/shared/PasswordInput";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -118,9 +124,9 @@ function LoginPageContent() {
     const rawToken = getCookieFromDocument("token");
     if (rawToken && !isJwtExpired(rawToken)) {
       // User already logged in - redirect to return URL or default
-      const returnUrl = consumeReturnUrl();
+      const returnUrl = consumeReturnUrl(getRuntimeBackendBaseUrl());
       if (returnUrl) {
-        router.replace(returnUrl);
+        router.replace(getUiPageUrl(returnUrl, true));
       } else {
         router.replace("/ui");
       }
@@ -134,7 +140,7 @@ function LoginPageContent() {
       if (returnUrl && isValidReturnUrl(returnUrl)) {
         ssoUrl += `?redirect_to=${encodeURIComponent(returnUrl)}`;
       }
-      router.push(ssoUrl);
+      window.location.assign(ssoUrl);
       return;
     }
 
@@ -159,11 +165,11 @@ function LoginPageContent() {
             router.push("/ui/?login=success");
           } else {
             // Normal (non-control-plane) login — follow the server's redirect
-            const returnUrl = consumeReturnUrl();
+            const returnUrl = consumeReturnUrl(getRuntimeBackendBaseUrl());
             if (returnUrl) {
-              router.push(returnUrl);
+              router.push(getUiPageUrl(returnUrl, true));
             } else {
-              router.push(data.redirect_url);
+              router.push(getUiPageUrl(data.redirect_url, true));
             }
           }
         },
@@ -339,7 +345,7 @@ function LoginPageContent() {
                         // include return_to so the callback redirects back here
                         const ssoBase = selectedWorker?.url ?? getProxyBaseUrl();
                         const returnTo = encodeURIComponent(getLoginUrl(window.location.origin));
-                        router.push(`${ssoBase}/sso/key/generate?return_to=${returnTo}`);
+                        window.location.assign(`${ssoBase}/sso/key/generate?return_to=${returnTo}`);
                       }}
                       className="w-full"
                     >

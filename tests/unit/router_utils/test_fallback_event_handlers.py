@@ -1,20 +1,29 @@
 import asyncio
 import importlib
 import json
+import threading
 from collections.abc import AsyncIterator
 from datetime import datetime, timedelta
+from io import BytesIO
 from types import MappingProxyType
 from typing import Any, Final, Literal, NoReturn
 from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+import respx
 
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils import get_llm_provider_logic
-from litellm.router_utils.cooldown_handlers import mark_advisor_orchestration_failure
+from litellm.exceptions import UnresolvablePreviousResponseError
+from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.gemini.empty_image_response import ImageRefusalError
+from litellm.proxy.utils import _failure_fields_to_lift
+from litellm.responses.litellm_completion_transformation.transformation import previous_response_not_found
+from litellm.responses.utils import ResponsesAPIRequestUtils
+from litellm.router_utils.cooldown_handlers import async_get_cooldown_deployments, mark_advisor_orchestration_failure
 from litellm.router_utils.fallback_event_handlers import (
     MID_STREAM_FALLBACK_CONTROLS_KEY,
     PRE_ROUTING_SELECTED_MODEL_KEY,
@@ -28,6 +37,7 @@ from litellm.router_utils.fallback_event_handlers import (
     fallback_attempt_key,
     get_fallback_model_group,
     get_pre_routing_selection,
+    is_bad_request_without_fallback,
     log_failure_fallback_event,
     log_success_fallback_event,
     mid_stream_fallback_snapshot_kwargs,
@@ -37,7 +47,10 @@ from litellm.router_utils.fallback_event_handlers import (
     routed_deployment_id,
     run_async_fallback,
 )
+from litellm.router_utils.router_callbacks.track_deployment_metrics import get_deployment_failures_for_current_minute
+from litellm.types.router import AllowedFailsPolicy, FallbackSkipReason, SkippedFallbackTarget
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
+from tests.fake_openai_endpoint import FAKE_OPENAI_API_BASE
 from typing import Dict
 import os
 
@@ -121,6 +134,85 @@ async def test_run_async_fallback_raises_when_all_fallbacks_fail():
             fallback_depth=0,
             include_fallback_errors=True,
         )
+
+
+_PROVIDER_HELD_RESPONSE_ID: Final = ResponsesAPIRequestUtils._build_responses_api_response_id(
+    custom_llm_provider="openai", model_id="native-primary-1", response_id="resp_turn_one"
+)
+
+
+class RefusingFallbackRouter:
+    fallback_access_check = None
+    fallback_budget_check = None
+
+    def __init__(self, previous_response_id: str) -> None:
+        self.previous_response_id: Final = previous_response_id
+        self.attempted_model_groups: tuple[object, ...] = ()
+
+    def log_retry(self, kwargs: dict[str, object], e: Exception) -> dict[str, object]:
+        return kwargs
+
+    async def async_function_with_fallbacks(self, *args: object, **kwargs: object) -> StreamingWrapper:
+        self.attempted_model_groups = (*self.attempted_model_groups, kwargs.get("model"))
+        if kwargs.get("model") == "bridged-hop":
+            raise previous_response_not_found((self.previous_response_id,), "gpt-5.4-mini", "openai")
+        if kwargs.get("model") == "failing-fallback":
+            raise litellm.InternalServerError("fallback failed", "openai", "gpt-5.4-mini")
+        return StreamingWrapper()
+
+
+async def _walk(router: RefusingFallbackRouter, fallback_model_group: list[str]) -> object:
+    return await run_async_fallback(
+        litellm_router=router,
+        fallback_model_group=fallback_model_group,
+        original_model_group="native-primary",
+        original_exception=litellm.InternalServerError("upstream failed", "openai", "gpt-5.4-mini"),
+        max_fallbacks=3,
+        fallback_depth=0,
+        model="native-primary",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "previous_response_id",
+    [
+        ResponsesAPIRequestUtils._build_responses_api_response_id(
+            custom_llm_provider="gemini", model_id="bridged-1", response_id="ZJ8uaPqXOd2N1PIPrIK6sQk"
+        ),
+        ResponsesAPIRequestUtils._build_responses_api_response_id(
+            custom_llm_provider="azure_ai", model_id="bridged-1", response_id="chatcmpl-turn-one"
+        ),
+    ],
+    ids=["gemini-turn-the-chat-bridge-answered", "azure-turn-the-chat-bridge-answered"],
+)
+async def test_a_follow_up_refused_on_a_fallback_ends_the_walk_before_the_next_group(previous_response_id: str):
+    router: Final = RefusingFallbackRouter(previous_response_id)
+
+    with pytest.raises(UnresolvablePreviousResponseError):
+        await _walk(router, ["bridged-hop", "native-fallback"])
+
+    assert router.attempted_model_groups == ("bridged-hop",)
+
+
+@pytest.mark.asyncio
+async def test_a_fallback_that_cannot_rebuild_a_response_a_provider_holds_hands_it_to_the_next_group():
+    router: Final = RefusingFallbackRouter(_PROVIDER_HELD_RESPONSE_ID)
+
+    response: Final = await _walk(router, ["bridged-hop", "native-fallback"])
+
+    assert isinstance(response, StreamingWrapper)
+    assert router.attempted_model_groups == ("bridged-hop", "native-fallback")
+
+
+@pytest.mark.asyncio
+async def test_a_walk_that_fails_after_a_refusal_answers_with_the_last_fallbacks_error():
+    router: Final = RefusingFallbackRouter(_PROVIDER_HELD_RESPONSE_ID)
+
+    with pytest.raises(litellm.InternalServerError, match="fallback failed"):
+        await _walk(router, ["bridged-hop", "failing-fallback"])
+
+    assert router.attempted_model_groups == ("bridged-hop", "failing-fallback")
 
 
 class RecordingRouter:
@@ -890,6 +982,46 @@ class TestTriggerCooldownForFailedDeployment:
 
             mock_set_cooldown.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "refusal",
+        [
+            pytest.param(
+                previous_response_not_found(("resp_unknown",), "gpt-5.4-mini", "openai"), id="litellm-refusal"
+            ),
+            pytest.param(
+                litellm.BadRequestError(
+                    message="Previous response with id 'resp_gone' not found.",
+                    model="gpt-5.4-mini",
+                    llm_provider="openai",
+                    body={
+                        "type": "invalid_request_error",
+                        "param": "previous_response_id",
+                        "code": "previous_response_not_found",
+                        "message": "Previous response with id 'resp_gone' not found.",
+                    },
+                ),
+                id="provider-400-naming-the-previous-response",
+            ),
+        ],
+    )
+    def test_a_refused_follow_up_does_not_count_toward_the_fallback_deployments_failures(
+        self, refusal: litellm.BadRequestError
+    ):
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "bridged-fallback",
+                    "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake-api-key"},
+                    "model_info": {"id": "fallback-deployment"},
+                }
+            ]
+        )
+        refusal.failed_deployment_id = "fallback-deployment"
+
+        _trigger_cooldown_for_failed_deployment(litellm_router=router, kwargs={}, exception=refusal)
+
+        assert get_deployment_failures_for_current_minute(router, "fallback-deployment") == 0
+
     def test_uses_deployment_litellm_params_cooldown_time_override(self):
         mock_router = MagicMock()
         mock_router.cooldown_time = 300.0
@@ -1030,7 +1162,12 @@ class TestTriggerCooldownForFailedDeployment:
                     "model_name": "fallback-model",
                     "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-fake"},
                     "model_info": {"id": "fallback-deployment"},
-                }
+                },
+                {
+                    "model_name": "fallback-model",
+                    "litellm_params": {"model": "openai/gpt-5.6", "api_key": "sk-fake"},
+                    "model_info": {"id": "fallback-sibling"},
+                },
             ],
             allowed_fails=0,
             cooldown_time=60,
@@ -1095,7 +1232,8 @@ class TestRunAsyncFallbackTriggersCooldown:
             raise RuntimeError("fallback model also failed")
 
     def _logging_obj(self, has_logged_async_failure: bool) -> MagicMock:
-        logging_obj = MagicMock()
+        logging_obj = MagicMock(spec=Logging)
+        logging_obj.logs_each_attempt = False
         logging_obj.model_call_details = {"has_logged_async_failure": has_logged_async_failure}
         return logging_obj
 
@@ -1163,7 +1301,10 @@ async def test_a_stored_fallback_target_cannot_carry_a_federation_field():
     so a stored key/team/global fallback could otherwise set the workspace a federation token is
     minted for. The request itself is already forbidden to carry these, and a stored setting is
     not a more trusted source than the request."""
-    with pytest.raises(ValueError, match="server-owned workload identity federation parameter"):
+    with pytest.raises(
+        ValueError,
+        match="server-owned workload identity federation or OAuth token exchange parameter",
+    ):
         await run_async_fallback(
             litellm_router=FakeRouter(),
             fallback_model_group=[{"model": "anthropic-backup", "anthropic_federation_workspace_id": "wrkspc_other"}],
@@ -1373,9 +1514,7 @@ class TestOrderedFallbackLookupGroups:
             "smart-router",
             "requested-model",
         )
-        assert fallback_lookup_groups({"metadata": {"model_group": []}}, "requested-model") == (
-            "requested-model",
-        )
+        assert fallback_lookup_groups({"metadata": {"model_group": []}}, "requested-model") == ("requested-model",)
 
     def test_fallback_hop_resumes_the_original_groups_chain_last(self):
         from litellm.router_utils.fallback_event_handlers import fallback_lookup_groups
@@ -1412,6 +1551,19 @@ class TestHasUnattemptedFallbackTarget:
         assert has_unattempted_fallback_target(["fb1", "fb3"], {"attempted_targets": attempted}) is True
         assert has_unattempted_fallback_target(["fb1"], {}) is True
         assert has_unattempted_fallback_target(None, {}) is False
+
+
+def test_attempted_fallback_targets_deduplicates_skips_in_order_and_keeps_first_reason() -> None:
+    attempted: Final = AttemptedFallbackTargets()
+    attempted.record_skip("a", FallbackSkipReason.NOT_AUTHORIZED)
+    attempted.record_skip("a", FallbackSkipReason.NOT_AUTHORIZED)
+    attempted.record_skip("b", FallbackSkipReason.OVER_BUDGET)
+    attempted.record_skip("a", FallbackSkipReason.OVER_BUDGET)
+
+    assert attempted.skipped == (
+        SkippedFallbackTarget("a", FallbackSkipReason.NOT_AUTHORIZED),
+        SkippedFallbackTarget("b", FallbackSkipReason.OVER_BUDGET),
+    )
 
 
 def test_get_fallback_model_group_matches_provider_prefixed_key():
@@ -1534,7 +1686,11 @@ def test_mid_stream_retry_kwargs_strips_what_the_retry_wrapper_pops_and_keeps_th
 @pytest.mark.parametrize(
     "kwargs,expected",
     [
-        pytest.param({"litellm_metadata": {"attempted_retries": 2}, "metadata": {"attempted_retries": 5}}, 2, id="litellm_metadata-wins"),
+        pytest.param(
+            {"litellm_metadata": {"attempted_retries": 2}, "metadata": {"attempted_retries": 5}},
+            2,
+            id="litellm_metadata-wins",
+        ),
         pytest.param({"metadata": {"attempted_retries": 1}}, 1, id="metadata-bucket"),
         pytest.param({"litellm_metadata": {"attempted_retries": "2"}}, 0, id="string-is-not-a-count"),
         pytest.param({"litellm_metadata": {"attempted_retries": -1}}, 0, id="negative-is-not-a-count"),
@@ -1561,8 +1717,12 @@ def test_record_retry_attempt_stamps_the_bucket_the_retry_wrapper_reads():
     "kwargs,expected",
     [
         pytest.param({"litellm_metadata": {"attempted_retries": 1, "max_retries": 3}}, 3, id="committed-by-a-retry"),
-        pytest.param({"litellm_metadata": {"attempted_retries": 0, "max_retries": 3}}, None, id="stamped-before-any-retry"),
-        pytest.param({"litellm_metadata": {"attempted_retries": 1, "max_retries": "3"}}, None, id="string-is-not-a-budget"),
+        pytest.param(
+            {"litellm_metadata": {"attempted_retries": 0, "max_retries": 3}}, None, id="stamped-before-any-retry"
+        ),
+        pytest.param(
+            {"litellm_metadata": {"attempted_retries": 1, "max_retries": "3"}}, None, id="string-is-not-a-budget"
+        ),
         pytest.param({"litellm_metadata": {"attempted_retries": 1}}, None, id="no-budget"),
         pytest.param({}, None, id="no-bucket"),
     ],
@@ -1597,6 +1757,7 @@ def _vcr_outcome_gate(request, vcr):
     yield
     record_vcr_outcome(request, vcr)
 
+
 @pytest.fixture(scope="function")
 def setup_and_teardown():
     """
@@ -1616,6 +1777,7 @@ def setup_and_teardown():
     yield
     loop.close()
     asyncio.set_event_loop(None)
+
 
 REFUSAL_RESPONSE: dict[str, Any] = {
     "id": "msg_refusal",
@@ -1642,8 +1804,10 @@ OK_RESPONSE: dict[str, Any] = {
     "usage": {"input_tokens": 25, "output_tokens": 2},
 }
 
+
 def _sse(event: str, data: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n".encode()
+
 
 REFUSAL_STREAM_FRAMES: tuple[bytes, ...] = (
     _sse("message_start", {"type": "message_start", "message": {**REFUSAL_RESPONSE, "stop_reason": None}}),
@@ -1667,9 +1831,11 @@ OK_STREAM_FRAMES: tuple[bytes, ...] = (
     _sse("message_stop", {"type": "message_stop"}),
 )
 
+
 def _split_frames_mid_data_line(frames: tuple[bytes, ...]) -> tuple[bytes, ...]:
     """Split each frame's data line in half, modeling a transport chunk boundary."""
     return tuple(part for frame in frames for part in (frame[: len(frame) // 2], frame[len(frame) // 2 :]))
+
 
 class _FrameStream(httpx.AsyncByteStream):
     def __init__(self, frames: tuple[bytes, ...]) -> None:
@@ -1681,6 +1847,7 @@ class _FrameStream(httpx.AsyncByteStream):
 
     async def aclose(self) -> None:
         return None
+
 
 class FakeAnthropicUpstream:
     """Intercepts the third-party transport (httpx.AsyncClient.send): refuses on fable
@@ -1719,6 +1886,7 @@ class FakeAnthropicUpstream:
 
         return patch("httpx.AsyncClient.send", new=_send)
 
+
 FABLE_TIER = {
     "model_name": "fable-tier",
     "litellm_params": {"model": "anthropic/claude-fable-5", "api_key": "sk-test"},
@@ -1729,11 +1897,14 @@ OPUS_TARGET = {
     "litellm_params": {"model": "anthropic/claude-opus-5", "api_key": "sk-test"},
 }
 
+
 def _router(content_policy_fallbacks: list | None) -> Router:
     return Router(model_list=[FABLE_TIER, OPUS_TARGET], content_policy_fallbacks=content_policy_fallbacks)
 
+
 async def _collect(stream: AsyncIterator[bytes]) -> bytes:
     return b"".join([chunk async for chunk in stream])
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1750,6 +1921,7 @@ async def test_non_streaming_refusal_with_fallback_row_returns_fallback_response
     assert response["id"] == "msg_ok"
     assert len(fake.calls) == 2
     assert "claude-opus-5" in fake.calls[1]
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1775,6 +1947,7 @@ async def test_non_streaming_refusal_passes_through_untouched(content_policy_fal
     assert response.get("stop_details") == upstream_body.get("stop_details")
     assert len(fake.calls) == 1
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_streaming_refusal_with_fallback_row_streams_fallback_frames():
@@ -1790,6 +1963,7 @@ async def test_streaming_refusal_with_fallback_row_streams_fallback_frames():
     assert b'"refusal"' not in body
     assert b"text_delta" in body
     assert len(fake.calls) == 2
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1807,6 +1981,7 @@ async def test_streaming_refusal_split_across_chunks_still_falls_back():
     assert b"text_delta" in body
     assert len(fake.calls) == 2
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_streaming_refusal_without_fallback_row_passes_frames_through():
@@ -1822,6 +1997,7 @@ async def test_streaming_refusal_without_fallback_row_passes_frames_through():
     assert b'"stop_reason": "refusal"' in body
     assert b"stop_details" in body
     assert len(fake.calls) == 1
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1856,6 +2032,7 @@ async def test_streaming_refusal_on_routed_tier_matches_tier_keyed_row_without_i
     assert b"text_delta" in body
     assert len(fake.calls) == 2
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_caller_forged_tier_stamp_cannot_pick_the_streaming_fallback_chain():
@@ -1874,6 +2051,7 @@ async def test_caller_forged_tier_stamp_cannot_pick_the_streaming_fallback_chain
 
     assert b'"stop_reason": "refusal"' in body
     assert len(fake.calls) == 1
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1911,6 +2089,7 @@ async def test_tier_stamp_never_reaches_provider_bound_metadata():
     for body in fake.bodies:
         assert body.get("metadata") == {"user_id": "u1"}
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_record_pre_routing_selection_writes_only_the_internal_bucket():
     """The Anthropic request's own metadata field must never carry the tier stamp."""
@@ -1920,6 +2099,7 @@ def test_record_pre_routing_selection_writes_only_the_internal_bucket():
 
     assert kwargs["litellm_metadata"] == {PRE_ROUTING_SELECTED_MODEL_KEY: "tier-x"}
     assert kwargs["metadata"] == {"user_id": "u1"}
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -1944,6 +2124,7 @@ async def test_generic_only_row_recovers_safeguard_refusal(stream):
     assert len(fake.calls) == 2
     assert "claude-opus-5" in fake.calls[1]
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_configured_content_policy_list_stays_authoritative_over_generic_rows():
@@ -1962,6 +2143,7 @@ async def test_configured_content_policy_list_stays_authoritative_over_generic_r
     assert response["stop_reason"] == "refusal"
     assert len(fake.calls) == 1
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_refusal_fallback_available_arms_on_generic_rows_only_without_content_policy():
     router = Router(model_list=[FABLE_TIER, OPUS_TARGET], fallbacks=[{"tier-group": ["opus-target"]}])
@@ -1970,6 +2152,7 @@ def test_refusal_fallback_available_arms_on_generic_rows_only_without_content_po
     assert router._refusal_fallback_available("router-group", stamped) is True
     assert router._refusal_fallback_available("router-group", {}) is False
     assert router._refusal_fallback_available("router-group", {"content_policy_fallbacks": [{"other": ["x"]}]}) is False
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_chat_content_filter_gate_unchanged_by_generic_rows():
@@ -1981,6 +2164,7 @@ def test_chat_content_filter_gate_unchanged_by_generic_rows():
     response = ModelResponse(choices=[Choices(finish_reason="content_filter")])
 
     assert router._should_raise_content_policy_error(model="fable-tier", response=response, kwargs={}) is False
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
@@ -2007,6 +2191,7 @@ async def test_disable_fallbacks_returns_the_refusal_instead_of_raising(stream):
         assert body["stop_reason"] == "refusal"
     assert len(fake.calls) == 1
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 @pytest.mark.asyncio
 async def test_disable_fallbacks_beats_a_content_policy_row_too():
@@ -2026,6 +2211,7 @@ async def test_disable_fallbacks_beats_a_content_policy_row_too():
 
     assert response["stop_reason"] == "refusal"
     assert len(fake.calls) == 1
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_refusal_gate_keys_on_pre_routing_tier_stamp():
@@ -2054,12 +2240,14 @@ def test_refusal_gate_keys_on_pre_routing_tier_stamp():
         is False
     )
 
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_has_content_policy_fallback_default_fallbacks_arm():
     router = Router(model_list=[OPUS_TARGET], fallbacks=[{"*": ["opus-target"]}])
 
     assert router._has_content_policy_fallback("any-group", {}) is True
     assert router._has_content_policy_fallback("any-group", {"content_policy_fallbacks": [{"other": ["x"]}]}) is False
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_get_fallback_model_group_for_lookup_groups_orders_tier_before_requested():
@@ -2073,6 +2261,7 @@ def test_get_fallback_model_group_for_lookup_groups_orders_tier_before_requested
         fallbacks=fallbacks, lookup_groups=("tier9", "smart-router")
     ) == ["backup-b"]
     assert router._get_fallback_model_group_for_lookup_groups(fallbacks=fallbacks, lookup_groups=()) is None
+
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown")
 def test_refusal_gate_ignores_other_generic_call_types():
@@ -2264,9 +2453,7 @@ async def test_failed_fallbacks_raise_most_recent_exception(function_name):
         model="gpt-3.5-turbo",
     )
 
-    request_kwargs: Dict[str, Any] = {
-        "metadata": {"previous_models": ["gpt-3.5-turbo"]}
-    }
+    request_kwargs: Dict[str, Any] = {"metadata": {"previous_models": ["gpt-3.5-turbo"]}}
 
     if function_name == "_aembedding":
         request_kwargs["input"] = "hello this is a test for run_async_fallback"
@@ -2318,24 +2505,649 @@ class CustomTestLogger(CustomLogger):
         self.success_fallback_events = []
         self.failure_fallback_events = []
 
-    async def log_success_fallback_event(
-        self, original_model_group, kwargs, original_exception
-    ):
+    async def log_success_fallback_event(self, original_model_group, kwargs, original_exception):
         print(
             "in log_success_fallback_event for original_model_group: ",
             original_model_group,
         )
-        self.success_fallback_events.append(
-            (original_model_group, kwargs, original_exception)
-        )
+        self.success_fallback_events.append((original_model_group, kwargs, original_exception))
 
-    async def log_failure_fallback_event(
-        self, original_model_group, kwargs, original_exception
-    ):
+    async def log_failure_fallback_event(self, original_model_group, kwargs, original_exception):
         print(
             "in log_failure_fallback_event for original_model_group: ",
             original_model_group,
         )
-        self.failure_fallback_events.append(
-            (original_model_group, kwargs, original_exception)
+        self.failure_fallback_events.append((original_model_group, kwargs, original_exception))
+
+
+def create_test_router_2():
+    return Router(
+        model_list=[
+            {
+                "model_name": "gpt-3.5-turbo",
+                "litellm_params": {
+                    "model": "gpt-3.5-turbo",
+                    "api_key": os.getenv("OPENAI_API_KEY"),
+                },
+            },
+            {
+                "model_name": "gpt-4",
+                "litellm_params": {
+                    "model": "gpt-4",
+                    "api_key": "very-fake-key",
+                },
+            },
+            {
+                "model_name": "fake-openai-endpoint-2",
+                "litellm_params": {
+                    "model": "openai/fake-openai-endpoint-2",
+                    "api_key": "working-key-since-this-is-fake-endpoint",
+                    "api_base": FAKE_OPENAI_API_BASE,
+                },
+            },
+        ],
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("function_name", ["_acompletion", "_atext_completion"])
+async def test_multiple_fallbacks(function_name, respx_mock: respx.MockRouter, monkeypatch):
+    """
+    Tests that if multiple fallbacks passed:
+    - fallback 1 = bad configured deployment / failing endpoint
+    - fallback 2 = working deployment / working endpoint
+
+    Assert that:
+    - a success response is received from the working endpoint (fallback 2)
+    """
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    invalid_key = httpx.Response(
+        401,
+        json={
+            "error": {
+                "message": "Incorrect API key provided",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key",
+            }
+        },
+    )
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=invalid_key)
+    respx_mock.post("https://api.openai.com/v1/completions").mock(return_value=invalid_key)
+    respx_mock.post(f"{FAKE_OPENAI_API_BASE}/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-fake",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "fake-openai-endpoint-2",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            },
         )
+    )
+    respx_mock.post(f"{FAKE_OPENAI_API_BASE}/completions").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "cmpl-fake",
+                "object": "text_completion",
+                "created": 1700000000,
+                "model": "fake-openai-endpoint-2",
+                "choices": [{"index": 0, "text": "hi", "logprobs": None, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1, "total_tokens": 6},
+            },
+        )
+    )
+    router_2 = create_test_router_2()
+    original_function = getattr(router_2, function_name)
+
+    fallback_model_group = ["gpt-4", "fake-openai-endpoint-2"]
+    original_model_group = "gpt-3.5-turbo"
+    original_exception = Exception("Simulated error")
+
+    request_kwargs: dict[str, object] = {"metadata": {"previous_models": ["gpt-3.5-turbo"]}}
+
+    if function_name == "_aembedding":
+        request_kwargs["input"] = "hello this is a test for run_async_fallback"
+    elif function_name == "_atext_completion":
+        request_kwargs["prompt"] = "hello this is a test for run_async_fallback"
+    elif function_name == "_acompletion":
+        request_kwargs["messages"] = [{"role": "user", "content": "Hello, world!"}]
+
+    result = await run_async_fallback(
+        litellm_router=router_2,
+        original_function=original_function,
+        num_retries=1,
+        fallback_model_group=fallback_model_group,
+        original_model_group=original_model_group,
+        original_exception=original_exception,
+        max_fallbacks=5,
+        fallback_depth=0,
+        **request_kwargs,
+    )
+
+    print(result)
+
+    print(result._hidden_params)
+
+    assert result._hidden_params["api_base"] == FAKE_OPENAI_API_BASE
+
+
+def _provider_error(status_code: int) -> httpx.Response:
+    return httpx.Response(status_code=status_code, request=httpx.Request(method="POST", url="https://provider.test"))
+
+
+@pytest.mark.parametrize(
+    ("exception", "stops_fallbacks"),
+    [
+        pytest.param(
+            litellm.BadRequestError(message="Unsupported value: temperature", model="m", llm_provider="openai"),
+            True,
+            id="provider 400",
+        ),
+        pytest.param(
+            litellm.UnsupportedParamsError(
+                message="reasoning_effort is not supported", model="m", llm_provider="openai"
+            ),
+            True,
+            id="client-side rejection",
+        ),
+        pytest.param(
+            litellm.UnsupportedParamsError(message="stop is not supported"),
+            True,
+            id="client-side rejection without a provider",
+        ),
+        pytest.param(
+            litellm.BadRequestError(
+                message="Deployment ptu is reserved for another team", model="ptu", llm_provider=""
+            ),
+            False,
+            id="router-raised 400 keeps falling back",
+        ),
+        pytest.param(
+            litellm.BadRequestError(
+                message="VertexAIException BadRequestError - 403",
+                model="m",
+                llm_provider="vertex_ai",
+                response=_provider_error(403),
+            ),
+            False,
+            id="vertex 403 wrapped as BadRequestError",
+        ),
+        pytest.param(
+            litellm.PaymentRequiredError(message="insufficient credits", model="m", llm_provider="openrouter"),
+            False,
+            id="402",
+        ),
+        pytest.param(
+            litellm.ContextWindowExceededError(message="maximum context length", model="m", llm_provider="openai"),
+            False,
+            id="context window keeps its own fallbacks",
+        ),
+        pytest.param(
+            litellm.ContentPolicyViolationError(message="content_policy_violation", model="m", llm_provider="openai"),
+            False,
+            id="content policy keeps its own fallbacks",
+        ),
+        pytest.param(
+            litellm.InternalServerError(message="overloaded", model="m", llm_provider="openai"),
+            False,
+            id="500 still falls back",
+        ),
+        pytest.param(
+            previous_response_not_found((_PROVIDER_HELD_RESPONSE_ID,), "m", "openai"),
+            False,
+            id="a follow-up to a turn a provider holds keeps its fallbacks",
+        ),
+    ],
+)
+def test_is_bad_request_without_fallback_only_stops_on_a_real_400_when_the_flag_is_off(
+    exception: Exception, stops_fallbacks: bool
+) -> None:
+    assert is_bad_request_without_fallback(exception, fallback_on_unsupported_params=False) is stops_fallbacks
+    assert is_bad_request_without_fallback(exception, fallback_on_unsupported_params=True) is False
+
+
+class _FailureBillingCapture(CustomLogger):
+    billed: tuple[object, object] | None = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        assert isinstance(payload, dict)
+        self.billed = (payload.get("response_cost"), payload.get("prompt_tokens"))
+        self.logged.set()
+
+
+class _StreamCutAfterFirstEvent(httpx.AsyncByteStream):
+    def __init__(self, first_event: bytes) -> None:
+        self._first_event: Final = first_event
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._first_event
+        raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+
+_OPENAI_ROLE_CHUNK: Final = (
+    b'data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"gpt-5.4-mini",'
+    b'"choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n\n'
+)
+_ANTHROPIC_MESSAGE_START: Final = (
+    b'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message",'
+    b'"role":"assistant","model":"claude-sonnet-5-5","content":[],"stop_reason":null,"stop_sequence":null,'
+    b'"usage":{"input_tokens":1000,"output_tokens":1}}}\n\n'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("broken_model", "broken_api_base", "broken_path", "first_event"),
+    [
+        pytest.param(
+            "openai/gpt-5.4-mini",
+            "https://broken.example/v1",
+            "/chat/completions",
+            _OPENAI_ROLE_CHUNK,
+            id="cut-after-the-first-chunk",
+        ),
+        pytest.param(
+            "anthropic/claude-sonnet-5-5",
+            "https://broken.example",
+            "/v1/messages",
+            _ANTHROPIC_MESSAGE_START,
+            id="cut-before-the-first-chunk",
+        ),
+    ],
+)
+async def test_a_stream_fallback_still_bills_the_broken_stream_on_its_failure_log(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    broken_model: str,
+    broken_api_base: str,
+    broken_path: str,
+    first_event: bytes,
+) -> None:
+    capture: Final = _FailureBillingCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    sse_headers: Final = {"content-type": "text/event-stream"}
+    respx_mock.post(f"{broken_api_base}{broken_path}").mock(
+        return_value=httpx.Response(200, headers=sse_headers, stream=_StreamCutAfterFirstEvent(first_event))
+    )
+    respx_mock.post("https://backup.example/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            headers=sse_headers,
+            content=(
+                b'data: {"id":"c2","object":"chat.completion.chunk","created":1,"model":"gpt-5.4-mini",'
+                b'"choices":[{"index":0,"delta":{"role":"assistant","content":"ready"},"finish_reason":"stop"}]}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {"model": broken_model, "api_key": "sk-test", "api_base": broken_api_base},
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {
+                    "model": "openai/gpt-5.4-mini",
+                    "api_key": "sk-test",
+                    "api_base": "https://backup.example/v1",
+                },
+            },
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": "Reply with the single word: ready"}]
+    request_logging, request = litellm.utils.function_setup(
+        original_function="acompletion",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        messages=messages,
+        stream=True,
+        litellm_call_id="stream-fallback",
+    )
+
+    response: Final = await router.acompletion(**request, litellm_logging_obj=request_logging)
+    content: Final = "".join([chunk.choices[0].delta.content or "" async for chunk in response if chunk is not None])
+    await asyncio.wait_for(capture.logged.wait(), timeout=30)
+
+    assert content == "ready"
+    assert capture.billed is not None
+    billed_cost, billed_prompt_tokens = capture.billed
+    assert isinstance(billed_cost, float) and billed_cost > 0
+    assert isinstance(billed_prompt_tokens, int) and billed_prompt_tokens > 0
+
+
+@pytest.mark.asyncio
+async def test_a_client_disconnect_during_an_image_fallback_still_bills_the_refused_attempt(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    fallback_reached: Final = threading.Event()
+    client_gone: Final = threading.Event()
+
+    def hold_until_the_client_is_gone(_: httpx.Request) -> httpx.Response:
+        fallback_reached.set()
+        client_gone.wait(timeout=30)
+        return httpx.Response(500)
+
+    respx_mock.post(url__startswith="https://primary.example/").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "index": 0}],
+                "usageMetadata": {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110},
+            },
+        )
+    )
+    respx_mock.post(url__startswith="https://backup.example/").mock(side_effect=hold_until_the_client_is_gone)
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "gemini/gemini-3.1-flash-image",
+                    "api_key": "test-key",
+                    "api_base": f"https://{group}.example",
+                },
+            }
+            for group in ("primary", "backup")
+        ],
+        content_policy_fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="draw a circle",
+        litellm_call_id="image-fallback-disconnect",
+    )
+    call: Final = asyncio.create_task(
+        router.aimage_generation(
+            model="primary",
+            prompt="draw a circle",
+            litellm_logging_obj=logging_obj,
+            litellm_call_id="image-fallback-disconnect",
+        )
+    )
+    assert await asyncio.to_thread(fallback_reached.wait, 30)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    client_gone.set()
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+    lifted_again: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    usage: Final = lifted["combined_usage_object"]
+    assert isinstance(usage, litellm.Usage)
+    assert (usage.prompt_tokens, usage.completion_tokens) == (777, 333)
+    response_cost: Final = lifted["response_cost"]
+    assert isinstance(response_cost, float) and response_cost > 0
+    assert lifted_again["response_cost"] == response_cost
+
+
+def _image_request_logging(call_id: str) -> litellm.litellm_core_utils.litellm_logging.Logging:
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="draw a circle",
+        litellm_call_id=call_id,
+    )
+    logging_obj.owe_failed_attempt_on_success(
+        litellm.Usage(prompt_tokens=777, completion_tokens=333, total_tokens=1110), 0.25
+    )
+    return logging_obj
+
+
+def test_a_cancelled_request_bills_the_attempt_it_stopped_at_and_the_attempts_it_set_aside() -> None:
+    logging_obj: Final = _image_request_logging("cancelled-with-later-attempt")
+    logging_obj.record_partial_usage_for_failure(
+        litellm.Usage(prompt_tokens=5, completion_tokens=7, total_tokens=12), 0.5
+    )
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    usage: Final = lifted["combined_usage_object"]
+    assert isinstance(usage, litellm.Usage)
+    assert (usage.prompt_tokens, usage.completion_tokens) == (782, 340)
+    assert lifted["response_cost"] == 0.75
+
+
+def test_a_request_whose_success_was_logged_does_not_bill_its_set_aside_attempts_again() -> None:
+    logging_obj: Final = _image_request_logging("success-already-logged")
+    logging_obj.mark_async_success_log_enqueued()
+
+    lifted: Final = _failure_fields_to_lift({"litellm_logging_obj": logging_obj}, provider_billed=True)
+
+    assert "combined_usage_object" not in lifted
+    assert "response_cost" not in lifted
+
+
+class _SuccessBillingCapture(CustomLogger):
+    billed_cost: object = None
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = asyncio.Event()
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        assert isinstance(payload, dict)
+        self.billed_cost = payload.get("response_cost")
+        self.logged.set()
+
+
+@pytest.mark.asyncio
+async def test_a_failure_after_a_logged_fallback_success_charges_nothing_the_success_already_billed(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.hooks.proxy_track_cost_callback import failure_row_response_cost
+
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    capture: Final = _SuccessBillingCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    usage_metadata: Final = {"promptTokenCount": 777, "candidatesTokenCount": 333, "totalTokenCount": 1110}
+    respx_mock.post(url__startswith="https://primary.example/").mock(
+        return_value=httpx.Response(
+            200,
+            json={"candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "index": 0}], "usageMetadata": usage_metadata},
+        )
+    )
+    respx_mock.post(url__startswith="https://backup.example/").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1hZ2U="}}]}}
+                ],
+                "usageMetadata": usage_metadata,
+            },
+        )
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "gemini/gemini-3.1-flash-image",
+                    "api_key": "test-key",
+                    "api_base": f"https://{group}.example",
+                },
+            }
+            for group in ("primary", "backup")
+        ],
+        content_policy_fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="draw a circle",
+        litellm_call_id="served-then-rejected",
+    )
+
+    await router.aimage_generation(
+        model="primary", prompt="draw a circle", litellm_logging_obj=logging_obj, litellm_call_id="served-then-rejected"
+    )
+    await asyncio.wait_for(capture.logged.wait(), timeout=30)
+    request: Final = {"litellm_logging_obj": logging_obj}
+    lifted: Final = _failure_fields_to_lift(request, provider_billed=True)
+
+    assert isinstance(capture.billed_cost, float) and capture.billed_cost > 0
+    assert failure_row_response_cost({**request, **lifted}) == 0
+
+
+class _FailureApiBaseCapture(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.api_base_by_error: Final[dict[str, object]] = {}
+        self.unsupported_logged: Final = asyncio.Event()
+
+    async def async_log_failure_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        assert isinstance(payload, dict)
+        self.api_base_by_error[type(kwargs.get("exception")).__name__] = payload.get("api_base")
+        if isinstance(kwargs.get("exception"), litellm.UnsupportedParamsError):
+            self.unsupported_logged.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("backup_fields", "logged_api_base"),
+    [({"api_base": "https://backup.example/v1beta"}, "https://backup.example/v1beta"), ({}, "")],
+    ids=["backup_with_its_own_api_base", "backup_that_never_resolved_one"],
+)
+async def test_a_fallback_attempt_that_fails_before_sending_logs_its_own_api_base(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_fields: dict[str, str],
+    logged_api_base: str,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    capture: Final = _FailureApiBaseCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    respx_mock.post(url__startswith="https://primary.example/").mock(
+        return_value=httpx.Response(200, json={"candidates": [{"finishReason": "IMAGE_PROHIBITED_CONTENT", "index": 0}]})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "gemini/gemini-3.1-flash-image",
+                    "api_key": "test-key",
+                    "api_base": "https://primary.example/v1beta",
+                    "drop_params": True,
+                },
+            },
+            {
+                "model_name": "backup",
+                "litellm_params": {"model": "gemini/gemini-3.1-flash-image", "api_key": "test-key", **backup_fields},
+            },
+        ],
+        content_policy_fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="aimage_generation",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="draw a circle",
+        litellm_call_id="stale-api-base",
+    )
+
+    with pytest.raises(ImageRefusalError):
+        await router.aimage_generation(
+            model="primary",
+            prompt="draw a circle",
+            quality="low",
+            litellm_logging_obj=logging_obj,
+            litellm_call_id="stale-api-base",
+        )
+    await asyncio.wait_for(capture.unsupported_logged.wait(), timeout=30)
+
+    assert capture.api_base_by_error.get("UnsupportedParamsError") == logged_api_base
+
+
+async def _backup_cooled_down_after_a_failed_edit(router: Router, attempt: int, no_log: bool) -> bool:
+    call_id: Final = f"failed-edit-{attempt}"
+    logging_obj, _ = litellm.utils.function_setup(
+        original_function="aimage_edit",
+        rules_obj=litellm.utils.Rules(),
+        start_time=datetime.now(),
+        model="primary",
+        prompt="draw a circle",
+        litellm_call_id=call_id,
+    )
+    with pytest.raises(litellm.InternalServerError):
+        await router.aimage_edit(
+            model="primary",
+            prompt="draw a circle",
+            image=BytesIO(b"\x89PNG\r\n\x1a\nimage"),
+            litellm_logging_obj=logging_obj,
+            litellm_call_id=call_id,
+            no_log=no_log,
+        )
+    return "backup-id" in await async_get_cooldown_deployments(litellm_router_instance=router, parent_otel_span=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("no_log", (False, True))
+async def test_a_failed_image_edit_fallback_counts_once_toward_the_backups_allowed_fails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, no_log: bool
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post(url__startswith="https://fails.example/").mock(
+        return_value=httpx.Response(500, json={"error": {"code": 500, "message": "upstream failed"}})
+    )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "gemini/gemini-3.1-flash-image",
+                    "api_key": "test-key",
+                    "api_base": "https://fails.example",
+                },
+                "model_info": {"id": f"{group}-id"},
+            }
+            for group in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+        retry_after=0,
+        allowed_fails_policy=AllowedFailsPolicy(InternalServerErrorAllowedFails=1),
+    )
+
+    cooled_after_each_request: Final = [
+        await _backup_cooled_down_after_a_failed_edit(router, attempt, no_log) for attempt in (1, 2)
+    ]
+
+    assert cooled_after_each_request == [False, True]

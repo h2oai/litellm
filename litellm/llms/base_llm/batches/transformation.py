@@ -1,6 +1,7 @@
 import types
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 from httpx import Headers
@@ -22,6 +23,9 @@ else:
     LiteLLMLoggingObj = Any
     BaseLLMException = Any
 
+SENT_BATCH_REQUEST_PARAM: Final = "sent_batch_request"
+BATCH_OUTPUT_URI_HIDDEN_PARAM: Final = "batch_output_uri"
+
 
 class BaseBatchesConfig(ABC):
     """
@@ -42,9 +46,10 @@ class BaseBatchesConfig(ABC):
     @classmethod
     def get_config(cls):
         """Get configuration dictionary for this class."""
+        class_attributes: Final[Mapping[str, object]] = types.MappingProxyType(cls.__dict__)
         return {
             k: v
-            for k, v in cls.__dict__.items()
+            for k, v in class_attributes.items()
             if not k.startswith("__")
             and not k.startswith("_abc")
             and not isinstance(

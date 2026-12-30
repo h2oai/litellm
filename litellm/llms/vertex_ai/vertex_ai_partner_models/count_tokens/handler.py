@@ -1,47 +1,85 @@
 """
-Token counter for Vertex AI Partner Models (Anthropic Claude, Mistral, etc.)
+Token counter for Vertex AI Partner Models (Anthropic Claude, Meta Llama)
 
 This handler provides token counting for partner models hosted on Vertex AI.
 Unlike Gemini models which use Google's token counting API, partner models use
 their respective publisher-specific count-tokens endpoints.
 """
 
+from collections.abc import Mapping
 from typing import Any, Final
 
+from pydantic import JsonValue, TypeAdapter
+
+from litellm.llms.anthropic.common_utils import (
+    anthropic_message_objects,
+    carries_fallback_block,
+    is_claude_model_target,
+    json_message_without_provider_specific_fields,
+    strip_unsigned_thinking_from_anthropic_messages,
+    validated_object_list,
+)
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.llms.vertex_ai.common_utils import get_vertex_base_url
+from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
+from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
+
+_COUNT_TOKENS_PUBLISHERS: Final = (
+    ("claude", "anthropic"),
+    ("llama", "meta"),
+    ("meta/", "meta"),
+)
+
+
+_JSON_LIST: Final = TypeAdapter(list[JsonValue])
+
+
+def count_tokens_publisher(model: str) -> str | None:
+    if is_vertex_muse_model(model):
+        return None
+    return next((publisher for marker, publisher in _COUNT_TOKENS_PUBLISHERS if marker in model), None)
+
+
+def count_tokens_headers(access_token: str, request_data: Mapping[str, object]) -> Mapping[str, str]:
+    authorization: Final = {"Authorization": f"Bearer {access_token}"}
+    messages: Final = validated_object_list(request_data.get("messages")) or ()
+    if not carries_fallback_block(messages):
+        return authorization
+    return {**authorization, "anthropic-beta": ANTHROPIC_BETA_HEADER_VALUES.SERVER_SIDE_FALLBACK_2026_06_01.value}
+
+
+def count_tokens_request_body(request_data: Mapping[str, object], model: str) -> Mapping[str, object]:
+    messages: Final = request_data.get("messages")
+    claude_messages: Final = (
+        anthropic_message_objects(_JSON_LIST.validate_python(messages))
+        if is_claude_model_target("vertex_ai", model) and isinstance(messages, list)
+        else None
+    )
+    if claude_messages is None:
+        return request_data
+    return {
+        **request_data,
+        "messages": [
+            json_message_without_provider_specific_fields(message)
+            for message in strip_unsigned_thinking_from_anthropic_messages(claude_messages)
+        ],
+    }
 
 
 class VertexAIPartnerModelsTokenCounter(VertexBase):
     """
     Token counter for Vertex AI Partner Models.
 
-    Handles token counting for models like Claude (Anthropic), Mistral, etc.
+    Handles token counting for models like Claude (Anthropic) and Llama (Meta)
     that are available through Vertex AI's partner model program.
     """
 
     def _get_publisher_for_model(self, model: str) -> str:
-        """
-        Determine the publisher name for the given model.
-
-        Args:
-            model: The model name (e.g., "claude-3-5-sonnet-20241022")
-
-        Returns:
-            Publisher name to use in the Vertex AI endpoint URL
-
-        Raises:
-            ValueError: If the model is not a recognized partner model
-        """
-        if "claude" in model:
-            return "anthropic"
-        elif "mistral" in model or "codestral" in model:
-            return "mistralai"
-        elif "llama" in model or "meta/" in model:
-            return "meta"
-        else:
+        publisher: Final = count_tokens_publisher(model)
+        if publisher is None:
             raise ValueError(f"Unknown partner model: {model}")
+        return publisher
 
     def _build_count_tokens_endpoint(
         self,
@@ -164,7 +202,7 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
         )
 
         # Prepare headers
-        headers: Final = {"Authorization": f"Bearer {access_token}"}
+        headers: Final = count_tokens_headers(access_token, request_data)
 
         # Get async HTTP client
         from litellm import LlmProviders
@@ -175,8 +213,8 @@ class VertexAIPartnerModelsTokenCounter(VertexBase):
         # Note: Partner models (especially Claude) accept Anthropic Messages API format directly
         response: Final = await async_client.post(
             endpoint_url,
-            headers=headers,
-            json=request_data,
+            headers=dict(headers),
+            json=dict(count_tokens_request_body(request_data, model)),
             timeout=30.0,
         )
 

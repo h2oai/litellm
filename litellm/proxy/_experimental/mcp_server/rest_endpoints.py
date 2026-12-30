@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -25,6 +26,7 @@ from litellm.exceptions import (
 )
 from litellm.proxy._experimental.mcp_server.catalog import catalog_operation, global_manager
 from litellm.proxy._experimental.mcp_server.exceptions import (
+    MCPOAuthEndpointRefused,
     MCPServerListError,
     MCPServerURLCredentialsError,
     MCPUpstreamAuthError,
@@ -623,6 +625,7 @@ if MCP_AVAILABLE:
         ) = MCPRequestHandler.scrub_gateway_admission_credentials(
             admitted=False,
             admitted_credential=admitted_credential,
+            preserve_jwt_subject=bool(user_api_key_dict.jwt_claims),
             oauth2_headers=oauth2_headers_from_request,
             raw_headers=dict(headers),
             mcp_auth_header=MCPRequestHandler.get_mcp_auth_header_from_headers(headers),
@@ -946,6 +949,19 @@ if MCP_AVAILABLE:
         except ProxyRateLimitError:
             raise
         except MCPServerListError as e:
+            refusal: Final = next(
+                (cause for cause in iter_exception_tree(e) if isinstance(cause, MCPOAuthEndpointRefused)), None
+            )
+            if refusal is not None:
+                detail: Final = (
+                    f"OAuth {refusal.field} was refused. "
+                    "Ask an admin to verify the saved URL and, if its host is trusted, add it to user_url_allowed_hosts."
+                )
+                raise HTTPException(
+                    status_code=401,
+                    detail=detail,
+                    headers={"WWW-Authenticate": f"Bearer error_description={json.dumps(detail)}"},
+                ) from e
             fault: Final = classify_list_exception(e)
             verbose_logger.info("Listing tools from %s failed with a %s fault", server.name, fault.tag)
             raise HTTPException(

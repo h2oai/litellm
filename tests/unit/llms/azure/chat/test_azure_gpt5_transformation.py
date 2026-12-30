@@ -40,6 +40,19 @@ def test_azure_gpt5_allows_tool_choice_for_deployment_names():
     assert "temperature" in supported_params
 
 
+@pytest.mark.parametrize(
+    ("model", "forwards_user"), [("gpt-chat-latest", True), ("my-gpt-5-deployment", False)]
+)
+def test_azure_gpt5_deployment_off_the_openai_catalog_forwards_user_only_for_chat_latest(
+    model: str, forwards_user: bool
+):
+    params: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="azure", max_tokens=5, user="end-user-1"
+    )
+    assert ("user" in params) is forwards_user
+    assert params["max_completion_tokens"] == 5
+
+
 def test_azure_gpt5_maps_max_tokens(config: AzureOpenAIGPT5Config):
     params = config.map_openai_params(
         non_default_params={"max_tokens": 5},
@@ -50,6 +63,30 @@ def test_azure_gpt5_maps_max_tokens(config: AzureOpenAIGPT5Config):
     )
     assert params["max_completion_tokens"] == 5
     assert "max_tokens" not in params
+
+
+def test_azure_gpt5_maps_minimal_reasoning_to_request_body(config: AzureOpenAIGPT5Config) -> None:
+    optional_params: Final = config.map_openai_params(
+        non_default_params={"max_tokens": 10, "reasoning_effort": "minimal"},
+        optional_params={},
+        model="gpt-5",
+        drop_params=False,
+        api_version="2024-05-01-preview",
+    )
+    request: Final = config.transform_request(
+        model="gpt-5",
+        messages=[{"role": "user", "content": "Solve the problem."}],
+        optional_params=optional_params,
+        litellm_params={},
+        headers={},
+    )
+
+    assert request == {
+        "model": "gpt-5",
+        "messages": [{"role": "user", "content": "Solve the problem."}],
+        "max_completion_tokens": 10,
+        "reasoning_effort": "minimal",
+    }
 
 
 def test_azure_gpt5_temperature_error(config: AzureOpenAIGPT5Config):

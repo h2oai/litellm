@@ -19,6 +19,7 @@ from litellm.proxy.db.prisma_query_span import UNKNOWN_PRISMA_QUERY, parse_prism
 _REPO: Final = Path(__file__).resolve().parents[4]
 _SOURCE_ROOTS: Final = ("litellm", "enterprise", "litellm-proxy-extras")
 _RAW_METHODS: Final = frozenset({"query_first", "query_raw", "execute_raw"})
+_CROSS_MODULE_FORWARDERS: Final = frozenset({"query_raw_within_statement_timeout"})
 _MODEL_METHODS: Final = frozenset(
     {
         "find_unique",
@@ -253,19 +254,32 @@ def _sql_text(expr: ast.expr | None, module: _Module, depth: int = 0) -> str | N
         return _multi(values) if values and None not in values else None
     if isinstance(expr, ast.DictComp):
         return _sql_text(expr.value, module, depth)
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "trusted_sql" and expr.args:
+        return _sql_text(expr.args[0], module, depth)
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
         returned: Final = _returned_text(expr.func.id, module)
-        return _sql_text(returned, module, depth + 1) if returned is not None else None
+        if returned is not None:
+            return _sql_text(returned, module, depth + 1)
+        builder_module: Final = _source_module(module, expr.func.id)
+        if builder_module is None:
+            return None
+        return _sql_text(_returned_text(expr.func.id, builder_module), builder_module, depth + 1)
     if isinstance(expr, ast.Name):
         if expr.id in module.constants:
             return _sql_text(module.constants[expr.id], module, depth + 1)
-        source: Final = _imported_module(module, expr.id)
-        if source is None or not source.exists():
+        imported_module: Final = _source_module(module, expr.id)
+        if imported_module is None:
             return None
-        imported: Final = ast.parse(source.read_text(encoding="utf-8"))
-        imported_module: Final = _Module(source, imported, _assignments(imported.body))
         return _sql_text(imported_module.constants.get(expr.id), imported_module, depth + 1)
     return None
+
+
+def _source_module(module: _Module, name: str) -> _Module | None:
+    source: Final = _imported_module(module, name)
+    if source is None or not source.exists():
+        return None
+    imported: Final = ast.parse(source.read_text(encoding="utf-8"))
+    return _Module(source, imported, _assignments(imported.body))
 
 
 _ALTERNATIVE: Final = "\x1f"
@@ -297,7 +311,7 @@ def _parameter_site(
     """A statement that arrives as a parameter: a ``query_raw`` forwarder adds no round trip of its
     own, any other helper is named by what its callers in the module hand it."""
     function: Final = next(p for p in parents if isinstance(p, (ast.AsyncFunctionDef, ast.FunctionDef)))
-    if function.name in _RAW_METHODS:
+    if function.name in _RAW_METHODS or function.name in _CROSS_MODULE_FORWARDERS:
         return _PrismaCallSite(location, method, "forwarder", f"(callers of {function.name})")
     callers: Final = tuple(
         node

@@ -29,6 +29,7 @@ from litellm._internal_context import service_target, with_service_target
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import RedisCache
 from litellm.constants import (
+    BILLED_RETRY_ATTEMPT_METADATA_KEY,
     DB_DAILY_TAG_SPEND_UPDATE_JOB_NAME,
     DB_SPEND_UPDATE_JOB_NAME,
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -36,7 +37,6 @@ from litellm.constants import (
 from litellm.litellm_core_utils.litellm_logging import coerce_model_access_groups
 from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
 from litellm.proxy._types import (
-    DB_CONNECTION_ERROR_TYPES,
     DB_RETRY_SAFE_ERROR_TYPES,
     BaseDailySpendTransaction,
     DailyAgentSpendTransaction,
@@ -53,6 +53,7 @@ from litellm.proxy._types import (
     ToolDiscoveryQueueItem,
 )
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET, project_cache_key
+from litellm.proxy.db.column_types import conform_spend_log_columns
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
     build_bulk_upsert,
@@ -73,8 +74,9 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     WindowSpendUpdateQueue,
 )
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction
+from litellm.proxy.db.request_error_tracking import request_error_accumulator
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
 from litellm.proxy.spend_tracking.compression_savings import (
@@ -102,6 +104,7 @@ else:
 
 RESPONSES_SESSION_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
 _SPEND_METADATA_ADAPTER: Final = TypeAdapter(Mapping[str, object])
+_CALL_KWARG_VALUE: Final = TypeAdapter(object)
 
 
 def _turn_chains_through_the_db(payload: Mapping[str, object], llm_router: "Router | None") -> bool:
@@ -109,18 +112,28 @@ def _turn_chains_through_the_db(payload: Mapping[str, object], llm_router: "Rout
 
     Native Responses providers hold the conversation themselves, so their rows can wait for the batch write.
     A row with no router deployment behind it is treated as bridged, which keeps today's immediate flush.
+    A native Foundry model router row is written at once too, as when every router turn was bridged,
+    because its follow-up can land on a router entry in the same group that still bridges.
     """
     if payload.get("call_type") not in RESPONSES_SESSION_CALL_TYPES:
         return False
+    from litellm.llms.azure_ai.common_utils import is_foundry_v1_model_router
+    from litellm.responses.main import answered_by_the_chat_bridge, provider_stores_the_conversation
+
+    if answered_by_the_chat_bridge(payload.get("request_id")):
+        return True
     model_id: Final = payload.get("model_id")
     deployment: Final = (
         llm_router.get_deployment(model_id=model_id) if llm_router is not None and isinstance(model_id, str) else None
     )
     if deployment is None:
         return True
-    from litellm.responses.main import provider_stores_the_conversation
-
     litellm_params: Final = deployment.litellm_params
+    if is_foundry_v1_model_router(litellm_params.model, litellm_params.api_base) and (
+        litellm.get_llm_provider(model=litellm_params.model, custom_llm_provider=litellm_params.custom_llm_provider)[1]
+        == "azure_ai"
+    ):
+        return True
     return not provider_stores_the_conversation(
         litellm_params.model,
         litellm_params.custom_llm_provider,
@@ -229,16 +242,6 @@ class _DailySpendCommit(Protocol[_DailySpendTransactionT]):
     ) -> None: ...
 
 
-_DATA_REJECTED_SQLSTATE_CLASSES: Final = frozenset({"22", "23"})
-
-
-def _spend_commit_failure_is_requeue_safe(e: Exception) -> bool:
-    if isinstance(e, DB_CONNECTION_ERROR_TYPES):
-        return isinstance(e, DB_RETRY_SAFE_ERROR_TYPES)
-    sqlstate: Final = PrismaDBExceptionHandler.postgres_sqlstate(e)
-    return sqlstate is None or sqlstate[:2] not in _DATA_REJECTED_SQLSTATE_CLASSES
-
-
 _SpendTableName = Literal[
     "user_list_transactions",
     "end_user_list_transactions",
@@ -276,7 +279,7 @@ def _spend_tables_left_to_send(
         _SPEND_TABLE_COMMIT_ORDER[len(committed)] if len(committed) < len(_SPEND_TABLE_COMMIT_ORDER) else None
     )
     dropped: Final[frozenset[_SpendTableName]] = (
-        frozenset() if in_flight is None or _spend_commit_failure_is_requeue_safe(failure) else frozenset({in_flight})
+        frozenset() if in_flight is None or db_write_failure_is_requeue_safe(failure) else frozenset({in_flight})
     )
     if dropped and in_flight is not None:
         spend_log_error(
@@ -291,6 +294,11 @@ def _spend_tables_left_to_send(
         name: (None if name in committed or name in dropped else txns) for name, txns in transactions.items()
     }
     return cast(DBSpendUpdateTransactions, remaining) if any(remaining.values()) else None
+
+
+def _is_billed_retry_attempt(metadata: SpendLogsMetadata) -> bool:
+    """An earlier billed retry attempt's own spend row, not a request the caller sent."""
+    return BILLED_RETRY_ATTEMPT_METADATA_KEY in metadata and metadata[BILLED_RETRY_ATTEMPT_METADATA_KEY] is True
 
 
 def _timed_request_duration_ms(
@@ -541,11 +549,13 @@ class DBSpendUpdateWriter:
         end_time: datetime,
         response_cost: float | None,
         project_id: str | None = None,
+        *,
+        fal_result_id: str | None = None,
     ) -> bool:
         """Record the request's spend, answering whether its cost still needs charging.
 
-        False only for a batch retrieve whose cost row another retrieve already wrote,
-        so the caller leaves the key, team, and user counters alone (LIT-7048).
+        False when a batch retrieve or Fal result was already charged, so the caller
+        leaves the key, team, and user counters alone.
         """
         from litellm.proxy.proxy_server import (
             disable_spend_logs,
@@ -576,26 +586,37 @@ class DBSpendUpdateWriter:
             )
 
             llm_router: Final = get_llm_router()
-            payload: Final = get_logging_payload(
+            raw_payload: Final = get_logging_payload(
                 kwargs=kwargs,
                 response_obj=completion_response,
                 start_time=start_time,
                 end_time=end_time,
                 llm_router=llm_router,
             )
-            payload["spend"] = response_cost or 0.0
-            if isinstance(payload["startTime"], datetime):
-                payload["startTime"] = payload["startTime"].isoformat()
-            if isinstance(payload["endTime"], datetime):
-                payload["endTime"] = payload["endTime"].isoformat()
+            raw_payload["spend"] = response_cost or 0.0
+            if isinstance(raw_payload["startTime"], datetime):
+                raw_payload["startTime"] = raw_payload["startTime"].isoformat()
+            if isinstance(raw_payload["endTime"], datetime):
+                raw_payload["endTime"] = raw_payload["endTime"].isoformat()
 
             if org_id is not None and org_id != "":
-                payload["organization_id"] = org_id
+                raw_payload["organization_id"] = org_id
 
             if team_id is not None and team_id != "":
-                payload["team_id"] = team_id
+                raw_payload["team_id"] = team_id
 
-            if not await self._record_spend_log(
+            payload: Final = cast(  # cast-ok: the conformed copy has the payload's keys
+                SpendLogsPayload, conform_spend_log_columns(raw_payload, containers_only=True)
+            )
+
+            if fal_result_id is not None:
+                if prisma_client is None:
+                    raise RuntimeError("Fal result settlement requires a database writer")
+                if not await self._persist_fal_result(
+                    prisma_client, fal_result_id, payload, hashed_token, write_spend_log=not disable_spend_logs
+                ):
+                    return False
+            elif not await self._record_spend_log(
                 payload=payload,
                 prisma_client=prisma_client,
                 disable_spend_logs=disable_spend_logs,
@@ -627,7 +648,7 @@ class DBSpendUpdateWriter:
                 self._batch_database_updates(
                     response_cost=response_cost,
                     user_id=user_id,
-                    hashed_token=hashed_token,
+                    hashed_token=hashed_token if fal_result_id is None else None,
                     team_id=team_id,
                     org_id=org_id,
                     project_id=project_id,
@@ -649,6 +670,8 @@ class DBSpendUpdateWriter:
             verbose_proxy_logger.debug("Runs spend update on all tables")
             return True
         except Exception:
+            if fal_result_id is not None:
+                raise
             spend_log_error(
                 "Spend tracking - update_database failed. Spend log insertion or daily transaction enqueue "
                 "may not have completed for this request. "
@@ -661,6 +684,43 @@ class DBSpendUpdateWriter:
                 end_user_id,
             )
             return True
+
+    @staticmethod
+    async def _persist_fal_result(
+        prisma_client: "PrismaClient",
+        job_id: str,
+        payload: SpendLogsPayload,
+        hashed_token: str | None,
+        *,
+        write_spend_log: bool,
+    ) -> bool:
+        from litellm.proxy.spend_tracking.spend_tracking_utils import (
+            configured_spend_logs_metadata_fields,
+            spend_log_row_with_retained_metadata,
+        )
+        from litellm.repositories.prisma_protocols import TableActions
+
+        async with prisma_client.tx() as tx:
+            claimed: Final = await tx.execute_raw(
+                'INSERT INTO "LiteLLM_BackgroundResponseSettlement" (response_id) '
+                "VALUES ($1) ON CONFLICT (response_id) DO NOTHING",
+                job_id,
+            )
+            if claimed == 0:
+                return False
+            if write_spend_log:
+                row: Final = spend_log_row_with_retained_metadata(payload, configured_spend_logs_metadata_fields())
+                spend_logs: Final = cast("TableActions[object]", tx.litellm_spendlogs)  # cast-ok: generic Prisma action
+                await spend_logs.create_many(data=[prisma_client.jsonify_object(row)], skip_duplicates=False)
+            if hashed_token is not None and payload["spend"] > 0:
+                await tx.execute_raw(
+                    'UPDATE "LiteLLM_VerificationToken" '
+                    "SET spend = spend + $1, total_spend = total_spend + $1, "
+                    "last_active = CURRENT_TIMESTAMP AT TIME ZONE 'UTC' WHERE token = $2",
+                    payload["spend"],
+                    hashed_token,
+                )
+        return True
 
     async def _record_spend_log(
         self,
@@ -697,7 +757,8 @@ class DBSpendUpdateWriter:
         )
 
         row: Final = spend_log_row_with_retained_metadata(
-            _batch_cost_row_to_write(payload, disable_spend_logs), configured_spend_logs_metadata_fields()
+            conform_spend_log_columns(_batch_cost_row_to_write(payload, disable_spend_logs)),
+            configured_spend_logs_metadata_fields(),
         )
         spend_logs: Final = SpendLogsRepository(prisma_client).table
         try:
@@ -778,6 +839,7 @@ class DBSpendUpdateWriter:
                 return
             from litellm.proxy.db.spend_log_tool_index import (
                 build_tool_usage_transaction,
+                logged_full_tool_names,
             )
 
             transaction: Final = build_tool_usage_transaction(
@@ -788,6 +850,7 @@ class DBSpendUpdateWriter:
                 total_tokens=payload["total_tokens"],
                 completion_response=completion_response,
                 realtime_tool_calls=(kwargs or {}).get("realtime_tool_calls"),
+                full_names=logged_full_tool_names(_CALL_KWARG_VALUE.validate_python(kwargs or {})),
             )
             if transaction is None:
                 return
@@ -991,6 +1054,9 @@ class DBSpendUpdateWriter:
             _metadata: Final = _litellm_params.get("metadata") or {}
             key_alias = _metadata.get("user_api_key_alias") or None
             user_agent: Final = _metadata.get("user_agent") or None
+            from litellm.proxy.db.spend_log_tool_index import logged_full_tool_names, response_tool_call_names
+
+            full_names: Final = logged_full_tool_names(_CALL_KWARG_VALUE.validate_python(kwargs or {}))
 
             def _enqueue(tool_name: str, origin: str = "user_defined") -> None:
                 self.tool_discovery_queue.add_update(
@@ -1021,8 +1087,8 @@ class DBSpendUpdateWriter:
                     continue
                 fn = tool_def.get("function") or {}
                 name = fn.get("name") if isinstance(fn, dict) else None
-                if name:
-                    _enqueue(name)
+                if isinstance(name, str) and name:
+                    _enqueue(full_names.get(name, name))
 
             # --- Tools from Anthropic /messages pass-through request body
             #     (Anthropic format: tools[].name, no "function" wrapper) ---
@@ -1038,9 +1104,7 @@ class DBSpendUpdateWriter:
                     _enqueue(name)
 
             # --- Response tool_calls (OpenAI format; Anthropic pass-through converts tool_use here) ---
-            from litellm.proxy.db.spend_log_tool_index import response_tool_call_names
-
-            for tool_name in response_tool_call_names(completion_response):
+            for tool_name in response_tool_call_names(completion_response, full_names):
                 _enqueue(tool_name)
         except Exception as e:
             verbose_proxy_logger.debug("_enqueue_tool_registry_upsert error (non-blocking): %s", e)
@@ -1208,6 +1272,13 @@ class DBSpendUpdateWriter:
         except Exception:
             verbose_proxy_logger.debug(
                 "_batch_database_updates: add_spend_log_transaction_to_daily_team_transaction failed: %s",
+                traceback.format_exc(),
+            )
+        try:
+            self._record_request_error(payload=payload_copy, prisma_client=prisma_client)
+        except Exception:  # noqa: BLE001  # the rollup must never skip the sibling spend writes
+            verbose_proxy_logger.debug(
+                "_batch_database_updates: _record_request_error failed: %s",
                 traceback.format_exc(),
             )
 
@@ -1429,9 +1500,9 @@ class DBSpendUpdateWriter:
         response_cost: float | None,
         agent_id: str | None,
         prisma_client: PrismaClient | None,
-    ):
+    ) -> None:
         try:
-            if agent_id is None or prisma_client is None:
+            if not isinstance(agent_id, str) or prisma_client is None:
                 return
 
             await self.spend_update_queue.add_update(
@@ -1743,7 +1814,7 @@ class DBSpendUpdateWriter:
                             window_spend_transactions=window_spend_update_transactions,
                         )
                     except Exception as e:
-                        if not _spend_commit_failure_is_requeue_safe(e):
+                        if not db_write_failure_is_requeue_safe(e):
                             uncommitted.pop("window_spend_update_transactions", None)
                             spend_log_error(
                                 "Spend tracking - dropped %d budget window increments: the failed statement may have "
@@ -1909,7 +1980,7 @@ class DBSpendUpdateWriter:
                 window_spend_transactions=window_spend_update_transactions,
             )
         except Exception as e:  # noqa: BLE001  # the increments go back on the queue; the rest of the flush must run
-            if _spend_commit_failure_is_requeue_safe(e):
+            if db_write_failure_is_requeue_safe(e):
                 spend_log_error(
                     "Spend tracking - failed to commit budget window spend updates. "
                     "Re-queued %d window increments for retry on next tick. Error: %s",
@@ -1926,9 +1997,6 @@ class DBSpendUpdateWriter:
                     str(e),
                     exc=e,
                 )
-
-        ################## Tool Registry Upserts ##################
-        await self._flush_tool_discovery_queue(prisma_client=prisma_client)
 
     async def commit_daily_tag_spend_to_db(
         self,
@@ -2061,20 +2129,6 @@ class DBSpendUpdateWriter:
             )
             raise
 
-    async def _flush_tool_discovery_queue(
-        self,
-        prisma_client: PrismaClient,
-    ) -> None:
-        """Flush ToolDiscoveryQueue and batch-upsert new tools into LiteLLM_ToolTable."""
-        from litellm.proxy.db.tool_registry_writer import batch_upsert_tools
-
-        try:
-            items: Final = self.tool_discovery_queue.flush()
-            if items:
-                await batch_upsert_tools(prisma_client=prisma_client, items=items)
-        except Exception as e:
-            verbose_proxy_logger.debug("_flush_tool_discovery_queue error (non-blocking): %s", e)
-
     @staticmethod
     async def handle_spend_update_failure(
         e: Exception,
@@ -2086,7 +2140,6 @@ class DBSpendUpdateWriter:
         """Retry a failed spend-update transaction on connection errors, deadlocks or a rollup
         ``lock_timeout`` (55P03), else re-raise. All three roll the transaction back before any
         increment applied, so re-sending the same batch cannot double-count."""
-        from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
         from litellm.proxy.utils import raise_failed_update_spend_exception
 
         is_retryable = (
@@ -2102,7 +2155,7 @@ class DBSpendUpdateWriter:
             n_retry_times,
             e,
         )
-        await asyncio.sleep(random.uniform(2**attempt, 2 ** (attempt + 1)))
+        await asyncio.sleep(random.uniform(2.0**attempt, 2.0 ** (attempt + 1)))
 
     _handle_spend_update_failure = handle_spend_update_failure
 
@@ -2595,7 +2648,7 @@ class DBSpendUpdateWriter:
                                 _mark_daily_spend_commit_started()
                             _mark_daily_spend_commit_finished()
                         except Exception as batch_error:
-                            if _spend_commit_failure_is_requeue_safe(batch_error):
+                            if db_write_failure_is_requeue_safe(batch_error):
                                 spend_log_error(
                                     "Daily %s spend batch upsert failed. Table: %s, Rows: %d, Error: %s",
                                     entity_type,
@@ -2653,7 +2706,7 @@ class DBSpendUpdateWriter:
                             # and thus they are more likely to deadlock again.
                             # Instead, we sleep a random amount so that they retry at slightly different times, lowering the chance of
                             # repeated deadlocks, and therefore of exceeding the retry limit.
-                            random.uniform(2**i, 2 ** (i + 1))
+                            random.uniform(2.0**i, 2.0 ** (i + 1))
                         )
 
         except Exception as e:
@@ -2773,6 +2826,23 @@ class DBSpendUpdateWriter:
             entity_id_field="tag",
         )
 
+    @staticmethod
+    def _record_request_error(*, payload: SpendLogsPayload, prisma_client: PrismaClient | None) -> None:
+        if prisma_client is None:
+            return
+        start_time: Final = payload["startTime"]
+        date: Final = start_time.isoformat() if isinstance(start_time, datetime) else str(start_time or "")
+        if not date:
+            return
+        metadata: Final[SpendLogsMetadata] = json.loads(payload["metadata"])
+        internal_origin: Final = bool(metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))  # pyright: ignore[reportUnknownMemberType]  # TypedDict.get overloads carry Any defaults
+        request_error_accumulator.record(
+            payload=payload,
+            request_status=prisma_client.get_request_status(payload),  # pyright: ignore[reportUnknownMemberType]  # legacy payload union; this caller supplies a typed spend payload
+            date=date.split("T")[0],
+            is_internal_call=internal_origin or _is_billed_retry_attempt(metadata),
+        )
+
     async def _common_add_spend_log_transaction_to_daily_transaction(
         self,
         payload: dict | SpendLogsPayload,
@@ -2835,6 +2905,7 @@ class DBSpendUpdateWriter:
                 endpoint = ROUTE_ENDPOINT_MAPPING.get(call_type, None)
 
             is_internal_call: Final = bool(_metadata.get(INTERNAL_CALL_ORIGIN_METADATA_KEY))
+            caller_request: Final = not is_internal_call and not _is_billed_retry_attempt(_metadata)
             cache_read_input_tokens: Final = extract_cache_read_tokens(usage_obj)
             compression_saved_tokens: Final = extract_compression_saved_tokens(_metadata)
             savings_spend: Final = compute_savings_spend(
@@ -2869,9 +2940,9 @@ class DBSpendUpdateWriter:
                 # requests the caller made: counting them inflates request-volume
                 # readers, and an auto-router savings figure computed on a shadow
                 # duplicate credits savings for traffic no user sent.
-                api_requests=0 if is_internal_call else 1,
-                successful_requests=1 if not is_internal_call and request_status == "success" else 0,
-                failed_requests=1 if not is_internal_call and request_status != "success" else 0,
+                api_requests=1 if caller_request else 0,
+                successful_requests=1 if caller_request and request_status == "success" else 0,
+                failed_requests=1 if caller_request and request_status != "success" else 0,
                 cache_read_input_tokens=cache_read_input_tokens,
                 cache_creation_input_tokens=extract_cache_creation_tokens(usage_obj),
                 compression_saved_tokens=compression_saved_tokens,

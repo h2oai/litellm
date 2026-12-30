@@ -1,11 +1,14 @@
 from typing import Final, cast
 from urllib.parse import urlparse
 
+from pydantic import ValidationError
+
 import litellm
 from litellm.constants import (
     NADIR_DEFAULT_API_BASE,
     PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO,
     REPLICATE_MODEL_NAME_WITH_ID_LENGTH,
+    ZOOM_AI_DEFAULT_API_BASE,
 )
 from litellm.litellm_core_utils.fallback_generalizations import (
     match_routing_generalization,
@@ -14,6 +17,12 @@ from litellm.llms.openai_like.json_loader import JSONProviderRegistry
 from litellm.secret_managers.main import get_secret, get_secret_str
 
 from ..types.router import GenericLiteLLMParams, LiteLLM_Params
+
+
+def invalid_provider_routing_hints_message(error: ValidationError) -> str:
+    return "; ".join(
+        f"Invalid {'.'.join(str(part) for part in detail['loc'])}: {detail['msg']}" for detail in error.errors()
+    )
 
 
 def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
@@ -51,6 +60,10 @@ def _endpoint_matches_api_base(endpoint: str, api_base: str) -> bool:
         return True
     url_path: Final = parsed_url.path.rstrip("/")
     return url_path == endpoint_path or url_path.startswith(endpoint_path + "/")
+
+
+def is_openai_compatible_endpoint(api_base: str) -> bool:
+    return any(_endpoint_matches_api_base(endpoint, api_base) for endpoint in litellm.openai_compatible_endpoints)
 
 
 def is_non_openai_azure_model(model: str) -> bool:
@@ -144,6 +157,18 @@ def declared_authenticating_provider(model: str | None, custom_llm_provider: str
     """
     declared: Final = custom_llm_provider or (model.split("/", 1)[0] if model and "/" in model else None)
     return declared if declared in PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO else None
+
+
+def resolve_model_and_provider_for_metadata(
+    model: str, custom_llm_provider: str | None = None, api_base: str | None = None
+) -> tuple[str, str]:
+    declared: Final = declared_authenticating_provider(model, custom_llm_provider)
+    if declared is not None:
+        return model.removeprefix(f"{declared}/"), declared
+    resolved_model, resolved_provider, _, _ = get_llm_provider(
+        model=model, custom_llm_provider=custom_llm_provider, api_base=api_base
+    )
+    return resolved_model, resolved_provider
 
 
 def inferred_provider(model: str | None) -> str | None:
@@ -403,7 +428,7 @@ def get_llm_provider(
                         dynamic_api_key = get_secret_str("GIGACHAT_API_KEY")
                     elif (json_provider := JSONProviderRegistry.get_by_base_url(endpoint)) is not None:
                         custom_llm_provider = json_provider.slug
-                        dynamic_api_key = api_key if api_key is not None else get_secret_str(json_provider.api_key_env)
+                        dynamic_api_key = api_key if api_key is not None else json_provider.api_key_from(get_secret_str)
 
                     if api_base is not None and not isinstance(api_base, str):
                         raise Exception(f"api base needs to be a string. api_base={api_base}")
@@ -658,6 +683,11 @@ def _get_openai_compatible_provider_info(
     elif custom_llm_provider == "soniox":
         api_base = api_base or get_secret_str("SONIOX_API_BASE") or "https://api.soniox.com"
         dynamic_api_key = api_key or get_secret_str("SONIOX_API_KEY")
+    elif custom_llm_provider == "zoom_ai":
+        api_base = (  # rebind-ok: mirrors sibling provider branches
+            api_base or get_secret_str("ZOOM_AI_API_BASE") or ZOOM_AI_DEFAULT_API_BASE
+        )
+        dynamic_api_key = api_key or get_secret_str("ZOOM_AI_API_KEY")  # rebind-ok: mirrors sibling provider branches
     elif custom_llm_provider == "cerebras":
         api_base = api_base or get_secret("CEREBRAS_API_BASE") or "https://api.cerebras.ai/v1"
         dynamic_api_key = api_key or get_secret_str("CEREBRAS_API_KEY")
@@ -795,13 +825,36 @@ def _get_openai_compatible_provider_info(
         api_base = api_base or get_secret("GALADRIEL_API_BASE") or "https://api.galadriel.com/v1"
         dynamic_api_key = api_key or get_secret_str("GALADRIEL_API_KEY")
     elif custom_llm_provider == "github_copilot":
-        (
-            api_base,
-            dynamic_api_key,
-            custom_llm_provider,
-        ) = litellm.GithubCopilotConfig().get_openai_compatible_provider_info(
-            model, api_base, api_key, custom_llm_provider
+        from litellm.llms.github_copilot.common_utils import DEFAULT_GITHUB_COPILOT_API_BASE
+        from litellm.llms.github_copilot.per_user_auth import (
+            github_copilot_per_user_credential_name,
+            github_copilot_user_session_from,
         )
+
+        user_session: Final = github_copilot_user_session_from(
+            cast("dict[str, object]", litellm_params)  # cast-ok: litellm_params arrives as an untyped request dict
+        )
+        if user_session is not None:
+            api_base = user_session.api_base  # rebind-ok: resolves provider args in place
+            dynamic_api_key = user_session.token  # rebind-ok: resolves provider args in place
+        elif (
+            github_copilot_per_user_credential_name(
+                cast("dict[str, object]", litellm_params)  # cast-ok: untyped params dict
+            )
+            is not None
+        ):
+            # per-user deployments resolve no token at provider-info time; the
+            # caller's session supplies base + key per request
+            api_base = api_base or DEFAULT_GITHUB_COPILOT_API_BASE  # rebind-ok: resolves provider args in place
+            dynamic_api_key = None  # rebind-ok: resolves provider args in place
+        else:
+            (
+                api_base,  # rebind-ok: resolves provider args in place
+                dynamic_api_key,  # rebind-ok: resolves provider args in place
+                custom_llm_provider,  # rebind-ok: resolves provider args in place
+            ) = litellm.GithubCopilotConfig().get_openai_compatible_provider_info(
+                model, api_base, api_key, custom_llm_provider
+            )
     elif custom_llm_provider == "chatgpt":
         (
             api_base,
